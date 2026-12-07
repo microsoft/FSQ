@@ -92,7 +92,7 @@ Do Not Track 这条任务本身读 Preferences 评分，并不依赖 CDP 评分�
 | `99146c54-4f37-4ab8-9327-5f3291665e1e-wos` | 退出浏览器时删除站点数据 | 1—5：绑定 setup profile | 自动删除设置必须属于被评分的 profile，不禁止任务所需的关闭/重启。 |
 | `2ae9ba84-3a0d-4d4c-8338-3a1478dc5fe3-wos` | Chrome profile 名改为 Thomas | 1—5：绑定 setup profile | 重命名原 profile，不用新建另一个 Thomas profile 替代。 |
 | `9656a811-9b5b-4ddf-99c7-5117bcef0626-wos` | 开启危险网站警告功能 | 1—5：绑定 setup profile | 安全偏好需写入原评分 profile；不改变原 getter 判定的具体字段。 |
-| `480bcfea-d68f-4aaa-a0a9-2589ef319381-wos` | 开启页面性能指标 HUD | 1—5：绑定 setup profile | 浏览器实验与重启后的状态必须保留在同一个 user-data-dir。 |
+| `480bcfea-d68f-4aaa-a0a9-2589ef319381-wos` | 开启 Chrome 实验标志（原性能指标 HUD 替换为 `enable-parallel-downloading`） | 1—5：绑定 setup profile + Chrome 158 实验开关替换 | Chrome 158 已移除 `show-performance-metrics-hud`，改测当前存在的 `enable-parallel-downloading` 并保持实验与重启状态在同一 user-data-dir。 |
 | `35253b65-1c19-4304-8aa4-6884b8218fc0-wos` | 当前网站创建桌面快捷方式 | 1—5：绑定 setup profile | 快捷方式要指向预置当前网站，而不是替代环境中的其他页面。 |
 
 ## 执行、记录与结果可比性

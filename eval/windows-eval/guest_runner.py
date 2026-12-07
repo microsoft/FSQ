@@ -22,7 +22,7 @@ from case_control import cancellation_requested, load_bound_request, register_au
 from case_progress import CaseProgress
 from cli_evidence import project as project_cli
 from fsq_evidence import export_run_evidence
-from goal_context import APPLICATIONS, CHROME_GOAL_POLICY, CHROME_OVERRIDES, build_goal_context
+from goal_context import APPLICATIONS, CHROME_GOAL_POLICY, CHROME_OVERRIDES, apply_chrome_evaluator_override, build_goal_context
 from guest_readiness import check_guest_readiness
 from launch_context import calc_launch_context, chrome_launch_context, filter_setup_steps, generic_launch_handoff, msedge_launch_context
 from native_rules import BlockedRule, NativeEnvironment, case_coverage, evaluate, require_guest
@@ -335,7 +335,8 @@ def run_case(spec, *, retained=False, processes=None):
             }
         stage = "native_evaluate"
         _record_progress("eval", "running")
-        result = evaluate(config["evaluator"], environment)
+        evaluator = apply_chrome_evaluator_override(config, case_sha256=spec["case_sha256"])
+        result = evaluate(evaluator, environment)
         _record_progress(
             "eval",
             "completed" if result["status"] == "scored" else "blocked",

@@ -657,6 +657,16 @@ def evaluate(evaluator, env):
             used_options = (opts or {}) if is_list else opts
             if not isinstance(used_options, dict):
                 raise TypeError("Metric options must be a mapping")
+            if (
+                name == "exact_match"
+                and res["type"] == "url_dashPart"
+                and isinstance(actual, str)
+                and isinstance(gold, dict)
+                and isinstance(gold.get("expected"), str)
+                and "#" not in gold["expected"]
+                and "#" in actual
+            ):
+                actual = actual.split("#", 1)[0]
             score = metric(name, actual, gold, used_options)
             if not isinstance(score, (int, float, bool)) or not math.isfinite(float(score)):
                 raise ValueError("Invalid metric score")

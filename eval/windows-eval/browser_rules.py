@@ -182,6 +182,10 @@ def get(kind, config, env):
             part = url.split("/")[config["partIndex"]]
             if config["needDeleteId"]:
                 part = part.split("?")[0]
+            if "#" in part:
+                base, fragment = part.split("#", 1)
+                fragment = fragment.split(":~:", 1)[0]
+                part = f"{base}#{fragment}" if fragment else base
             return {config["key"]: part} if config["returnType"] == "json" else part
         if kind == "active_tab_url_parse":
             query = parse_qs(urlparse(url).query)

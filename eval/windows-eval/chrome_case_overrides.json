@@ -82,8 +82,15 @@
     },
     "480bcfea-d68f-4aaa-a0a9-2589ef319381-wos": {
       "source_sha256": "c52f2fce96f7f0c9f375dd20503601ba6427a22393a8bea661ee9085af85fb1b",
-      "task": "Enable the performance metrics heads-up display",
-      "reason": "Browser experiments and restart behavior must remain in the prepared user-data directory."
+      "task": "Enable the Parallel downloading Chrome experiment (replaces removed show-performance-metrics-hud in Chrome 158)",
+      "instruction_override": "I want to enable parallel downloading in Chrome to accelerate download speed, without any extensions. Enable this experimental feature for me, computer.",
+      "evaluator_expected_rules_override": {
+        "type": "names",
+        "names": [
+          "enable-parallel-downloading"
+        ]
+      },
+      "reason": "Chrome 158 removed the show-performance-metrics-hud flag; substitute the active enable-parallel-downloading experiment while keeping browser experiments and restart behavior in the prepared user-data directory."
     },
     "35253b65-1c19-4304-8aa4-6884b8218fc0-wos": {
       "source_sha256": "8910368fb7f1d5a54e5594e978e932fe2814379effa4064f3d2d9da25ef7c618",

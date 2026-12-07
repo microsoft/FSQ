@@ -260,6 +260,40 @@ def test_reference_chrome_stop_checks_guest_guard_before_cleanup(tmp_path, monke
     run.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("url", "expected_score"),
+    [
+        ("https://www.drugs.com/sfx/tamiflu-side-effects.html", 1),
+        ("https://www.drugs.com/sfx/tamiflu-side-effects.html#common-side-effects", 1),
+        ("https://www.drugs.com/sfx/tamiflu-side-effects.html#:~:text=Some%20side%20effects%20of", 1),
+        ("https://www.drugs.com/tamiflu.html#side-effects", 1),
+        ("https://www.drugs.com/tamiflu.html#side-effects:~:text=Common", 1),
+        ("https://www.drugs.com/tamiflu.html", 0),
+        ("https://www.drugs.com/tamiflu.html#dosage", 0),
+    ],
+)
+def test_url_dash_part_strips_text_fragments_and_handles_optional_anchors(tmp_path, monkeypatch, url, expected_score):
+    from native_rules import evaluate
+
+    monkeypatch.setattr("native_rules.require_guest", lambda: None)
+    monkeypatch.setattr("ui_rules.address_url", lambda _cfg: url)
+    evaluator = {
+        "func": ["exact_match", "exact_match"],
+        "conj": "or",
+        "result": [
+            {"type": "url_dashPart", "goto_prefix": "https://www.", "partIndex": -1, "needDeleteId": False, "returnType": "string"},
+            {"type": "url_dashPart", "goto_prefix": "https://www.", "partIndex": -1, "needDeleteId": False, "returnType": "string"},
+        ],
+        "expected": [
+            {"type": "rule", "rules": {"expected": "tamiflu.html#side-effects"}},
+            {"type": "rule", "rules": {"expected": "tamiflu-side-effects.html"}},
+        ],
+    }
+    outcome = evaluate(evaluator, NativeEnvironment(tmp_path / "cache"))
+    assert outcome["status"] == "scored"
+    assert outcome["score"] == expected_score
+
+
 def test_paint_reference_heuristic_and_missing_result(tmp_path, generic):
     from image_rules import get
 

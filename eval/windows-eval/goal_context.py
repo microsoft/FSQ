@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -96,7 +97,16 @@ def build_goal_context(config, *, case_sha256=None, workbook_path=None, launch_u
                 raise ValueError("Chrome case instruction prefix must be a nonempty string")
             prefix += "\n\n" + case_prefix
             changes.append("instruction.website_context")
-        adapted = prefix + "\n\n" + instruction
+        effective_instruction = instruction
+        if "instruction_override" in entry:
+            override_text = entry["instruction_override"]
+            if not isinstance(override_text, str) or not override_text.strip():
+                raise ValueError("Chrome case instruction override must be a nonempty string")
+            effective_instruction = override_text
+            changes.append("instruction.experiment_override")
+        if "evaluator_expected_rules_override" in entry:
+            changes.append("evaluator.expected_rules_override")
+        adapted = prefix + "\n\n" + effective_instruction
         context.update(
             policy=CHROME_GOAL_POLICY,
             profile_directory=overrides["profile_directory"],
@@ -113,3 +123,26 @@ def build_goal_context(config, *, case_sha256=None, workbook_path=None, launch_u
             },
         )
     return context
+
+
+def apply_chrome_evaluator_override(config, *, case_sha256=None):
+    evaluator = config["evaluator"]
+    related = config.get("related_apps") or []
+    if not any(re.sub(r"[\s-]+", "_", app.strip().lower()) in {"chrome", "google_chrome"} for app in related if isinstance(app, str)):
+        return evaluator
+    if "id" not in config:
+        return evaluator
+    overrides = json.loads(CHROME_OVERRIDES.read_bytes())
+    entry = overrides["cases"].get(config["id"])
+    if entry is None or "evaluator_expected_rules_override" not in entry:
+        return evaluator
+    if not isinstance(case_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", case_sha256) or case_sha256.lower() != entry["source_sha256"]:
+        raise ValueError("Original Chrome case hash does not match the reviewed override")
+    rules_override = entry["evaluator_expected_rules_override"]
+    if not isinstance(rules_override, dict) or not rules_override:
+        raise ValueError("Chrome case evaluator expected rules override must be a nonempty mapping")
+    adapted = copy.deepcopy(evaluator)
+    expected = adapted.get("expected")
+    if isinstance(expected, dict):
+        expected["rules"] = copy.deepcopy(rules_override)
+    return adapted
