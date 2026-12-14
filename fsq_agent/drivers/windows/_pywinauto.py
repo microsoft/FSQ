@@ -71,9 +71,13 @@ _FOREGROUND_POLL_SECONDS = 0.010
 _FOREGROUND_ERROR = "Could not verify the Windows target or an owned popup as the foreground window (hwnd={hwnd})."
 _LOCATOR_LOOKUP_TIMEOUT_SECONDS = 8.0
 _LOCATOR_LOOKUP_POLL_SECONDS = 0.150
+_ASSERT_ELEMENTS_ORDER_WAIT_SECONDS = 3.0
 _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 _UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
 _UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
+_BROWSER_EXECUTABLES = frozenset({"msedge.exe", "chrome.exe"})
+_BROWSER_POST_LAUNCH_SETTLE_SECONDS = 1.5
+_TYPE_TEXT_CLEAR_SETTLE_SECONDS = 0.050
 _TRANSIENT_UIA_COM_HRESULTS = frozenset(
     {
         0x80040201,  # UIA_E_ELEMENTNOTAVAILABLE
@@ -354,11 +358,21 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         try:
             window = self._resolve_main_window(wait=True, wait_for=WINDOW_LAUNCH_WAIT_FOR)
             self._ensure_window_foreground(window)
+            self._settle_browser_after_launch(target_norm)
         except BaseException:
             with suppress(Exception):
                 self._cleanup_owned_target()
             raise
         return self._passed({"app_path": app_path, "launch_args": launch_args, "window_title_re": self.window_title_re})
+
+    def _settle_browser_after_launch(self, target_norm: str) -> None:
+        if not self._owns_process or _BROWSER_POST_LAUNCH_SETTLE_SECONDS <= 0:
+            return
+        basename = target_norm.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+        if basename not in _BROWSER_EXECUTABLES:
+            return
+        if self._bound_handle is not None and self._is_win32_window_visible(self._bound_handle):
+            time.sleep(_BROWSER_POST_LAUNCH_SETTLE_SECONDS)
 
     def _resolve_main_window(self, *, wait: bool = False, wait_for: str = "exists visible") -> object:
         application_cls = self._application_cls()
@@ -925,6 +939,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             self._require_foreground(hwnd)
             control.type_keys("^a{BACKSPACE}", with_spaces=True, set_foreground=hwnd is None)
         self._require_foreground(hwnd)
+        time.sleep(_TYPE_TEXT_CLEAR_SETTLE_SECONDS)
         control.type_keys(params.text, with_spaces=True, set_foreground=hwnd is None)
         return self._passed()
 
@@ -1175,38 +1190,53 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         window = self._require_window()
         locator = params.locator.model_dump(exclude_none=True)
         parent_kwargs = self._parent_locator_kwargs(locator)
-        if parent_kwargs:
-            parent_matches = self._matching_controls(window, **parent_kwargs)
-            visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
-            if not visible_parents:
-                return self._passed()
-            if len(visible_parents) > 1:
+        target_kwargs = self._target_locator_kwargs(locator)
+        deadline: float | None = None
+        attempts = 0
+        while True:
+            try:
+                if parent_kwargs:
+                    parent_matches = self._matching_controls(window, **parent_kwargs)
+                    visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
+                    if not visible_parents:
+                        return self._passed()
+                    if len(visible_parents) > 1:
+                        return self._failed(
+                            "target_resolution_error",
+                            "Multiple visible parent controls matched the Windows locator scope.",
+                            metadata={
+                                "params": params.model_dump(mode="json", exclude_none=True),
+                                "parent_match_count": len(parent_matches),
+                                "visible_parent_match_count": len(visible_parents),
+                            },
+                        )
+                    scope = visible_parents[0]
+                else:
+                    scope = window
+                matches = self._matching_controls(scope, **target_kwargs)
+                visible_matches = [control for control in matches if self._control_is_visible(control)]
+                if not visible_matches:
+                    return self._passed()
                 return self._failed(
-                    "target_resolution_error",
-                    "Multiple visible parent controls matched the Windows locator scope.",
+                    "assertion_error",
+                    "Windows control is visible.",
                     metadata={
                         "params": params.model_dump(mode="json", exclude_none=True),
-                        "parent_match_count": len(parent_matches),
-                        "visible_parent_match_count": len(visible_parents),
+                        "match_count": len(matches),
+                        "visible_match_count": len(visible_matches),
                     },
                 )
-            scope = visible_parents[0]
-        else:
-            scope = window
-        target_kwargs = self._target_locator_kwargs(locator)
-        matches = self._matching_controls(scope, **target_kwargs)
-        visible_matches = [control for control in matches if self._control_is_visible(control)]
-        if not visible_matches:
-            return self._passed()
-        return self._failed(
-            "assertion_error",
-            "Windows control is visible.",
-            metadata={
-                "params": params.model_dump(mode="json", exclude_none=True),
-                "match_count": len(matches),
-                "visible_match_count": len(visible_matches),
-            },
-        )
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                attempts += 1
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _UIA_TRANSIENT_RETRY_MAX_SECONDS
+                remaining = deadline - now
+                if attempts >= _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
 
     @_windows_driver_tool("assertElementsOrder", description="Assert that Windows controls appear in the expected left-to-right or top-to-bottom order.")
     def assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
@@ -1214,26 +1244,64 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
         window = self._require_window()
-        coordinates: dict[int, float] = {}
-        control_identities: set[tuple | int] = set()
-        missing_indexes: list[int] = []
         horizontal = params.direction == "horizontal"
-        for index, element in enumerate(params.elements):
+        order_deadline: float | None = None
+        transient_deadline: float | None = None
+        transient_attempts = 0
+        while True:
+            coordinates: dict[int, float] = {}
+            control_identities: set[tuple | int] = set()
+            missing_indexes: list[int] = []
+            aux_windows: list[Any] | None = None
             try:
-                control = self._visible_control_from_locator(window, element.locator.model_dump(exclude_none=True), exact_control_titles=True)
-            except LookupError:
-                missing_indexes.append(index)
+                for index, element in enumerate(params.elements):
+                    locator_dict = element.locator.model_dump(exclude_none=True)
+                    try:
+                        control = self._visible_control_from_locator(window, locator_dict, exact_control_titles=True)
+                    except LookupError as exc:
+                        control = None
+                        if "Multiple visible" not in str(exc):
+                            if aux_windows is None:
+                                aux_windows = self._active_auxiliary_windows(window)
+                            for aux_window in aux_windows:
+                                with suppress(LookupError):
+                                    control = self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
+                                    break
+                        if control is None:
+                            missing_indexes.append(index)
+                            continue
+                    rect = self._element_rectangle(control)
+                    if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
+                        missing_indexes.append(index)
+                        continue
+                    if (runtime_id := self._element_runtime_id(control)) is not None:
+                        control_identities.add(runtime_id)
+                    elif (hwnd := self._native_win32_hwnd(control)) is not None:
+                        control_identities.add(hwnd)
+                    first, last = (rect["left"], rect["right"]) if horizontal else (rect["top"], rect["bottom"])
+                    coordinates[index] = (first + last) / 2
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                transient_attempts += 1
+                now = time.monotonic()
+                if transient_deadline is None:
+                    transient_deadline = now + _UIA_TRANSIENT_RETRY_MAX_SECONDS
+                remaining = transient_deadline - now
+                if transient_attempts >= _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
                 continue
-            rect = self._element_rectangle(control)
-            if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
-                missing_indexes.append(index)
-                continue
-            if (runtime_id := self._element_runtime_id(control)) is not None:
-                control_identities.add(runtime_id)
-            elif (hwnd := self._native_win32_hwnd(control)) is not None:
-                control_identities.add(hwnd)
-            first, last = (rect["left"], rect["right"]) if horizontal else (rect["top"], rect["bottom"])
-            coordinates[index] = (first + last) / 2
+
+            if params.require_all and missing_indexes:
+                now = time.monotonic()
+                if order_deadline is None:
+                    order_deadline = now + _ASSERT_ELEMENTS_ORDER_WAIT_SECONDS
+                remaining = order_deadline - now
+                if remaining > 0:
+                    time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
+                    continue
+            break
 
         total = len(params.elements)
         expected = params.expected_order if params.expected_order is not None else list(range(total))
@@ -1427,20 +1495,38 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _ui_snapshot(self) -> dict[str, object]:
         window = self._require_window()
-        state = {"count": 0, "truncated": False}
-        menu_elements: list[ElementTree.Element] = []
-        for menu_window in self._active_system_menu_windows(window):
-            if state["count"] >= UI_SNAPSHOT_MAX_NODES:
-                state["truncated"] = True
+        deadline: float | None = None
+        attempts = 0
+        while True:
+            state = {"count": 0, "truncated": False}
+            seen: set[Any] = set()
+            aux_elements: list[ElementTree.Element] = []
+            try:
+                for aux_window in self._active_auxiliary_windows(window):
+                    if state["count"] >= UI_SNAPSHOT_MAX_NODES:
+                        state["truncated"] = True
+                        break
+                    aux_el = self._extract_xml_element(aux_window, depth=1, seen=seen, state=state)
+                    if aux_el is not None:
+                        aux_elements.append(aux_el)
+                xml_root = self._extract_xml_element(window, depth=0, seen=seen, state=state)
+            except Exception as exc:
+                if not _is_transient_uia_com_error(exc):
+                    raise
+                attempts += 1
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + _UIA_TRANSIENT_RETRY_MAX_SECONDS
+                remaining = deadline - now
+                if attempts >= _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS or remaining <= 0:
+                    raise
+                time.sleep(min(remaining, _UIA_TRANSIENT_RETRY_POLL_SECONDS))
+            else:
                 break
-            menu_el = self._extract_xml_element(menu_window, depth=1, seen=set(), state=state)
-            if menu_el is not None:
-                menu_elements.append(menu_el)
-        xml_root = self._extract_xml_element(window, depth=0, seen=set(), state=state)
         if xml_root is None:
             return empty_compacted_envelope(empty_root_tag="Window", max_depth=UI_SNAPSHOT_MAX_DEPTH, max_xml_chars=UI_SNAPSHOT_MAX_XML_CHARS)
-        for menu_el in menu_elements:
-            xml_root.append(menu_el)
+        for aux_el in aux_elements:
+            xml_root.append(aux_el)
         try:
             compacted = compact_xml_element_tree(
                 xml_root,
@@ -2454,6 +2540,36 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     result.append(connected.window(handle=menu_hwnd).wrapper_object())
         return result
 
+    def _active_auxiliary_windows(self, window: Any) -> list[Any]:
+        result: list[Any] = []
+        seen_handles: set[int] = set()
+        for menu_window in self._active_system_menu_windows(window):
+            result.append(menu_window)
+            menu_hwnd = self._extract_window_handle(menu_window)
+            if menu_hwnd is not None:
+                seen_handles.add(menu_hwnd)
+
+        hwnd = self._real_window_handle(window)
+        if hwnd is None:
+            return result
+        seen_handles.add(hwnd)
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return result
+        popups = self._enumerate_visible_owned_popups(hwnd, target_pid, base_rect=None)
+        if not popups:
+            return result
+        with suppress(Exception):
+            application_cls = self._application_cls()
+            for popup_hwnd, _rect in reversed(popups):
+                if popup_hwnd in seen_handles:
+                    continue
+                seen_handles.add(popup_hwnd)
+                with suppress(Exception):
+                    connected = application_cls(backend=self.backend_kind).connect(handle=popup_hwnd)
+                    result.append(connected.window(handle=popup_hwnd).wrapper_object())
+        return result
+
     def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect | None) -> list[tuple[int, _WindowRect]]:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
             return []
@@ -2691,9 +2807,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             except LookupError as exc:
                 if "Multiple visible" in str(exc):
                     raise
-                for menu_window in self._active_system_menu_windows(window):
+                for aux_window in self._active_auxiliary_windows(window):
                     with suppress(LookupError):
-                        return self._visible_control_from_locator(menu_window, locator)
+                        return self._visible_control_from_locator(aux_window, locator)
                 raise
 
         kwargs: dict[str, Any] = {}
@@ -2711,9 +2827,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control = self._child_window(window=window, **kwargs)
         if control is not None and control.exists():
             return control.wrapper_object()
-        for menu_window in self._active_system_menu_windows(window):
+        for aux_window in self._active_auxiliary_windows(window):
             with suppress(LookupError):
-                return self._visible_control_from_locator(menu_window, locator, exact_control_titles=True)
+                return self._visible_control_from_locator(aux_window, locator, exact_control_titles=True)
         raise self._control_lookup_error(kwargs)
 
     @staticmethod

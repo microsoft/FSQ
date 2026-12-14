@@ -2358,7 +2358,10 @@ def test_windows_title_re_yaml_reaches_driver_through_step_runner(monkeypatch, t
     ],
 )
 def test_windows_elements_order_uses_live_scoped_bounds(monkeypatch, overrides, third_title, category, actual_order) -> None:
+    from fsq_agent.drivers.windows import _pywinauto
     from fsq_agent.drivers.windows._pywinauto import PywinautoWindowsDriver
+
+    monkeypatch.setattr(_pywinauto, "_ASSERT_ELEMENTS_ORDER_WAIT_SECONDS", 0.0)
 
     def control(title, x, y, *, visible=True, width=10, runtime_id=(1, 1)):
         return SimpleNamespace(
@@ -3448,3 +3451,102 @@ def test_windows_harness_capture_artifact_still_raises_when_target_window_is_act
 
     with pytest.raises(RuntimeError, match="PrintWindow failed for active bound window"):
         harness.capture_artifact("screenshot", "after", ctx, "step-render-fail", "settle")
+
+
+def test_pywinauto_driver_assert_elements_order_retries_transient_com_error(monkeypatch) -> None:
+    from fsq_agent.drivers.windows import _pywinauto
+    from fsq_agent.models import WindowsAssertElementsOrderParams
+
+    class COMError(Exception):
+        __module__ = "_ctypes"
+
+        def __init__(self, hresult: int, text: str = "UIA element not available") -> None:
+            super().__init__(text)
+            self.hresult = hresult
+
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=r"C:\Apps\demo.exe")
+    monkeypatch.setattr(driver, "_require_window", object)
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto.time, "sleep", sleeps.append)
+
+    calls = 0
+
+    def fake_visible_control(_window: object, locator: dict[str, object], *, exact_control_titles: bool = False) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise COMError(-2147220991)
+        return locator["title"]
+
+    monkeypatch.setattr(driver, "_visible_control_from_locator", fake_visible_control)
+    monkeypatch.setattr(
+        driver,
+        "_element_rectangle",
+        lambda ctrl: {"left": 10, "top": 10, "right": 50, "bottom": 30} if ctrl == "First" else {"left": 60, "top": 10, "right": 100, "bottom": 30},
+    )
+    monkeypatch.setattr(driver, "_element_runtime_id", lambda ctrl: (1,) if ctrl == "First" else (2,))
+
+    params = WindowsAssertElementsOrderParams(
+        direction="horizontal",
+        elements=[
+            {"locator": {"title": "First"}},
+            {"locator": {"title": "Second"}},
+        ],
+    )
+
+    result = driver._assert_elements_order(params)
+    assert result["status"] == "passed"
+    assert calls == 3
+    assert len(sleeps) == 1
+
+    # Genuine LookupError with require_all=False must remain single-snapshot (no retry/sleep).
+    sleeps.clear()
+    lookup_calls = 0
+
+    def missing_control(_window: object, _locator: dict[str, object], *, exact_control_titles: bool = False) -> object:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        raise LookupError("not found")
+
+    monkeypatch.setattr(driver, "_visible_control_from_locator", missing_control)
+    optional_params = WindowsAssertElementsOrderParams(
+        direction="horizontal",
+        require_all=False,
+        elements=params.elements,
+    )
+    missing_result = driver._assert_elements_order(optional_params)
+    assert missing_result["status"] == "failed"
+    assert missing_result["failure_category"] == "target_resolution_error"
+    assert missing_result["output"]["missing_indexes"] == [0, 1]
+    assert lookup_calls == 2
+    assert sleeps == []
+
+
+def test_pywinauto_driver_launch_app_settles_fresh_chromium_browser_only(monkeypatch) -> None:
+    from fsq_agent.drivers.windows import _pywinauto
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(_pywinauto.time, "sleep", sleeps.append)
+
+    driver = _pywinauto.PywinautoWindowsDriver(app_path=r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")
+    driver._owns_process = True
+    driver._bound_handle = 12345
+    monkeypatch.setattr(driver, "_is_win32_window_visible", lambda hwnd: hwnd == 12345)
+
+    driver._settle_browser_after_launch(r"c:\program files\microsoft\edge\application\msedge.exe")
+    assert sleeps == [_pywinauto._BROWSER_POST_LAUNCH_SETTLE_SECONDS]
+
+    sleeps.clear()
+    driver._settle_browser_after_launch(r"c:\program files\google\chrome\application\chrome.exe")
+    assert sleeps == [_pywinauto._BROWSER_POST_LAUNCH_SETTLE_SECONDS]
+
+    # Non-browser executable does not settle.
+    sleeps.clear()
+    driver._settle_browser_after_launch(r"c:\windows\system32\notepad.exe")
+    assert sleeps == []
+
+    # Borrowed browser session (_owns_process=False) does not settle.
+    sleeps.clear()
+    driver._owns_process = False
+    driver._settle_browser_after_launch(r"c:\program files\microsoft\edge\application\msedge.exe")
+    assert sleeps == []

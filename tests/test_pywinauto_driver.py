@@ -2391,6 +2391,7 @@ def test_assert_not_visible_and_assert_elements_order_do_not_poll(monkeypatch: p
         order_result = driver.assert_elements_order(
             WindowsAssertElementsOrderParams(
                 direction="horizontal",
+                require_all=False,
                 elements=[{"locator": {"title": "A"}}, {"locator": {"title": "B"}}],
             )
         )
@@ -3734,5 +3735,357 @@ def test_hover_on_two_step_approach_respects_control_window_edge_and_1px_bounds(
         events.clear()
         assert driver.hover_on(WindowsHoverOnParams(point={"x": 100, "y": 200}))["status"] == "passed"
         assert events == ["mouse_move:(102, 200)", "sleep:0.030", "mouse_move:(100, 200)"]
+    finally:
+        driver.close()
+
+
+def test_owned_popup_unified_in_resolve_ui_snapshot_and_elements_order_without_duplication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Rect:
+        def __init__(self, left: int, top: int, right: int, bottom: int) -> None:
+            self.left, self.top, self.right, self.bottom = left, top, right, bottom
+
+    class _Control:
+        def __init__(self, title: str, runtime_id: tuple[int, int], rect: _Rect, control_type: str = "ListItem") -> None:
+            self._title = title
+            self._rect = rect
+            self.element_info = SimpleNamespace(control_type=control_type, automation_id="", class_name="", runtime_id=runtime_id)
+
+        def window_text(self) -> str:
+            return self._title
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return self._rect
+
+        def children(self) -> list[Any]:
+            return []
+
+    class _PopupWindow:
+        def __init__(self, handle: int, title: str, items: list[_Control], class_name: str = "Chrome_WidgetWin_1") -> None:
+            self.handle = handle
+            self._title = title
+            self._items = items
+            self.element_info = SimpleNamespace(
+                control_type="Window",
+                automation_id="",
+                class_name=class_name,
+                runtime_id=(1, handle),
+                handle=handle,
+            )
+
+        def window_text(self) -> str:
+            return self._title
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return _Rect(100, 50, 420, 300)
+
+        def children(self) -> list[Any]:
+            return list(self._items)
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            ct = kwargs.get("control_type")
+            return [item for item in self._items if ct is None or item.element_info.control_type == ct]
+
+    class _MainWindow:
+        handle = 7001
+        element_info = SimpleNamespace(control_type="Window", automation_id="", class_name="Chrome_WidgetWin_1", runtime_id=(1, 7001), handle=7001)
+
+        def __init__(self, children: list[_Control]) -> None:
+            self._children = children
+
+        def window_text(self) -> str:
+            return "Edge"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> _Rect:
+            return _Rect(0, 0, 1200, 800)
+
+        def children(self) -> list[Any]:
+            return list(self._children)
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            ct = kwargs.get("control_type")
+            return [item for item in self._children if ct is None or item.element_info.control_type == ct]
+
+        def child_window(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(exists=lambda: False)
+
+    shared_ctrl = _Control("Shared Toolbar Node", (10, 1), _Rect(10, 10, 90, 40), control_type="Button")
+    lower_item = _Control("ZOrder Target", (10, 2), _Rect(110, 60, 250, 90))
+    top_item = _Control("ZOrder Target", (10, 3), _Rect(110, 60, 250, 90))
+    popup_first = _Control("Omnibox First", (10, 4), _Rect(110, 100, 300, 130))
+    popup_second = _Control("Omnibox Second", (10, 5), _Rect(110, 140, 300, 170))
+    menu_window = _PopupWindow(7050, "System", [], class_name="#32768")
+    lower_popup = _PopupWindow(7060, "Lower Flyout", [lower_item])
+    top_popup = _PopupWindow(7070, "Downloads Flyout", [shared_ctrl, top_item, popup_first, popup_second])
+    main_window = _MainWindow([shared_ctrl])
+
+    popup_map = {7050: menu_window, 7060: lower_popup, 7070: top_popup}
+    connect_calls: list[int] = []
+
+    class _FakeApplication:
+        def __init__(self, *, backend: str) -> None:
+            self.backend = backend
+
+        def connect(self, *, handle: int) -> Any:
+            connect_calls.append(handle)
+            win = popup_map[handle]
+            return SimpleNamespace(window=lambda handle: SimpleNamespace(wrapper_object=lambda: win))
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_real_window_handle", lambda w: 7001 if w is main_window else None)
+    monkeypatch.setattr(driver, "_window_process_id", lambda hwnd: 8800 if hwnd == 7001 else None)
+    monkeypatch.setattr(driver, "_active_system_menu_windows", lambda _window: [menu_window])
+    # _enumerate_visible_owned_popups returns bottom-to-top painting order; 7070 is topmost and 7050 is already in system menus.
+    monkeypatch.setattr(
+        driver,
+        "_enumerate_visible_owned_popups",
+        lambda hwnd, pid, base_rect: [
+            (7050, (100, 50, 420, 300)),
+            (7060, (100, 50, 420, 300)),
+            (7070, (100, 50, 420, 300)),
+        ],
+    )
+    monkeypatch.setattr(driver, "_application_cls", lambda: _FakeApplication)
+
+    try:
+        # Handle 7050 deduplicated; top_popup (7070) searched before lower_popup (7060).
+        resolved_literal = driver._resolve_control_once({"title": "ZOrder Target", "control_type": "ListItem"})
+        assert resolved_literal is top_item
+        assert connect_calls == [7070, 7060]
+
+        resolved_regex = driver._resolve_control_once({"title_re": "^Omnibox First$", "control_type": "ListItem"})
+        assert resolved_regex is popup_first
+
+        # _ui_snapshot includes popup items and does NOT duplicate shared_ctrl already in main_window.
+        snap = driver._ui_snapshot()
+        assert snap["format"] == "xml"
+        assert "Omnibox First" in snap["xml"]
+        assert snap["xml"].count("Shared Toolbar Node") == 1
+
+        # Active auxiliary popup is NOT starved when main window hits UI_SNAPSHOT_MAX_NODES.
+        monkeypatch.setattr(_pywinauto, "UI_SNAPSHOT_MAX_NODES", 10)
+        main_window._children = [shared_ctrl, *(_Control(f"DOM Node {i}", (20, i), _Rect(10, 50 + i, 90, 70 + i), control_type="Text") for i in range(25))]
+        capped_snap = driver._ui_snapshot()
+        assert capped_snap["format"] == "xml"
+        assert "Omnibox First" in capped_snap["xml"]
+        assert capped_snap["xml"].count("Shared Toolbar Node") == 1
+
+        # _assert_elements_order falls back to auxiliary windows on non-ambiguous LookupError.
+        order_result = driver._assert_elements_order(
+            WindowsAssertElementsOrderParams(
+                direction="vertical",
+                elements=[
+                    {"locator": {"title": "Omnibox First", "control_type": "ListItem"}},
+                    {"locator": {"title": "Omnibox Second", "control_type": "ListItem"}},
+                ],
+            )
+        )
+        assert order_result["status"] == "passed"
+        assert order_result["output"]["actual_order"] == [0, 1]
+    finally:
+        driver.close()
+
+
+def test_assert_elements_order_polls_when_require_all_true_and_element_appears_on_second_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+    snapshot_calls = 0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", object)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _window: [])
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep))
+
+    def fake_visible_control(_window: object, locator: dict[str, Any], *, exact_control_titles: bool = False) -> str:
+        nonlocal snapshot_calls
+        title = str(locator["title"])
+        if title == "First":
+            snapshot_calls += 1
+            return "First"
+        if snapshot_calls == 1:
+            raise LookupError("transiently missing")
+        return "Second"
+
+    monkeypatch.setattr(driver, "_visible_control_from_locator", fake_visible_control)
+    monkeypatch.setattr(
+        driver,
+        "_element_rectangle",
+        lambda ctrl: {"left": 10, "top": 10, "right": 50, "bottom": 30} if ctrl == "First" else {"left": 60, "top": 10, "right": 100, "bottom": 30},
+    )
+    monkeypatch.setattr(driver, "_element_runtime_id", lambda ctrl: (1,) if ctrl == "First" else (2,))
+
+    try:
+        result = driver.assert_elements_order(
+            WindowsAssertElementsOrderParams(
+                direction="horizontal",
+                require_all=True,
+                elements=[{"locator": {"title": "First"}}, {"locator": {"title": "Second"}}],
+            )
+        )
+        assert result["status"] == "passed"
+        assert snapshot_calls == 2
+        assert sleeps == [pytest.approx(_pywinauto._LOCATOR_LOOKUP_POLL_SECONDS)]
+
+        # Pure ordering mismatch returns assertion_error immediately without extra wait.
+        sleeps.clear()
+        mismatch = driver.assert_elements_order(
+            WindowsAssertElementsOrderParams(
+                direction="horizontal",
+                require_all=True,
+                expected_order=[1, 0],
+                elements=[{"locator": {"title": "First"}}, {"locator": {"title": "Second"}}],
+            )
+        )
+        assert mismatch["status"] == "failed"
+        assert mismatch["failure_category"] == "assertion_error"
+        assert sleeps == []
+    finally:
+        driver.close()
+
+
+def test_ui_snapshot_and_assert_not_visible_retry_transient_com_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    class _FlakyWindow:
+        def __init__(self) -> None:
+            self.extract_calls = 0
+            self.descendant_calls = 0
+
+        @property
+        def element_info(self) -> Any:
+            self.extract_calls += 1
+            if self.extract_calls == 1:
+                raise _FakeCOMError(-2147220991)
+            return SimpleNamespace(control_type="Window", automation_id="", class_name="Edge", runtime_id=(1, 1))
+
+        def window_text(self) -> str:
+            return "Edge"
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def is_visible(self) -> bool:
+            return True
+
+        def rectangle(self) -> Any:
+            return SimpleNamespace(left=0, top=0, right=800, bottom=600)
+
+        def children(self) -> list[Any]:
+            return []
+
+        def descendants(self, **kwargs: Any) -> list[Any]:
+            self.descendant_calls += 1
+            if self.descendant_calls == 1:
+                raise _FakeCOMError(-2147220991)
+            return []
+
+    flaky_window = _FlakyWindow()
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_require_window", lambda: flaky_window)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _window: [])
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=fake_monotonic, sleep=fake_sleep))
+
+    try:
+        snap = driver._ui_snapshot()
+        assert snap["format"] == "xml"
+        assert "Edge" in snap["xml"]
+        assert sleeps == [pytest.approx(_pywinauto._UIA_TRANSIENT_RETRY_POLL_SECONDS)]
+
+        sleeps.clear()
+        result = driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Toast"}))
+        assert result["status"] == "passed"
+        assert flaky_window.descendant_calls == 2
+        assert sleeps == [pytest.approx(_pywinauto._UIA_TRANSIENT_RETRY_POLL_SECONDS)]
+
+        # Non-transient COMError propagates immediately without sleeping.
+        sleeps.clear()
+        monkeypatch.setattr(driver, "_matching_controls", lambda *_a, **_kw: (_ for _ in ()).throw(_FakeCOMError(-2147467259)))
+        with pytest.raises(_FakeCOMError):
+            driver._assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Toast"}))
+        assert sleeps == []
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_type_text_waits_for_focus_and_clear_settle(monkeypatch: pytest.MonkeyPatch, clear: bool) -> None:
+    hwnd = 7010
+    events: list[str] = []
+    window = _FakeInteractiveWindow(hwnd, 8800, events, {"iconic": False, "focused": False})
+
+    class _Control:
+        def click_input(self) -> None:
+            events.append("click_input")
+
+        def set_focus(self) -> None:
+            events.append("set_focus")
+
+        def type_keys(self, text: str, **kwargs: Any) -> None:
+            events.append(f"type_keys:{text}:with_spaces={kwargs.get('with_spaces')}:set_foreground={kwargs.get('set_foreground')}")
+
+    def _fake_sleep(seconds: float) -> None:
+        events.append(f"sleep:{seconds:.3f}")
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Edge")
+    driver._bound_handle = hwnd
+    monkeypatch.setattr(driver, "_resolve_main_window", lambda **kwargs: window)
+    monkeypatch.setattr(driver, "_control_with_retry_flag", lambda _params: (_Control(), False))
+    monkeypatch.setattr(driver, "_is_win32_window", lambda handle: handle == hwnd)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _handle: False)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: hwnd)
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=_fake_sleep))
+
+    try:
+        result = driver.type_text(WindowsTypeTextParams(locator={"control_type": "Edit", "automation_id": "view_1017"}, text="https://example.com", clear=clear))
+        assert result["status"] == "passed"
+        expected = ["click_input", "set_focus"]
+        if clear:
+            expected.append("type_keys:^a{BACKSPACE}:with_spaces=True:set_foreground=False")
+        expected.extend(
+            [
+                f"sleep:{_pywinauto._TYPE_TEXT_CLEAR_SETTLE_SECONDS:.3f}",
+                "type_keys:https://example.com:with_spaces=True:set_foreground=False",
+            ]
+        )
+        assert events == expected
     finally:
         driver.close()

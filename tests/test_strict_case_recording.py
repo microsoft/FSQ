@@ -272,6 +272,17 @@ def test_record_dynamic_run_writes_strict_yaml_with_runtime_secret_and_wait(tmp_
         RunEvent(
             run_id="recorded-run",
             task_id="task-1",
+            type="tool_call_completed",
+            title="Tool call completed",
+            tool_name="wait_ms",
+            payload={"tool_origin": "common", "replay": {"kind": "fsq_command", "alias": "waitMs"}, "duration_ms": 1, "reason": "settle"},
+        ),
+    )
+    _write_event(
+        events_path,
+        RunEvent(
+            run_id="recorded-run",
+            task_id="task-1",
             type="tool_call_started",
             title="Tool call started",
             tool_name="input_text",
@@ -292,17 +303,6 @@ def test_record_dynamic_run_writes_strict_yaml_with_runtime_secret_and_wait(tmp_
             payload={"tool_origin": "platform", "capability_name": "input_text", "replay": {"kind": "fsq_command", "alias": "inputText"}, "status": "passed"},
         ),
     )
-    _write_event(
-        events_path,
-        RunEvent(
-            run_id="recorded-run",
-            task_id="task-1",
-            type="tool_call_completed",
-            title="Tool call completed",
-            tool_name="wait_ms",
-            payload={"tool_origin": "common", "replay": {"kind": "fsq_command", "alias": "waitMs"}, "duration_ms": 1, "reason": "settle"},
-        ),
-    )
 
     recording = _record_with_service(run_dir=run_dir, task=task, result=result, settings=settings)
 
@@ -311,8 +311,8 @@ def test_record_dynamic_run_writes_strict_yaml_with_runtime_secret_and_wait(tmp_
     docs = list(yaml.safe_load_all((run_dir / "recorded.fsq.yaml").read_text(encoding="utf-8")))
     assert json.loads((run_dir / "recording.json").read_text())["required_runtime_secret_names"] == ["TEST_ACCOUNT_PASSWORD"]
     assert docs[1] == [
-        {"inputText": {"text": "TEST_ACCOUNT_PASSWORD", "textType": "runtimeSecret", "target": "Password field"}},
         {"waitMs": {"duration_ms": 1, "reason": "settle"}},
+        {"inputText": {"text": "TEST_ACCOUNT_PASSWORD", "textType": "runtimeSecret", "target": "Password field"}},
     ]
     manifest = json.loads((run_dir / "recording.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "recorded"
@@ -1360,3 +1360,287 @@ def test_draft_retains_unresolved_visual_obligation_without_runtime_capture_args
     assert "unverified" in " ".join(metadata["warnings"]).lower()
     assert metadata["unverified_assertions"][0]["disposition"] == "unverified"
     assert metadata["unverified_assertions"][0]["ai_assertion"] == assertion
+
+
+def test_record_dynamic_windows_sanitizes_volatile_browser_locators(tmp_path: Path) -> None:
+    import re
+
+    run_dir = tmp_path / "runs" / "win-sanitize-locators"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+
+    recorded_steps = [
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "view_1017",
+                    "title": "https://www.bing.com/search?q=fsq&zx=1797135579014",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "custom_url_edit",
+                    "title": "http://localhost:8080/app?token=abc",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "Edit",
+                    "automation_id": "view_1017",
+                    "title": "Address and search bar",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "TabItem",
+                    "title_re": "^New tab - Memory usage: 142 MB.*",
+                }
+            },
+        ),
+        (
+            "click_on",
+            "clickOn",
+            {
+                "locator": {
+                    "control_type": "TabItem",
+                    "title": "New tab (1) - Memory usage: 98 MB",
+                }
+            },
+        ),
+        (
+            "assert_elements_order",
+            "assertElementsOrder",
+            {
+                "direction": "horizontal",
+                "elements": [
+                    {"locator": {"control_type": "TabItem", "title_re": "^Tab A - Memory usage.*"}},
+                    {"locator": {"control_type": "Button", "title": "New tab"}},
+                ],
+            },
+        ),
+    ]
+    for idx, (tool_name, alias, params) in enumerate(recorded_steps):
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-sanitize-locators",
+                task_id="task-1",
+                type="tool_call_started",
+                title=f"Start {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                tool_arguments=params,
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                },
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-sanitize-locators",
+                task_id="task-1",
+                type="tool_call_completed",
+                title=f"Step {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "step_kind": "assertion" if tool_name.startswith("assert_") else "action",
+                    "status": "passed",
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "safe_replay_params": params,
+                    "result": {"status": "passed"},
+                },
+            ),
+        )
+
+    settings = Settings()
+    settings.harness.platform = "windows"
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id="win-sanitize-locators", path=run_dir / "report.md"),
+    )
+    recording = _record_with_service(
+        run_dir=run_dir,
+        task=Task(id="task-1", description="Sanitize browser locators"),
+        result=result,
+        settings=settings,
+        publication_directory=None,
+    )
+    assert recording.status == "recorded"
+    assert recording.recorded_case_path is not None
+    commands = list(yaml.safe_load_all(recording.recorded_case_path.read_text(encoding="utf-8")))[1]
+
+    # 1. Edit view_1017 with https URL strips volatile title.
+    assert commands[0] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "view_1017"}}}
+    # 2. Any Edit with automation_id and http URL strips volatile title.
+    assert commands[1] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "custom_url_edit"}}}
+    # 3. Edit with non-URL title is preserved.
+    assert commands[2] == {"clickOn": {"locator": {"control_type": "Edit", "automation_id": "view_1017", "title": "Address and search bar"}}}
+    # 4. TabItem title_re strips ' - Memory usage...' tail.
+    assert commands[3] == {"clickOn": {"locator": {"control_type": "TabItem", "title_re": "^New tab"}}}
+    # 5. TabItem literal title containing ' - Memory usage' converts to escaped prefix title_re.
+    tab_locator = commands[4]["clickOn"]["locator"]
+    assert "title" not in tab_locator
+    assert re.search(tab_locator["title_re"], "New tab (1) - Memory usage: 210 MB")
+    assert re.search(tab_locator["title_re"], "New tab (1)")
+    assert not re.search(tab_locator["title_re"], "Other tab")
+    # 6. Nested elements[*].locator sanitized; unrelated Button locator untouched.
+    order_elements = commands[5]["assertElementsOrder"]["elements"]
+    assert order_elements[0]["locator"] == {"control_type": "TabItem", "title_re": "^Tab A"}
+    assert order_elements[1]["locator"] == {"control_type": "Button", "title": "New tab"}
+
+
+def test_prune_recorded_detours_conservative_rules_and_end_to_end_recording(tmp_path: Path) -> None:
+    from fsq_agent.execution.recording import _prune_recorded_detours
+
+    # Sole waitMs is preserved (never emptied).
+    sole_wait, sole_notes = _prune_recorded_detours([{"waitMs": {"duration_ms": 250, "reason": "sole"}}])
+    assert sole_wait == [{"waitMs": {"duration_ms": 250, "reason": "sole"}}]
+    assert sole_notes == []
+
+    # Consecutive waitMs collapse and cap at 5000ms, preserving first non-empty reason.
+    capped, cap_notes = _prune_recorded_detours(
+        [
+            {"launchApp": {}},
+            {"waitMs": {"duration_ms": 3000}},
+            {"waitMs": {"duration_ms": 4000, "reason": "page load"}},
+            {"assertVisible": {"locator": {"control_type": "Button", "title": "OK"}}},
+        ]
+    )
+    assert capped == [
+        {"launchApp": {}},
+        {"waitMs": {"duration_ms": 5000, "reason": "page load"}},
+        {"assertVisible": {"locator": {"control_type": "Button", "title": "OK"}}},
+    ]
+    assert len(cap_notes) == 1
+
+    # End-to-end Windows recording exercises all 3 conservative rules while preserving legitimate ESC & assertions.
+    run_dir = tmp_path / "runs" / "win-prune-detours"
+    run_dir.mkdir(parents=True)
+    events_path = run_dir / "events.jsonl"
+    recorded_steps: list[tuple[str, str, dict[str, object]]] = [
+        ("launch_app", "launchApp", {}),
+        # Cancelled clickOn -> ESC -> re-click on same locator with anchor (drops first clickOn + ESC).
+        ("click_on", "clickOn", {"target": "First try", "locator": {"control_type": "Button", "title": "Settings"}}),
+        ("press_key", "pressKey", {"key": "{ESC}"}),
+        ("click_on", "clickOn", {"target": "Retry", "locator": {"control_type": "Button", "title": "Settings"}, "anchor": {"x": 0.25, "y": 0.5}}),
+        # Cancelled hoverOn -> ESC (drops both).
+        ("hover_on", "hoverOn", {"locator": {"control_type": "TabItem", "title": "New tab"}}),
+        ("press_key", "pressKey", {"key": "Escape"}),
+        # Consecutive waitMs (merged into 900ms keeping first non-empty reason).
+        ("wait_ms", "waitMs", {"duration_ms": 400, "reason": "settle menu"}),
+        ("wait_ms", "waitMs", {"duration_ms": 500, "reason": "second wait"}),
+        # Different-locator click -> ESC -> click is NOT pruned (legitimate dialog dismissal).
+        ("click_on", "clickOn", {"locator": {"control_type": "Button", "title": "Open Dialog"}}),
+        ("press_key", "pressKey", {"key": "{ESC}"}),
+        ("click_on", "clickOn", {"locator": {"control_type": "Button", "title": "Continue"}}),
+        # Assertion & typeText are never dropped; trailing waitMs is dropped.
+        ("type_text", "typeText", {"locator": {"control_type": "Edit", "automation_id": "view_1017"}, "text": "hello"}),
+        ("assert_visible", "assertVisible", {"locator": {"control_type": "Button", "title": "Continue"}}),
+        ("wait_ms", "waitMs", {"duration_ms": 200, "reason": "trailing"}),
+    ]
+    for idx, (tool_name, alias, params) in enumerate(recorded_steps):
+        if tool_name == "wait_ms":
+            _write_event(
+                events_path,
+                RunEvent(
+                    run_id="win-prune-detours",
+                    task_id="task-1",
+                    type="tool_call_completed",
+                    title=f"Wait {idx}",
+                    tool_name="wait_ms",
+                    payload={"tool_origin": "common", "replay": {"kind": "fsq_command", "alias": "waitMs"}, **params},
+                ),
+            )
+            continue
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-prune-detours",
+                task_id="task-1",
+                type="tool_call_started",
+                title=f"Start {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                tool_arguments=params,
+                payload={"tool_origin": "platform", "capability_name": tool_name, "replay": {"kind": "fsq_command", "alias": alias}},
+            ),
+        )
+        _write_event(
+            events_path,
+            RunEvent(
+                run_id="win-prune-detours",
+                task_id="task-1",
+                type="tool_call_completed",
+                title=f"Step {idx}",
+                tool_name=tool_name,
+                tool_call_id=f"call-{idx}",
+                payload={
+                    "tool_origin": "platform",
+                    "capability_name": tool_name,
+                    "step_kind": "assertion" if tool_name.startswith("assert_") else "action",
+                    "status": "passed",
+                    "replay": {"kind": "fsq_command", "alias": alias},
+                    "safe_replay_params": params,
+                    "result": {"status": "passed"},
+                },
+            ),
+        )
+
+    settings = Settings()
+    settings.harness.platform = "windows"
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id="win-prune-detours", path=run_dir / "report.md"),
+    )
+    recording = _record_with_service(
+        run_dir=run_dir,
+        task=Task(id="task-1", description="Prune conservative Explore detours"),
+        result=result,
+        settings=settings,
+        publication_directory=None,
+    )
+    assert recording.status == "recorded"
+    assert recording.validation_status == "passed"
+    assert recording.recorded_case_path is not None
+    commands = list(yaml.safe_load_all(recording.recorded_case_path.read_text(encoding="utf-8")))[1]
+    assert commands == [
+        {"launchApp": {}},
+        {"clickOn": {"target": "Retry", "locator": {"control_type": "Button", "title": "Settings"}, "anchor": {"x": 0.25, "y": 0.5}}},
+        {"waitMs": {"duration_ms": 900, "reason": "settle menu"}},
+        {"clickOn": {"locator": {"control_type": "Button", "title": "Open Dialog"}}},
+        {"pressKey": {"key": "{ESC}"}},
+        {"clickOn": {"locator": {"control_type": "Button", "title": "Continue"}}},
+        {"typeText": {"locator": {"control_type": "Edit", "automation_id": "view_1017"}, "text": "hello", "textType": "literal"}},
+        {"assertVisible": {"locator": {"control_type": "Button", "title": "Continue"}}},
+    ]
+    assert len(recording.warnings) == 4
+    manifest = json.loads((run_dir / "recording.json").read_text(encoding="utf-8"))
+    assert manifest["warnings"] == list(recording.warnings)

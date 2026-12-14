@@ -2333,3 +2333,150 @@ def test_guest_provider_snapshot_rejects_azure_credential_mode_for_explore_and_s
     assert exc_info.value.code == ApplicationErrorCode.CONFIGURATION_INVALID
     assert exc_info.value.details == {"provider": "azure_openai", "auth_mode": "credential", "sandbox": "wsb"}
     assert "Windows Sandbox" in exc_info.value.message
+
+
+def _setup_disposable_boot_mocks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[SandboxCommandSpec, list[tuple[object, ...]]]:
+    from contextlib import nullcontext
+
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+
+    events: list[tuple[object, ...]] = []
+    monkeypatch.setattr(runner, "_reject_unsupported_wsb_provider", lambda _root: None)
+    monkeypatch.setattr(runner, "_require_wsb_executable", lambda: tmp_path / "wsb.exe")
+    monkeypatch.setattr(runner, "slot_lock", nullcontext)
+    monkeypatch.setattr(runner, "_ensure_no_running_sandboxes", lambda _wsb: None)
+    monkeypatch.setattr(runner, "_wsb_slot", lambda _root, _wsb: type("_Slot", (), {"validate_mounts": staticmethod(lambda _m: None)})())
+    monkeypatch.setattr(runner, "resolve_sandbox_mounts_and_guest_app", lambda **_kw: ((), None, []))
+    monkeypatch.setattr(runner, "_discover_python_mounts", lambda: (tmp_path / "py", (tmp_path / "site",), None))
+    monkeypatch.setattr(runner, "_build_guest_cli_args", lambda _spec, **_kw: ([], ["--version"]))
+    monkeypatch.setattr(runner, "_prepare_guest_user_config_snapshot", lambda **_kw: None)
+    monkeypatch.setattr(runner, "_stage_sandbox_files", lambda **_kw: None)
+    monkeypatch.setattr(runner, "_stage_guest_target_spec", lambda _spec, _dir: None)
+    monkeypatch.setattr(runner, "_share_sandbox_folders", lambda _wsb, **kw: events.append(("share", kw["sandbox_id"])))
+    monkeypatch.setattr(runner, "_minimize_sandbox_client_window", lambda: events.append(("minimize",)))
+    monkeypatch.setattr(runner, "_run_wsb_command", lambda _wsb, args, **_kw: events.append(("wsb_cmd", args[0], args[2] if len(args) > 2 else None)))
+    monkeypatch.setattr(runner, "_stop_sandbox_instance", lambda _wsb, sid: events.append(("stop", sid)))
+    monkeypatch.setattr(runner, "_terminate_process_safely", lambda proc, **_kw: events.append(("terminate", proc)) if proc is not None else None)
+    monkeypatch.setattr(runner, "_project_guest_result", lambda _spec, _rec: None)
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+
+    class _FakeProc:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __repr__(self) -> str:
+            return f"FakeProc({self.label})"
+
+    monkeypatch.setattr(
+        runner,
+        "_connect_and_background_sandbox_window",
+        lambda _wsb, *, sandbox_id: (events.append(("connect", sandbox_id)), _FakeProc(f"connect-{sandbox_id}"))[1],
+    )
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *_a, **_kw: (events.append(("user_run",)), _FakeProc("exec"))[1])
+    monkeypatch.setattr(
+        runner,
+        "_stream_and_collect_guest_result",
+        lambda **_kw: (0, {"type": "result", "status": "success", "result": {}}, ""),
+    )
+    spec = SandboxCommandSpec(
+        kind="case_test",
+        current_directory=tmp_path,
+        output_format="json",
+        non_interactive=True,
+        case_paths=(tmp_path / "sample.fsq.yaml",),
+        user_config_root=tmp_path / "host_fsq",
+    )
+    return spec, events
+
+
+def test_disposable_sandbox_boot_retries_once_on_transient_error_and_succeeds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+
+    spec, events = _setup_disposable_boot_mocks(monkeypatch, tmp_path)
+    start_calls = 0
+
+    def _start(_wsb: Path, *, mounts: object) -> str:
+        nonlocal start_calls
+        start_calls += 1
+        sid = f"wsb-{start_calls}"
+        events.append(("start", sid))
+        return sid
+
+    login_calls = 0
+
+    def _wait_login(_wsb: Path, *, sandbox_id: str) -> None:
+        nonlocal login_calls
+        login_calls += 1
+        events.append(("login", sandbox_id))
+        if login_calls == 1:
+            raise runner._sandbox_unavailable("ExistingLogin timed out", "Retry", details={"stage": "existing_login"})
+
+    monkeypatch.setattr(runner, "_start_sandbox_instance", _start)
+    monkeypatch.setattr(runner, "_wait_for_existing_login_session", _wait_login)
+
+    outcome = execute_in_windows_sandbox(spec)
+    assert outcome.exit_code == 0
+    assert start_calls == 2
+    assert ("stop", "wsb-1") in events
+    assert ("sleep", 2.0) in events
+    assert events.count(("user_run",)) == 1
+    assert ("stop", "wsb-2") in events
+
+
+def test_disposable_sandbox_boot_does_not_retry_unmanaged_wsb_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+
+    spec, events = _setup_disposable_boot_mocks(monkeypatch, tmp_path)
+
+    def _unmanaged_running(_wsb: Path) -> None:
+        raise runner._sandbox_unavailable(
+            "Another Windows Sandbox instance is already running.",
+            "Stop it first.",
+            details={"running_count": 1},
+        )
+
+    start_calls = 0
+
+    def _start(_wsb: Path, *, mounts: object) -> str:
+        nonlocal start_calls
+        start_calls += 1
+        return f"wsb-{start_calls}"
+
+    monkeypatch.setattr(runner, "_ensure_no_running_sandboxes", _unmanaged_running)
+    monkeypatch.setattr(runner, "_start_sandbox_instance", _start)
+
+    with pytest.raises(ApplicationError, match="Another Windows Sandbox instance is already running"):
+        execute_in_windows_sandbox(spec)
+
+    assert start_calls == 0
+    assert ("sleep", 2.0) not in events
+
+
+def test_disposable_sandbox_boot_propagates_error_after_second_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli import _windows_sandbox as runner
+
+    spec, events = _setup_disposable_boot_mocks(monkeypatch, tmp_path)
+    start_calls = 0
+
+    def _start(_wsb: Path, *, mounts: object) -> str:
+        nonlocal start_calls
+        start_calls += 1
+        sid = f"wsb-fail-{start_calls}"
+        events.append(("start", sid))
+        return sid
+
+    def _connect(_wsb: Path, *, sandbox_id: str) -> object:
+        events.append(("connect", sandbox_id))
+        raise runner._sandbox_unavailable("Connect failed", "Retry", details={"stage": "connect"})
+
+    monkeypatch.setattr(runner, "_start_sandbox_instance", _start)
+    monkeypatch.setattr(runner, "_connect_and_background_sandbox_window", _connect)
+
+    with pytest.raises(ApplicationError, match="Connect failed"):
+        execute_in_windows_sandbox(spec)
+
+    assert start_calls == 2
+    assert ("stop", "wsb-fail-1") in events
+    assert ("stop", "wsb-fail-2") in events
+    assert events.count(("sleep", 2.0)) == 1
+    assert ("user_run",) not in events

@@ -609,25 +609,39 @@ def _execute_in_locked_sandbox(
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
         _stage_guest_target_spec(spec, staging_dir)
 
-        sandbox_id = _start_sandbox_instance(wsb_executable, mounts=resolved_mounts)
-        _share_sandbox_folders(
-            wsb_executable,
-            sandbox_id=sandbox_id,
-            staging_dir=staging_dir,
-            python_base=python_base,
-            site_packages=site_packages_dirs,
-            package_root=package_root,
-            snapshot_fsq_dir=snapshot_fsq_dir,
-            host_mount_root=mirror,
-            guest_mount_root=guest_mount_root,
-        )
-        if on_live_runs is not None:
-            close_live_runs = on_live_runs(mirror / ".fsq/runs/windows")
+        for boot_attempt in range(1, _DISPOSABLE_BOOT_MAX_ATTEMPTS + 1):
+            try:
+                sandbox_id = _start_sandbox_instance(wsb_executable, mounts=resolved_mounts)
+                _share_sandbox_folders(
+                    wsb_executable,
+                    sandbox_id=sandbox_id,
+                    staging_dir=staging_dir,
+                    python_base=python_base,
+                    site_packages=site_packages_dirs,
+                    package_root=package_root,
+                    snapshot_fsq_dir=snapshot_fsq_dir,
+                    host_mount_root=mirror,
+                    guest_mount_root=guest_mount_root,
+                )
+                if on_live_runs is not None and close_live_runs is None:
+                    close_live_runs = on_live_runs(mirror / ".fsq/runs/windows")
 
-        connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=sandbox_id)
-        _wait_for_existing_login_session(wsb_executable, sandbox_id=sandbox_id)
-        _minimize_sandbox_client_window()
-        _run_wsb_command(wsb_executable, ["exec", "--id", sandbox_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
+                connect_proc = _connect_and_background_sandbox_window(wsb_executable, sandbox_id=sandbox_id)
+                _wait_for_existing_login_session(wsb_executable, sandbox_id=sandbox_id)
+                _minimize_sandbox_client_window()
+                _run_wsb_command(wsb_executable, ["exec", "--id", sandbox_id, "-r", "System", "-c", rf"{_GUEST_OUT_DIR}\_setup.cmd", "--raw"], timeout=30.0)
+                break
+            except ApplicationError as exc:
+                cancelled = cancel_check is not None and cancel_check()
+                if boot_attempt >= _DISPOSABLE_BOOT_MAX_ATTEMPTS or cancelled or not _is_retryable_disposable_boot_error(exc):
+                    raise
+                _terminate_process_safely(connect_proc)
+                connect_proc = None
+                if sandbox_id is not None:
+                    with contextlib.suppress(Exception):
+                        _stop_sandbox_instance(wsb_executable, sandbox_id)
+                    sandbox_id = None
+                time.sleep(_DISPOSABLE_BOOT_RETRY_DELAY_SECONDS)
 
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _run_sandbox_setup_commands(
@@ -1021,6 +1035,15 @@ def _cleanup_staging_dir_best_effort(staging_dir: Path) -> None:
             return
         if attempt < 7:
             time.sleep(0.25)
+
+
+_DISPOSABLE_BOOT_MAX_ATTEMPTS = 2
+_DISPOSABLE_BOOT_RETRY_DELAY_SECONDS = 2.0
+_DISPOSABLE_BOOT_RETRYABLE_STAGES = frozenset({"start", "share", "connect", "existing_login", "exec"})
+
+
+def _is_retryable_disposable_boot_error(exc: ApplicationError) -> bool:
+    return exc.category == ApplicationErrorCategory.UNAVAILABLE and exc.details.get("stage") in _DISPOSABLE_BOOT_RETRYABLE_STAGES
 
 
 def _sandbox_unavailable(message: str, action: str, *, details: dict[str, object] | None = None) -> ApplicationError:
