@@ -100,6 +100,7 @@ SW_SHOWMINNOACTIVE = 7
 SMTO_ERRORONEXIT = 0x0020
 GW_OWNER = 4
 _SYSTEM_MENU_WINDOW_CLASS = "#32768"
+_MIN_HIDDEN_OWNER_WIDGET_EXTENT = 32
 _SYSTEM_MENU_HOVER_SETTLE_SECONDS = 0.05
 _RIGHT_CLICK_HOVER_SETTLE_SECONDS = 0.05
 _HOVER_APPROACH_OFFSET_PX = 2
@@ -464,6 +465,14 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                         self._session_binding_mode = "borrowed"
                         self._borrowed_single_window_handle = hwnd
                         return resolved[0], resolved[1], hwnd, False
+            if self._session_binding_mode is not None and not has_post_launch_candidates:
+                for hwnd, pid in self._enumerate_post_launch_companion_window_handles(target_norm):
+                    resolved = self._try_connect_window_handle(application_cls, hwnd, wait_for=wait_for)
+                    if resolved is not None:
+                        self._session_binding_mode = "post_launch"
+                        self._borrowed_single_window_handle = None
+                        borrowed = pid in self._pre_existing_pids or pid in self._pre_existing_all_pids
+                        return resolved[0], resolved[1], hwnd, (False if borrowed else None)
             raise LookupError("No visible top-level window matched the configured Windows executable.")
 
         if self.window_title_re:
@@ -553,6 +562,71 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 elif self._resolve_verified_host_frame_candidates([(hwnd, pid)], target_norm):
                     has_hidden_post_launch_candidates = True
         return new_direct_candidates, restored_pre_existing_candidates, host_frame_candidates, has_hidden_post_launch_candidates
+
+    def _enumerate_post_launch_companion_window_handles(self, target_norm: str) -> list[tuple[int, int]]:
+        if not self._launched:
+            return []
+        primary_candidates: list[tuple[int, int]] = []
+        hidden_owner_candidates: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        raw_handles = self._enumerate_visible_top_level_handles()
+        for hwnd in raw_handles:
+            if hwnd <= 0 or hwnd in seen or hwnd in self._pre_existing_handles:
+                continue
+            seen.add(hwnd)
+            if self._is_window_iconic(hwnd):
+                continue
+            pid = self._window_process_id(hwnd)
+            if pid is None:
+                continue
+            is_started_pid = self._launched_pid is not None and pid == self._launched_pid
+            exe_norm = self._safe_normalized_process_path(pid)
+            if not (is_started_pid or exe_norm == target_norm):
+                continue
+            is_resident_pid = pid in self._pre_existing_pids or pid in self._pre_existing_all_pids
+            if self._requires_isolated_profile and is_resident_pid and not is_started_pid:
+                continue
+            rect = self._win32_window_rect(hwnd)
+            if rect is None:
+                continue
+            left, top, right, bottom = rect
+            if (right - left) < _MIN_HIDDEN_OWNER_WIDGET_EXTENT or (bottom - top) < _MIN_HIDDEN_OWNER_WIDGET_EXTENT:
+                continue
+            owner = self._window_owner_handle(hwnd)
+            if owner == 0:
+                primary_candidates.append((hwnd, pid))
+            elif not self._is_win32_window_visible(owner):
+                owner_pid = self._window_process_id(owner)
+                if owner_pid is not None and ((self._launched_pid is not None and owner_pid == self._launched_pid) or self._safe_normalized_process_path(owner_pid) == target_norm):
+                    hidden_owner_candidates.append((hwnd, pid))
+        return primary_candidates + hidden_owner_candidates
+
+    def _enumerate_visible_top_level_handles(self) -> list[int]:
+        if os.name != "nt":
+            return []
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        enum_windows = user32.EnumWindows
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        enum_windows.argtypes = [enum_proc, wintypes.LPARAM]
+        enum_windows.restype = wintypes.BOOL
+        is_window_visible = user32.IsWindowVisible
+        is_window_visible.argtypes = [wintypes.HWND]
+        is_window_visible.restype = wintypes.BOOL
+
+        handles: list[int] = []
+
+        def _callback(candidate: int, _lparam: int) -> bool:
+            cand = int(candidate)
+            if cand > 0 and is_window_visible(cand):
+                handles.append(cand)
+            return True
+
+        with suppress(OSError):
+            enum_windows(enum_proc(_callback), 0)
+        return handles
 
     def _resolve_window_candidate_pid(self, elem: Any, hwnd: int) -> int | None:
         pid = getattr(elem, "process_id", None)
@@ -943,11 +1017,19 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control.type_keys(params.text, with_spaces=True, set_foreground=hwnd is None)
         return self._passed()
 
-    @_windows_driver_tool("pressKey", description="Send a keyboard key sequence to the active Windows window.")
+    @_windows_driver_tool("pressKey", description="Send a keyboard key sequence to the active Windows window or desktop.")
     def press_key(self, params: WindowsPressKeyParams) -> dict[str, object]:
         return self._run_sync(lambda: self._press_key(params))
 
+    def _send_desktop_keys(self, key: str) -> None:
+        from pywinauto.keyboard import send_keys
+
+        send_keys(key, with_spaces=True)
+
     def _press_key(self, params: WindowsPressKeyParams) -> dict[str, object]:
+        if params.scope == "desktop":
+            self._send_desktop_keys(params.key)
+            return self._passed({"key": params.key, "scope": params.scope})
         window, hwnd = self._ensure_window_foreground()
         self._require_foreground(hwnd)
         window.type_keys(params.key, with_spaces=True, set_foreground=hwnd is None)
@@ -2450,18 +2532,51 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return False
         return class_name == _SYSTEM_MENU_WINDOW_CLASS
 
+    def _is_hidden_owner_bound_window(self, hwnd: int) -> bool:
+        owner = self._window_owner_handle(hwnd)
+        return owner > 0 and not self._is_win32_window_visible(owner)
+
     def _is_post_launch_same_pid_overlay(self, candidate: int, hwnd: int, target_pid: int, *, owner_verified_zero: bool = False) -> bool:
         if not self._launched or candidate <= 0 or candidate == hwnd or candidate in self._pre_existing_handles:
             return False
-        if self._window_process_id(candidate) != target_pid:
+        cand_pid = self._window_process_id(candidate)
+        if cand_pid is None:
             return False
         if not owner_verified_zero and self._window_owner_handle(candidate) != 0:
             return False
-        base_rect = self._win32_window_rect(hwnd)
         cand_rect = self._win32_window_rect(candidate)
-        if base_rect is None or cand_rect is None:
+        if cand_rect is None:
+            return False
+        if self._is_hidden_owner_bound_window(hwnd):
+            if not self._is_same_target_executable_pid(cand_pid, target_pid):
+                return False
+            left, top, right, bottom = cand_rect
+            return (right - left) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT and (bottom - top) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT
+        if cand_pid != target_pid:
+            return False
+        base_rect = self._win32_window_rect(hwnd)
+        if base_rect is None:
             return False
         return self._rects_intersect(base_rect, cand_rect)
+
+    def _is_post_launch_hidden_owner_widget(self, candidate: int, hwnd: int, target_pid: int, *, first_owner: int) -> bool:
+        if not self._launched or candidate <= 0 or candidate == hwnd or candidate in self._pre_existing_handles:
+            return False
+        if first_owner <= 0:
+            return False
+        cand_pid = self._window_process_id(candidate)
+        if cand_pid is None or not self._is_same_target_executable_pid(cand_pid, target_pid):
+            return False
+        owner_pid = self._window_process_id(first_owner)
+        if owner_pid is None or not self._is_same_target_executable_pid(owner_pid, target_pid):
+            return False
+        if self._is_win32_window_visible(first_owner):
+            return False
+        cand_rect = self._win32_window_rect(candidate)
+        if cand_rect is None:
+            return False
+        left, top, right, bottom = cand_rect
+        return (right - left) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT and (bottom - top) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT
 
     def _is_owned_popup(self, candidate: int, hwnd: int, target_pid: int) -> bool:
         if candidate <= 0:
@@ -2487,7 +2602,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if self._is_system_menu_window(candidate, target_pid):
             return True
         if first_owner is not None and first_owner != 0:
-            return False
+            return self._is_post_launch_hidden_owner_widget(candidate, hwnd, target_pid, first_owner=first_owner)
         return self._is_post_launch_same_pid_overlay(candidate, hwnd, target_pid, owner_verified_zero=(first_owner == 0))
 
     def _enumerate_visible_system_menu_handles(self, hwnd: int, target_pid: int) -> list[int]:

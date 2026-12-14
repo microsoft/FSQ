@@ -1159,9 +1159,13 @@ class WindowsTypeTextParams(_WindowsTargetParams):
 
 
 class WindowsPressKeyParams(BaseModel):
-    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Press one key or key sequence in the active Windows window."})
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"description": "Press one key or key sequence in the active Windows window or across the desktop."})
 
     key: str = Field(description="Non-empty key or shortcut string supported by the Windows backend.")
+    scope: Literal["window", "desktop"] | None = Field(
+        default=None,
+        description="Optional key delivery scope: None or 'window' targets the bound foreground window; 'desktop' sends a desktop-wide shortcut without requiring a bound window.",
+    )
 
     @model_validator(mode="after")
     def _require_key(self) -> "WindowsPressKeyParams":

@@ -3253,6 +3253,123 @@ def test_is_owned_popup_admits_post_launch_same_pid_overlay_and_rejects_pre_exis
         driver.close()
 
 
+def test_is_owned_popup_admits_hidden_owner_companion_widget_and_rejects_visible_or_tiny_or_foreign(monkeypatch: pytest.MonkeyPatch) -> None:
+    hwnd = 66296
+    hidden_owner_hwnd = 90001
+    visible_other_owner_hwnd = 90002
+    foreign_hidden_owner_hwnd = 90003
+    search_bar_hwnd = 262600
+    pre_existing_widget_hwnd = 262601
+    tiny_helper_hwnd = 262602
+    other_visible_owned_hwnd = 262603
+    foreign_owned_hwnd = 262604
+    sibling_browser_hwnd = 262605
+    target_pid, foreign_pid = 8024, 9999
+
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", window_title_re=".*Edge")
+    driver._launched = True
+    driver._pre_existing_handles = {pre_existing_widget_hwnd}
+    pid_map = {
+        hwnd: target_pid,
+        hidden_owner_hwnd: target_pid,
+        visible_other_owner_hwnd: target_pid,
+        foreign_hidden_owner_hwnd: foreign_pid,
+        search_bar_hwnd: target_pid,
+        pre_existing_widget_hwnd: target_pid,
+        tiny_helper_hwnd: target_pid,
+        other_visible_owned_hwnd: target_pid,
+        foreign_owned_hwnd: target_pid,
+        sibling_browser_hwnd: target_pid,
+    }
+    exe_map = {
+        target_pid: r"C:\Apps\msedge.exe",
+        foreign_pid: r"C:\Windows\System32\notepad.exe",
+    }
+    owner_map = {
+        search_bar_hwnd: hidden_owner_hwnd,
+        pre_existing_widget_hwnd: hidden_owner_hwnd,
+        tiny_helper_hwnd: hidden_owner_hwnd,
+        other_visible_owned_hwnd: visible_other_owner_hwnd,
+        foreign_owned_hwnd: foreign_hidden_owner_hwnd,
+        sibling_browser_hwnd: 0,
+    }
+    rect_map = {
+        hwnd: (100, 100, 900, 700),
+        search_bar_hwnd: (1000, 20, 1450, 76),
+        pre_existing_widget_hwnd: (1000, 20, 1450, 76),
+        tiny_helper_hwnd: (1000, 20, 1016, 36),
+        other_visible_owned_hwnd: (1000, 20, 1450, 76),
+        foreign_owned_hwnd: (1000, 20, 1450, 76),
+        sibling_browser_hwnd: (1000, 100, 1600, 700),
+    }
+    monkeypatch.setattr(driver, "_window_process_id", pid_map.get)
+    monkeypatch.setattr(driver, "_process_executable_path", exe_map.get)
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda handle: owner_map.get(handle, 0))
+    monkeypatch.setattr(driver, "_is_win32_window_visible", lambda handle: handle == visible_other_owner_hwnd)
+    monkeypatch.setattr(driver, "_window_class_name", lambda _handle: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(driver, "_win32_window_rect", rect_map.get)
+    try:
+        assert driver._is_owned_popup(search_bar_hwnd, hwnd, target_pid) is True
+        assert driver._is_owned_popup(pre_existing_widget_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(tiny_helper_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(other_visible_owned_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(foreign_owned_hwnd, hwnd, target_pid) is False
+        assert driver._is_owned_popup(sibling_browser_hwnd, hwnd, target_pid) is False
+    finally:
+        driver.close()
+
+
+def test_press_key_desktop_scope_sends_without_bound_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[str] = []
+    driver = PywinautoWindowsDriver(app_path=r"C:\Apps\msedge.exe", window_title_re=".*Edge")
+    monkeypatch.setattr(driver, "_send_desktop_keys", sent.append)
+    monkeypatch.setattr(
+        driver,
+        "_ensure_window_foreground",
+        lambda: (_ for _ in ()).throw(RuntimeError("should not require bound window")),
+    )
+    try:
+        result = driver.press_key(WindowsPressKeyParams(key="{LWIN down}+{f}{LWIN up}", scope="desktop"))
+        assert result["status"] == "passed"
+        assert result["output"]["scope"] == "desktop"
+        assert sent == ["{LWIN down}+{f}{LWIN up}"]
+        with pytest.raises(RuntimeError, match="should not require bound window"):
+            driver.press_key(WindowsPressKeyParams(key="^l"))
+    finally:
+        driver.close()
+
+
+def test_select_target_window_rebinds_to_post_launch_companion_window_only_after_initial_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    search_bar_hwnd, hidden_owner_hwnd, pre_existing_hwnd = 30010, 30001, 30002
+    target_pid = 8120
+    exe_path = r"C:\Apps\msedge.exe"
+    driver = PywinautoWindowsDriver(app_path=exe_path, window_title_re=".*Edge")
+    driver._launched = True
+    driver._launched_pid = target_pid
+    driver._pre_existing_handles = {pre_existing_hwnd}
+
+    monkeypatch.setattr(driver, "_enumerate_launch_window_candidates", lambda _norm: ([], [], [], False))
+    monkeypatch.setattr(driver, "_enumerate_visible_top_level_handles", lambda: [pre_existing_hwnd, search_bar_hwnd])
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda _h: False)
+    monkeypatch.setattr(driver, "_window_process_id", lambda _h: target_pid)
+    monkeypatch.setattr(driver, "_safe_normalized_process_path", lambda _p: exe_path.lower())
+    monkeypatch.setattr(driver, "_win32_window_rect", lambda _h: (456, 12, 846, 60))
+    monkeypatch.setattr(driver, "_window_owner_handle", lambda h: hidden_owner_hwnd if h == search_bar_hwnd else 0)
+    monkeypatch.setattr(driver, "_is_win32_window_visible", lambda h: h != hidden_owner_hwnd)
+    monkeypatch.setattr(driver, "_try_connect_window_handle", lambda _cls, h, wait_for: ("app", f"win:{h}"))
+    try:
+        # Before initial main-window binding, never fall back to companion widget.
+        with pytest.raises(LookupError, match="No visible top-level window"):
+            driver._select_target_window(object, wait_for="exists visible")
+        # After main window was bound and then closed, rebind to the surviving companion widget.
+        driver._session_binding_mode = "post_launch"
+        _app, win, handle, _owns = driver._select_target_window(object, wait_for="exists visible")
+        assert win == f"win:{search_bar_hwnd}"
+        assert handle == search_bar_hwnd
+    finally:
+        driver.close()
+
+
 def test_is_owned_popup_admits_same_pid_system_menu_32768_and_rejects_other_pid(monkeypatch: pytest.MonkeyPatch) -> None:
     hwnd, menu_hwnd, foreign_menu_hwnd = 7001, 7090, 7091
     target_pid, foreign_pid = 8800, 9999
