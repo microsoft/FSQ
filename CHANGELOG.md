@@ -4,6 +4,13 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-14
+
+- Support hidden-owner companion widgets (such as Edge Desktop Search Bar), desktop-scope `pressKey` (`scope="desktop"`), and post-close companion window rebinding in the Windows driver (#183).
+- Harden Windows browser and WSB reliability: add post-launch browser settle, transient `COMError` retries in `assertElementsOrder`, volatile locator sanitization (`title_re`), and bounded WSB boot retry (#181).
+- Skip hung Windows Sandbox client windows and use async Win32 window positioning to prevent WSB host hangs (#179).
+- Add post-recording Case quality audit and deterministic static hygiene warnings (`case.hygiene.*`) to Case DSL (#178).
+
 ## [0.5.2] - 2026-12-10
 
 - Add keyless Microsoft Entra ID authentication (`--credential`, `auth_mode="credential"`) for `azure_openai` via lazily imported `azure-identity` `DefaultAzureCredential` with per-request async token refresh, non-inference `GET {base_url}models` verification during configuration, read-only Settings projection, and explicit host-side rejection for `--sandbox wsb`.
@@ -275,7 +282,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/FSQ-lab/FSQ/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/FSQ-lab/FSQ/compare/v0.4.9...v0.5.0
