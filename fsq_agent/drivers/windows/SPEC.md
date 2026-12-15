@@ -55,7 +55,7 @@ Missing or ambiguous matches and unavailable or non-positive-area rectangles pro
 
 ## Error Handling
 
-Window resolution failures without waiting raise `RuntimeError`, and launch-window readiness waits raise `TimeoutError` after the readiness budget expires, both including configured `app_path`, `title_re`, `wait_for`, and `backend` context. Unresolved control queries raise `LookupError` for `WindowsHarness` classification as `target_resolution_error`. Process-module inspection failures such as `OSError` or `PermissionError` on unrelated desktop windows are ignored rather than aborting target enumeration.
+Window resolution failures without waiting raise `RuntimeError`, and launch-window readiness waits raise `TimeoutError` after the readiness budget expires (default `90.0s`, overridable via `FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS` bounded to `1.0..300.0` seconds, ignoring invalid/non-positive values), both including configured `app_path`, `title_re`, `wait_for`, and `backend` context. Launch-window `TimeoutError` messages additionally include best-effort process/window diagnostics for the configured `app_path` (started PID liveness, matching executable PIDs, and visible/hidden/minimized top-level window counts) without failing on inspection errors. Unresolved control queries raise `LookupError` for `WindowsHarness` classification as `target_resolution_error`. Process-module inspection failures such as `OSError` or `PermissionError` on unrelated desktop windows are ignored rather than aborting target enumeration.
 
 ## Current Invariants
 

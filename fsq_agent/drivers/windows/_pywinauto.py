@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import cache
 from itertools import pairwise
-from math import ceil, hypot
+from math import ceil, hypot, isfinite
 from pathlib import Path
 from types import FrameType
 from typing import Any, TypeVar
@@ -61,8 +61,28 @@ from fsq_agent.models import (
 )
 
 DEFAULT_WINDOWS_WAIT_TIMEOUT_SECONDS = 10.0
-WINDOW_READY_TIMEOUT_SECONDS = 30.0
+WINDOW_READY_TIMEOUT_SECONDS = 90.0
+WINDOW_READY_TIMEOUT_ENV_VAR = "FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS"
+_MIN_WINDOW_READY_TIMEOUT_SECONDS = 1.0
+_MAX_WINDOW_READY_TIMEOUT_SECONDS = 300.0
+_MAX_DIAGNOSTIC_PIDS = 16
 WINDOW_LAUNCH_WAIT_FOR = "exists visible enabled"
+
+
+def _resolve_window_ready_timeout_seconds() -> float:
+    raw = os.environ.get(WINDOW_READY_TIMEOUT_ENV_VAR)
+    if raw is not None:
+        text = raw.strip()
+        if text:
+            try:
+                parsed = float(text)
+            except ValueError:
+                parsed = None
+            if parsed is not None and isfinite(parsed) and parsed > 0:
+                return min(_MAX_WINDOW_READY_TIMEOUT_SECONDS, max(_MIN_WINDOW_READY_TIMEOUT_SECONDS, parsed))
+    return WINDOW_READY_TIMEOUT_SECONDS
+
+
 _WINDOW_READY_POLL_SECONDS = 0.200
 _STILL_ACTIVE_EXIT_CODE = 259
 _BORROWED_REUSE_HANDOFF_GRACE_SECONDS = 2.0
@@ -377,7 +397,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def _resolve_main_window(self, *, wait: bool = False, wait_for: str = "exists visible") -> object:
         application_cls = self._application_cls()
-        deadline = time.monotonic() + WINDOW_READY_TIMEOUT_SECONDS if wait else None
+        timeout_seconds = _resolve_window_ready_timeout_seconds() if wait else None
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
         while True:
             try:
                 connected, window, handle, owns_process = self._select_target_window(
@@ -386,14 +407,16 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 )
             except Exception as exc:
                 details = f"app_path={self.app_path!r}, title_re={self.window_title_re!r}, wait_for={wait_for!r}, backend={self.backend_kind!r}; last error: {exc}"
-                if deadline is None:
+                if deadline is None or timeout_seconds is None:
                     raise RuntimeError(f"Failed to resolve Windows main window ({details})") from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(f"Timed out after {WINDOW_READY_TIMEOUT_SECONDS:.1f} seconds resolving Windows main window ({details})") from exc
+                    diagnostics = self._format_launch_timeout_diagnostics()
+                    raise TimeoutError(f"Timed out after {timeout_seconds:.1f} seconds resolving Windows main window ({details}{diagnostics})") from exc
                 time.sleep(min(remaining, _WINDOW_READY_POLL_SECONDS))
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out after {WINDOW_READY_TIMEOUT_SECONDS:.1f} seconds resolving Windows main window ({details})") from exc
+                    diagnostics = self._format_launch_timeout_diagnostics()
+                    raise TimeoutError(f"Timed out after {timeout_seconds:.1f} seconds resolving Windows main window ({details}{diagnostics})") from exc
             else:
                 self._app = connected
                 if handle is not None:
@@ -401,6 +424,83 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 if owns_process is False:
                     self._owns_process = False
                 return window
+
+    def _format_launch_timeout_diagnostics(self) -> str:
+        if not self.app_path:
+            return ""
+        try:
+            target_norm = _normalize_windows_executable_path(self.app_path)
+            started_pid = self._launched_pid
+            if started_pid is None or started_pid <= 0:
+                liveness = "unknown"
+            else:
+                try:
+                    liveness = "exited" if self._is_launched_process_exited() else "alive"
+                except Exception:  # noqa: BLE001 - diagnostics must never mask TimeoutError.
+                    liveness = "unknown"
+
+            path_cache: dict[int, str | None] = {}
+
+            def _cached_process_path(pid: int) -> str | None:
+                if pid not in path_cache:
+                    path_cache[pid] = self._safe_normalized_process_path(pid)
+                return path_cache[pid]
+
+            matched_pids: set[int] = set()
+            try:
+                for pid in self._list_process_ids():
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and _cached_process_path(pid) == target_norm:
+                        matched_pids.add(pid)
+                sorted_pids = sorted(matched_pids)
+                if len(sorted_pids) > _MAX_DIAGNOSTIC_PIDS:
+                    shown = ", ".join(str(pid) for pid in sorted_pids[:_MAX_DIAGNOSTIC_PIDS])
+                    pids_text = f"[{shown}, ... (+{len(sorted_pids) - _MAX_DIAGNOSTIC_PIDS} more)]"
+                else:
+                    pids_text = f"{sorted_pids}"
+            except Exception:  # noqa: BLE001 - diagnostics must never mask TimeoutError.
+                pids_text = "unavailable"
+
+            try:
+                visible = 0
+                hidden = 0
+                minimized = 0
+                seen_handles: set[int] = set()
+                for elem in self._list_top_windows(visible_only=False):
+                    hwnd = getattr(elem, "handle", None)
+                    has_hwnd = isinstance(hwnd, int) and not isinstance(hwnd, bool) and hwnd > 0
+                    if has_hwnd:
+                        if hwnd in seen_handles:
+                            continue
+                        seen_handles.add(hwnd)
+                    raw_pid = getattr(elem, "process_id", None)
+                    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+                        continue
+                    pid = raw_pid
+                    is_target = (started_pid is not None and started_pid > 0 and pid == started_pid) or pid in matched_pids or _cached_process_path(pid) == target_norm
+                    if not is_target:
+                        continue
+                    if has_hwnd and self._is_window_iconic(hwnd):
+                        minimized += 1
+                    elif has_hwnd:
+                        if self._is_window_visible_and_non_iconic(elem, hwnd):
+                            visible += 1
+                        else:
+                            hidden += 1
+                    else:
+                        elem_visible = getattr(elem, "visible", None)
+                        if callable(elem_visible):
+                            elem_visible = self._safe_call(elem_visible)
+                        if elem_visible is True:
+                            visible += 1
+                        else:
+                            hidden += 1
+                windows_text = f"windows(visible={visible}, hidden={hidden}, minimized={minimized})"
+            except Exception:  # noqa: BLE001 - diagnostics must never mask TimeoutError.
+                windows_text = "windows=unavailable"
+        except Exception:  # noqa: BLE001 - diagnostics must never mask TimeoutError.
+            return ""
+        else:
+            return f"; diagnostics: started_pid={started_pid} ({liveness}), matching_pids={pids_text}, {windows_text}"
 
     def has_active_target_window(self) -> bool:
         return self._run_sync(self._has_active_target_window)
@@ -657,8 +757,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _can_borrow_restored_pre_existing_window(self) -> bool:
         if self._requires_new_window or self._requires_isolated_profile:
             return False
-        if self._launched_at is not None and WINDOW_READY_TIMEOUT_SECONDS > 0:
-            grace = min(_BORROWED_REUSE_HANDOFF_GRACE_SECONDS, WINDOW_READY_TIMEOUT_SECONDS * 0.5)
+        timeout_seconds = _resolve_window_ready_timeout_seconds()
+        if self._launched_at is not None and timeout_seconds > 0:
+            grace = min(_BORROWED_REUSE_HANDOFF_GRACE_SECONDS, timeout_seconds * 0.5)
             if (time.monotonic() - self._launched_at) < grace:
                 return False
         return self._is_launched_process_exited()

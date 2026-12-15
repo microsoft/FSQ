@@ -968,12 +968,12 @@ def test_pywinauto_driver_main_window_timeout_includes_resolution_context(monkey
 
     driver = _pywinauto.PywinautoWindowsDriver(window_title_re=".*Edge Beta")
     monkeypatch.setattr(driver, "_application_cls", lambda: lambda backend: FailingApp())
-    monotonic_values = iter([100.0, 131.0])
-    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: next(monotonic_values, 131.0)))
+    monotonic_values = iter([100.0, 191.0])
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=lambda: next(monotonic_values, 191.0)))
 
     with pytest.raises(
         TimeoutError,
-        match=r"Timed out after 30\.0 seconds resolving Windows main window.*title_re='\.\*Edge Beta'.*wait_for='exists visible'",
+        match=r"Timed out after 90\.0 seconds resolving Windows main window.*title_re='\.\*Edge Beta'.*wait_for='exists visible'",
     ) as error:
         driver._resolve_main_window(wait=True)  # type: ignore[attr-defined]
 

@@ -4206,3 +4206,138 @@ def test_type_text_waits_for_focus_and_clear_settle(monkeypatch: pytest.MonkeyPa
         assert events == expected
     finally:
         driver.close()
+
+
+def test_window_ready_timeout_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _pywinauto.WINDOW_READY_TIMEOUT_SECONDS == 90.0
+
+    monkeypatch.delenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", raising=False)
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 90.0
+
+    monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", "45")
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 45.0
+
+    monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", "120.5")
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 120.5
+
+    # Clamping positive values to [1.0, 300.0].
+    monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", "0.25")
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 1.0
+
+    monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", "500")
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 300.0
+
+    # Invalid, non-positive, and non-finite values fall back to WINDOW_READY_TIMEOUT_SECONDS.
+    for raw in ("", "   ", "not-a-number", "0", "-5", "nan", "inf", "-inf"):
+        monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", raw)
+        assert _pywinauto._resolve_window_ready_timeout_seconds() == 90.0
+
+    # Monkeypatching WINDOW_READY_TIMEOUT_SECONDS still controls timeout when env var is unset.
+    monkeypatch.delenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(_pywinauto, "WINDOW_READY_TIMEOUT_SECONDS", 0.05)
+    assert _pywinauto._resolve_window_ready_timeout_seconds() == 0.05
+
+    now = [0.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    driver = PywinautoWindowsDriver(window_title_re=".*Missing")
+    monkeypatch.setattr(driver, "_application_cls", lambda: object)
+    monkeypatch.setattr(driver, "_select_target_window", lambda *_a, **_kw: (_ for _ in ()).throw(LookupError("not ready")))
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=_fake_monotonic, sleep=_fake_sleep))
+    try:
+        with pytest.raises(TimeoutError, match=r"Timed out after 0\.1 seconds") as exc_info:
+            driver._resolve_main_window(wait=True)
+        assert "diagnostics:" not in str(exc_info.value)
+        assert now[0] == pytest.approx(0.05)
+    finally:
+        driver.close()
+
+
+def test_resolve_main_window_timeout_includes_process_and_window_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_path = r"C:\Program Files\Example\app.exe"
+    target_norm = _pywinauto._normalize_windows_executable_path(app_path)
+    other_norm = _pywinauto._normalize_windows_executable_path(r"C:\Windows\System32\notepad.exe")
+
+    monkeypatch.setenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", "12")
+    now = [0.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    driver = PywinautoWindowsDriver(app_path=app_path, window_title_re=".*Example")
+    driver._launched = True
+    driver._launched_pid = 4100
+
+    pid_paths = {
+        4100: target_norm,
+        4200: target_norm,
+        9999: other_norm,
+    }
+    top_windows = [
+        SimpleNamespace(handle=101, process_id=4100, visible=True),
+        SimpleNamespace(handle=102, process_id=4200, visible=False),
+        SimpleNamespace(handle=103, process_id=4200, visible=True),
+        SimpleNamespace(handle=104, process_id=9999, visible=True),
+    ]
+
+    monkeypatch.setattr(driver, "_application_cls", lambda: object)
+    monkeypatch.setattr(driver, "_select_target_window", lambda *_a, **_kw: (_ for _ in ()).throw(LookupError("no visible window")))
+    monkeypatch.setattr(driver, "_is_launched_process_exited", lambda: False)
+    monkeypatch.setattr(driver, "_list_process_ids", lambda: [4200, 9999, 4100])
+    monkeypatch.setattr(driver, "_safe_normalized_process_path", pid_paths.get)
+    monkeypatch.setattr(driver, "_list_top_windows", lambda **kwargs: top_windows)
+    monkeypatch.setattr(driver, "_is_window_iconic", lambda hwnd: hwnd == 103)
+    monkeypatch.setattr(driver, "_is_window_visible_and_non_iconic", lambda elem, hwnd: bool(elem.visible) and hwnd != 103)
+    monkeypatch.setattr(_pywinauto, "time", SimpleNamespace(monotonic=_fake_monotonic, sleep=_fake_sleep))
+
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            driver._resolve_main_window(wait=True)
+        message = str(exc_info.value)
+        assert "Timed out after 12.0 seconds" in message
+        assert "started_pid=4100 (alive)" in message
+        assert "matching_pids=[4100, 4200]" in message
+        assert "windows(visible=1, hidden=1, minimized=1)" in message
+
+        now[0] = 0.0
+        monkeypatch.setattr(driver, "_is_launched_process_exited", lambda: True)
+        with pytest.raises(TimeoutError) as exited_exc_info:
+            driver._resolve_main_window(wait=True)
+        assert "started_pid=4100 (exited)" in str(exited_exc_info.value)
+    finally:
+        driver.close()
+
+
+def test_resolve_main_window_timeout_diagnostics_failure_never_masks_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_path = r"C:\Program Files\Example\app.exe"
+    monkeypatch.delenv("FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(_pywinauto, "WINDOW_READY_TIMEOUT_SECONDS", 0.0)
+
+    driver = PywinautoWindowsDriver(app_path=app_path, window_title_re=".*Example")
+    driver._launched = True
+    driver._launched_pid = 5100
+
+    monkeypatch.setattr(driver, "_application_cls", lambda: object)
+    monkeypatch.setattr(driver, "_select_target_window", lambda *_a, **_kw: (_ for _ in ()).throw(LookupError("still launching")))
+    monkeypatch.setattr(driver, "_is_launched_process_exited", lambda: (_ for _ in ()).throw(OSError("access denied")))
+    monkeypatch.setattr(driver, "_list_process_ids", lambda: (_ for _ in ()).throw(RuntimeError("enum failed")))
+    monkeypatch.setattr(driver, "_list_top_windows", lambda **kwargs: (_ for _ in ()).throw(ConfigurationError("pywinauto unavailable")))
+
+    try:
+        with pytest.raises(TimeoutError) as exc_info:
+            driver._resolve_main_window(wait=True)
+        message = str(exc_info.value)
+        assert "Timed out after 0.0 seconds" in message
+        assert "started_pid=5100 (unknown)" in message
+        assert "matching_pids=unavailable" in message
+        assert "windows=unavailable" in message
+    finally:
+        driver.close()
