@@ -22,6 +22,7 @@ class ApplicationErrorCode(StrEnum):
     QUICK_TEST_NO_CASES_MATCHED = "quick_test.no_cases_matched"
     CASE_NOT_FOUND = "case.not_found"
     CASE_INVALID = "case.invalid"
+    SECRET_NOT_FOUND = "secret.not_found"  # noqa: S105 -- stable error code, not a credential.
     CONFIGURATION_INVALID = "configuration.invalid"
     PROVIDER_UNAVAILABLE = "provider.unavailable"
     ENVIRONMENT_UNAVAILABLE = "environment.unavailable"

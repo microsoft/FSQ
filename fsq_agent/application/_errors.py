@@ -9,6 +9,18 @@ from fsq_agent.application.contracts import (
 from fsq_agent.models import ConfigurationError, FsqAgentError
 
 
+def sanitize_configuration_error_details(context: dict[str, object] | None) -> dict[str, object]:
+    if not isinstance(context, dict):
+        return {}
+    sanitized: dict[str, object] = {}
+    for key, value in context.items():
+        if key == "errors" and isinstance(value, list):
+            sanitized[key] = [{err_key: err_val for err_key, err_val in item.items() if err_key not in {"input", "ctx", "url"}} if isinstance(item, dict) else item for item in value]
+        else:
+            sanitized[key] = value
+    return sanitized
+
+
 def normalize_application_error(error: Exception) -> ApplicationError:
     if isinstance(error, ApplicationError):
         return error
@@ -18,7 +30,7 @@ def normalize_application_error(error: Exception) -> ApplicationError:
             category=ApplicationErrorCategory.CONFIGURATION,
             message=str(error),
             action="Review the FSQ runtime and Provider configuration.",
-            details=error.context,
+            details=sanitize_configuration_error_details(error.context),
         )
     if isinstance(error, FsqAgentError):
         return ApplicationError(

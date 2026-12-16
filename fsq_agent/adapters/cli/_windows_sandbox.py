@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path, PureWindowsPath
@@ -40,10 +40,11 @@ from fsq_agent.config import (
     load_project_config,
     load_user_provider_config,
     load_windows_application_catalogue,
+    populate_runtime_secrets_from_env,
     refresh_provider_settings,
     resolve_run_store_root,
 )
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import ConfigurationError, ExternalPopupSettings, RuntimeSecretSettings, validate_runtime_secret_name
 from fsq_agent.providers import refresh_model_provider_session
 
 from ._wsb_artifacts import _ArtifactFinalizationError, _corroborated_run_id, _exception_facts, harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
@@ -425,7 +426,14 @@ def main() -> int:
         _sync_user_config()
         _enable_file_extensions()
         with stdout_path.open("w", encoding="utf-8", buffering=1) as out_stream, stderr_path.open("w", encoding="utf-8", buffering=1) as err_stream:
-            rc = helpers["run_guest_command"](cmd, cwd=spec["cwd"], stdout=out_stream, stderr=err_stream, cancel_file=cancel_file)
+            rc = helpers["run_guest_command"](
+                cmd,
+                cwd=spec["cwd"],
+                stdout=out_stream,
+                stderr=err_stream,
+                cancel_file=cancel_file,
+                secrets_file=OUT_DIR / "_runtime_secrets.json",
+            )
     (OUT_DIR / "cleanup.marker").touch()
     (OUT_DIR / "exit_code.txt").write_text(str(rc), encoding="utf-8")
     (OUT_DIR / "done.marker").write_text("done\\n", encoding="utf-8")
@@ -458,6 +466,8 @@ class SandboxCommandSpec:
     url: str | None = None
     launch_args: tuple[str, ...] = ()
     window_title_re: str | None = None
+    external_popups: ExternalPopupSettings | None = None
+    secret_env: tuple[str, ...] = ()
     case_path: Path | None = None
     case_paths: tuple[Path, ...] = ()
     fail_fast: bool = False
@@ -568,7 +578,8 @@ def _execute_in_locked_sandbox(
                 timeout_seconds=timeout_seconds,
             )
     python_base, site_packages_dirs, package_root = _discover_python_mounts()
-    external_case_files, guest_cli_args = _build_guest_cli_args(spec, guest_app=guest_app)
+    effective_spec = _resolve_effective_sandbox_spec(spec)
+    external_case_files, guest_cli_args = _build_guest_cli_args(effective_spec, guest_app=guest_app)
     path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root), *mount_rebases]
     path_rebases.extend(_case_source_rebases(external_case_files))
 
@@ -607,7 +618,7 @@ def _execute_in_locked_sandbox(
         )
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
-        _stage_guest_target_spec(spec, staging_dir)
+        _stage_guest_target_spec(effective_spec, staging_dir)
 
         for boot_attempt in range(1, _DISPOSABLE_BOOT_MAX_ATTEMPTS + 1):
             try:
@@ -652,6 +663,8 @@ def _execute_in_locked_sandbox(
                 staging_dir=staging_dir,
             )
 
+        _stage_runtime_secrets(effective_spec.secret_env, host_user_root=host_user_root, staging_dir=staging_dir)
+
         exec_proc = subprocess.Popen(  # noqa: S603
             [
                 str(wsb_executable),
@@ -688,6 +701,7 @@ def _execute_in_locked_sandbox(
             if sandbox_id is not None:
                 _stop_sandbox_instance(wsb_executable, sandbox_id)
         finally:
+            _unlink_runtime_secrets_best_effort(staging_dir)
             if close_live_runs is not None:
                 close_live_runs()
             _cleanup_staging_dir_best_effort(snapshot_fsq_dir)
@@ -776,7 +790,7 @@ def reconcile_managed_windows_sandbox() -> str | None:
 
 def _runtime_signature(runtime: tuple[Path, tuple[Path, ...], Path | None]) -> bytes:
     base, sites, package = runtime
-    return json.dumps(["unified-run-store-v1", str(base), [str(path) for path in sites], str(package) if package else None]).encode("utf-8")
+    return json.dumps(["unified-run-store-v2", str(base), [str(path) for path in sites], str(package) if package else None]).encode("utf-8")
 
 
 def _ensure_warm_runtime(lease: Lease, runtime: tuple[Path, tuple[Path, ...], Path | None]) -> None:
@@ -824,14 +838,103 @@ def _prepare_warm_sandbox(wsb_executable: Path, spec: QuickTestSandboxSpec, leas
             setup_file.unlink()
 
 
+_RUNTIME_SECRETS_FILENAME = "_runtime_secrets.json"
+
+
+def _load_sandbox_project_config(current_directory: Path) -> ProjectConfig | None:
+    try:
+        return load_project_config(current_directory)
+    except ConfigurationError as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=str(exc),
+            action="Fix or remove the invalid project fsq.yaml and retry.",
+            details={"reason": exc.context.get("reason", "invalid_project_config")} if exc.context else None,
+        ) from None
+
+
+def _effective_sandbox_secret_env(spec: SandboxCommandSpec, *, project_cfg: ProjectConfig | None = None) -> tuple[str, ...]:
+    names: list[str] = []
+    cfg = project_cfg if project_cfg is not None else _load_sandbox_project_config(spec.current_directory)
+    raw_names = [*(cfg.secret_env if cfg is not None else ()), *spec.secret_env]
+    for raw in raw_names:
+        try:
+            normalized = validate_runtime_secret_name(raw)
+        except ValueError as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=str(exc),
+                action="Pass only environment variable names to --secret-env.",
+                details={"field": "secret_env"},
+            ) from None
+        if normalized not in names:
+            names.append(normalized)
+    return tuple(names)
+
+
+def _unlink_runtime_secrets_best_effort(staging_dir: Path) -> bool:
+    path = staging_dir / _RUNTIME_SECRETS_FILENAME
+    for attempt in range(5):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            if attempt < 4:
+                time.sleep(0.05)
+        else:
+            return True
+    return not path.exists()
+
+
+def _stage_runtime_secrets(secret_names: Sequence[str], *, host_user_root: Path, staging_dir: Path) -> None:
+    if not secret_names:
+        return
+    runtime_secrets = RuntimeSecretSettings(allowed_env_names=list(secret_names))
+    try:
+        populate_runtime_secrets_from_env(runtime_secrets, user_config_root=host_user_root)
+    except ConfigurationError as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=str(exc),
+            action="Repair or remove ~/.fsq/secrets.json and retry.",
+            details={"reason": exc.context.get("reason", "invalid_secrets_store")} if exc.context else None,
+        ) from None
+    resolved = runtime_secrets.private_values()
+    if resolved:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        (staging_dir / _RUNTIME_SECRETS_FILENAME).write_text(json.dumps(resolved, ensure_ascii=False), encoding="utf-8")
+
+
+def _effective_sandbox_external_popups(spec: SandboxCommandSpec, *, project_cfg: ProjectConfig | None = None) -> ExternalPopupSettings | None:
+    if spec.external_popups is not None:
+        return spec.external_popups
+    cfg = project_cfg if project_cfg is not None else _load_sandbox_project_config(spec.current_directory)
+    if cfg is not None and cfg.windows is not None:
+        return cfg.windows.external_popups
+    return None
+
+
+def _resolve_effective_sandbox_spec(spec: SandboxCommandSpec) -> SandboxCommandSpec:
+    project_cfg = _load_sandbox_project_config(spec.current_directory)
+    return replace(
+        spec,
+        secret_env=_effective_sandbox_secret_env(spec, project_cfg=project_cfg),
+        external_popups=_effective_sandbox_external_popups(spec, project_cfg=project_cfg),
+    )
+
+
 def _stage_guest_target_spec(spec: SandboxCommandSpec, staging_dir: Path) -> None:
-    if not (spec.launch_args or spec.window_title_re is not None):
+    if not (spec.launch_args or spec.window_title_re is not None or spec.external_popups is not None):
         return
     target: dict[str, object] = {}
     if spec.launch_args:
         target["launch_args"] = list(spec.launch_args)
     if spec.window_title_re is not None:
         target["window_title_re"] = spec.window_title_re
+    if spec.external_popups is not None:
+        target["external_popups"] = spec.external_popups.model_dump(mode="json")
     (staging_dir / "_guest_spec.json").write_text(json.dumps({"target": target}, ensure_ascii=False), encoding="utf-8")
 
 
@@ -872,7 +975,8 @@ def _execute_attached(
             snapshot_dir=snapshot,
             require_provider=spec.kind in {"case_create", "quick_test_run"} or spec.suggest,
         )
-        external_cases, cli_args = _build_guest_cli_args(spec, guest_app=guest_app)
+        effective_spec = _resolve_effective_sandbox_spec(spec)
+        external_cases, cli_args = _build_guest_cli_args(effective_spec, guest_app=guest_app)
         external_cases = [(path.replace(_GUEST_OUT_DIR, guest_out_dir, 1), host) for path, host in external_cases]
         cli_args = [arg.replace(_GUEST_OUT_DIR, guest_out_dir, 1) if arg.startswith(_GUEST_OUT_DIR + "\\") else arg for arg in cli_args]
         path_rebases.extend(_case_source_rebases(external_cases))
@@ -894,7 +998,8 @@ def _execute_attached(
             sandbox_reused=True,
             knowledge_project_root=_resolve_explore_knowledge_project_root(spec),
         )
-        _stage_guest_target_spec(spec, staging_dir)
+        _stage_guest_target_spec(effective_spec, staging_dir)
+        _stage_runtime_secrets(effective_spec.secret_env, host_user_root=host_user_root, staging_dir=staging_dir)
         exec_proc = subprocess.Popen(  # noqa: S603
             [str(wsb_executable), "exec", "--id", lease.wsb_id, "-r", "ExistingLogin", "-d", r"C:\Windows", "-c", rf"cmd.exe /d /c {guest_out_dir}\_user_run.cmd"],
             stdout=subprocess.DEVNULL,
@@ -915,9 +1020,13 @@ def _execute_attached(
         _project_guest_result(spec, status_result)
     finally:
         diagnostic_run_id = None
+        secrets_unlinked = False
         try:
             if exec_proc is not None:
                 healthy = _finish_guest_invocation(staging_dir, exec_proc)
+            secrets_unlinked = _unlink_runtime_secrets_best_effort(staging_dir)
+            if not secrets_unlinked:
+                healthy = False
             _cleanup_staging_dir_best_effort(snapshot)
             if snapshot.exists():
                 healthy = False
@@ -938,6 +1047,8 @@ def _execute_attached(
             healthy = False
             raise
         finally:
+            if not secrets_unlinked and not _unlink_runtime_secrets_best_effort(staging_dir):
+                healthy = False
             primary = sys.exception()
             try:
                 slot.finish(lease, last_run_id=last_run_id, healthy=healthy)
@@ -1271,7 +1382,11 @@ def _discover_python_mounts() -> tuple[Path, tuple[Path, ...], Path | None]:
     return python_base, site_candidates, package_root
 
 
-def _build_guest_cli_args(spec: SandboxCommandSpec, *, guest_app: str | None = None) -> tuple[list[tuple[str, Path]], list[str]]:
+def _build_guest_cli_args(
+    spec: SandboxCommandSpec,
+    *,
+    guest_app: str | None = None,
+) -> tuple[list[tuple[str, Path]], list[str]]:
     args = ["--output", "jsonl"]
     if spec.non_interactive:
         args.append("--non-interactive")
@@ -1316,7 +1431,9 @@ def _build_guest_cli_args(spec: SandboxCommandSpec, *, guest_app: str | None = N
         args.extend(["--target-id" if explore else "--device", spec.target_id])
     if spec.url is not None:
         args.extend(["--url", spec.url])
-    if spec.launch_args or spec.window_title_re is not None:
+    for secret_name in spec.secret_env:
+        args.extend(["--secret-env", secret_name])
+    if spec.launch_args or spec.window_title_re is not None or spec.external_popups is not None:
         args.extend(["--spec", rf"{_GUEST_OUT_DIR}\_guest_spec.json"])
     return external_files, args
 
@@ -1818,6 +1935,21 @@ def _stage_sandbox_files(
     (staging_dir / "_user_run.cmd").write_bytes(("\r\n".join(user_lines) + "\r\n").encode("ascii"))
 
 
+_WEBVIEW2_APP_ROOT = r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application"
+_WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+_WEBVIEW2_ALIGN_PS = (
+    f"$r='{_WEBVIEW2_APP_ROOT}';"
+    "$v=Get-ChildItem -LiteralPath $r -Directory -ErrorAction SilentlyContinue"
+    "|Where-Object{$_.Name -match '^\\d+(\\.\\d+){1,3}$' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'msedgewebview2.exe') -PathType Leaf)}"
+    "|Sort-Object{[version]$_.Name} -Descending"
+    "|Select-Object -First 1;"
+    f"if($v){{$id='{_WEBVIEW2_CLIENT_GUID}';"
+    "& reg.exe add ('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\'+$id) /v pv /t REG_SZ /d $v.Name /f|Out-Null;"
+    "& reg.exe add ('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\ClientState\\'+$id) /v pv /t REG_SZ /d $v.Name /f|Out-Null;"
+    "& reg.exe add ('HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\ClientState\\'+$id) /v EBWebView /t REG_SZ /d $v.FullName /f|Out-Null}"
+)
+
+
 def _stage_sandbox_runtime(staging_dir: Path, python_base: Path | None, site_packages: Path | Sequence[Path] | None) -> None:
     vc_dll_dir = staging_dir / "vc_dlls"
     vc_dll_dir.mkdir(parents=True, exist_ok=True)
@@ -1825,6 +1957,9 @@ def _stage_sandbox_runtime(staging_dir: Path, python_base: Path | None, site_pac
     setup_lines = [
         "@echo off",
         rf'if exist "{_GUEST_OUT_DIR}\vc_dlls\*.dll" (copy /Y "{_GUEST_OUT_DIR}\vc_dlls\*.dll" C:\Windows\System32\ >nul || exit /b 1)',
+        f'if not exist "{_WEBVIEW2_APP_ROOT}" exit /b 0',
+        f'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "{_WEBVIEW2_ALIGN_PS}" >nul 2>nul',
+        "exit /b 0",
     ]
     (staging_dir / "_setup.cmd").write_bytes(("\r\n".join(setup_lines) + "\r\n").encode("ascii"))
 

@@ -7,10 +7,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from fsq_agent.config._yaml import _UniqueKeyLoader
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import ConfigurationError, ExternalPopupSettings, validate_runtime_secret_name
 
 ProjectPlatformName = Literal["windows", "macos", "android", "ios", "web"]
 
@@ -93,6 +93,7 @@ class ProjectPlatformConfig(BaseModel):
     sandbox: Literal["wsb"] | None = None
     url: str | None = None
     target_id: str | None = None
+    external_popups: ExternalPopupSettings | None = None
 
     @field_validator("app", "url", "target_id")
     @classmethod
@@ -105,11 +106,17 @@ class ProjectPlatformConfig(BaseModel):
 class _ProjectConfigYaml(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    secret_env: list[str] = Field(default_factory=list, max_length=64)
     windows: ProjectPlatformConfig | None = None
     macos: ProjectPlatformConfig | None = None
     android: ProjectPlatformConfig | None = None
     ios: ProjectPlatformConfig | None = None
     web: ProjectPlatformConfig | None = None
+
+    @field_validator("secret_env")
+    @classmethod
+    def validate_secret_env(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(validate_runtime_secret_name(item) for item in value))
 
     @model_validator(mode="after")
     def validate_platform_fields(self) -> _ProjectConfigYaml:
@@ -125,21 +132,29 @@ class _ProjectConfigYaml(BaseModel):
                 raise ValueError("macos.url is not supported in fsq.yaml.")
             if self.macos.target_id is not None:
                 raise ValueError("macos.target_id is not supported in fsq.yaml.")
+            if self.macos.external_popups is not None:
+                raise ValueError("macos.external_popups is not supported in fsq.yaml.")
         if self.android is not None:
             if self.android.sandbox is not None:
                 raise ValueError("android.sandbox is not supported in fsq.yaml.")
             if self.android.url is not None:
                 raise ValueError("android.url is not supported in fsq.yaml.")
+            if self.android.external_popups is not None:
+                raise ValueError("android.external_popups is not supported in fsq.yaml.")
         if self.ios is not None:
             if self.ios.sandbox is not None:
                 raise ValueError("ios.sandbox is not supported in fsq.yaml.")
             if self.ios.url is not None:
                 raise ValueError("ios.url is not supported in fsq.yaml.")
+            if self.ios.external_popups is not None:
+                raise ValueError("ios.external_popups is not supported in fsq.yaml.")
         if self.web is not None:
             if self.web.app is not None:
                 raise ValueError("web.app is not supported in fsq.yaml.")
             if self.web.sandbox is not None:
                 raise ValueError("web.sandbox is not supported in fsq.yaml.")
+            if self.web.external_popups is not None:
+                raise ValueError("web.external_popups is not supported in fsq.yaml.")
         return self
 
 
@@ -148,6 +163,7 @@ class ProjectConfig(BaseModel):
 
     root_dir: Path
     config_path: Path
+    secret_env: list[str] = Field(default_factory=list)
     windows: ProjectPlatformConfig | None = None
     macos: ProjectPlatformConfig | None = None
     android: ProjectPlatformConfig | None = None
@@ -213,7 +229,7 @@ def load_project_config(start_dir: str | Path | None = None) -> ProjectConfig | 
     except ValidationError as exc:
         raise ConfigurationError(
             f"Invalid project configuration in {config_path.name}.",
-            context={"path": str(config_path), "errors": exc.errors()},
+            context={"path": str(config_path), "errors": exc.errors(include_input=False, include_context=False, include_url=False)},
         ) from exc
 
     for platform_name in ("windows", "macos", "android", "ios"):
@@ -226,6 +242,7 @@ def load_project_config(start_dir: str | Path | None = None) -> ProjectConfig | 
     return ProjectConfig(
         root_dir=root_dir,
         config_path=config_path.resolve(),
+        secret_env=list(parsed.secret_env),
         windows=parsed.windows,
         macos=parsed.macos,
         android=parsed.android,

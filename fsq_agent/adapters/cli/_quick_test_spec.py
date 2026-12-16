@@ -19,8 +19,11 @@ from fsq_agent.application import (
     QuickTestSandboxSpec,
     QuickTestSpec,
 )
+from fsq_agent.models import ExternalPopupSettings, validate_runtime_secret_name
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from fsq_agent.config import ProjectConfig
 
 _MAX_SPEC_BYTES = 256 * 1024
@@ -129,15 +132,34 @@ def _check_conflict(field_label: str, cli_value: object, spec_value: object) -> 
         )
 
 
-def _validate_spec_windows_target_options(spec: QuickTestSpec | None, *, platform: str | None) -> tuple[list[str], str | None]:
+def _validate_secret_env_list(values: Sequence[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in values:
+        try:
+            name = validate_runtime_secret_name(raw)
+        except ValueError as exc:
+            raise ApplicationError(
+                code=ApplicationErrorCode.CASE_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=str(exc),
+                action="Pass only environment variable names to --secret-env (for example --secret-env MSA_PASSWORD); set values in the environment or via 'fsq secrets set <NAME>'.",
+                details={"field": "secret_env"},
+            ) from exc
+        if name not in cleaned:
+            cleaned.append(name)
+    return cleaned
+
+
+def _validate_spec_windows_target_options(spec: QuickTestSpec | None, *, platform: str | None) -> tuple[list[str], str | None, ExternalPopupSettings | None]:
     launch_args = list(spec.target.launch_args) if (spec is not None and spec.target is not None) else []
     window_title_re = spec.target.window_title_re if (spec is not None and spec.target is not None) else None
-    if (launch_args or window_title_re is not None) and platform is not None and platform != "windows":
+    external_popups = spec.target.external_popups if (spec is not None and spec.target is not None) else None
+    if (launch_args or window_title_re is not None or external_popups is not None) and platform is not None and platform != "windows":
         raise ApplicationError(
             code=ApplicationErrorCode.CASE_INVALID,
             category=ApplicationErrorCategory.REQUEST_VALIDATION,
-            message="Quick Test --spec fields 'target.launch_args' and 'target.window_title_re' are supported only for Windows.",
-            action="Omit target.launch_args / target.window_title_re or target the Windows platform.",
+            message="Quick Test --spec fields 'target.launch_args', 'target.window_title_re', and 'target.external_popups' are supported only for Windows.",
+            action="Omit Windows-only target fields or target the Windows platform.",
         )
     if window_title_re is not None:
         try:
@@ -149,7 +171,7 @@ def _validate_spec_windows_target_options(spec: QuickTestSpec | None, *, platfor
                 message=f"Invalid target.window_title_re regular expression: {exc}",
                 action="Provide a valid Python regular expression in target.window_title_re.",
             ) from exc
-    return launch_args, window_title_re
+    return launch_args, window_title_re, external_popups
 
 
 def merge_quick_test_run_inputs(
@@ -163,6 +185,7 @@ def merge_quick_test_run_inputs(
     sandbox: str | None,
     save_case: str | bool | None,
     project_config: ProjectConfig | None,
+    secret_envs: Sequence[str] = (),
 ) -> dict[str, object]:
     """Merge CLI flags, --spec, and optional fsq.yaml with conflict checks and 3-tier precedence."""
     spec_platform = spec.platform if spec is not None else None
@@ -190,7 +213,19 @@ def merge_quick_test_run_inputs(
         criteria_lines = "\n".join(f"- {item}" for item in spec.acceptance_criteria)
         resolved_goal = f"{resolved_goal}\n\nAcceptance criteria:\n{criteria_lines}"
 
-    launch_args, window_title_re = _validate_spec_windows_target_options(spec, platform=resolved_platform)
+    launch_args, window_title_re, spec_external_popups = _validate_spec_windows_target_options(spec, platform=resolved_platform)
+    resolved_external_popups = spec_external_popups
+    if resolved_external_popups is None and resolved_platform == "windows" and project_config is not None and project_config.windows is not None:
+        resolved_external_popups = project_config.windows.external_popups
+
+    merged_secret_env = _validate_secret_env_list(
+        [
+            *(project_config.secret_env if project_config is not None else ()),
+            *(spec.secret_env if spec is not None else ()),
+            *secret_envs,
+        ]
+    )
+
     spec_app = (spec.target.app_path or spec.target.app_id) if (spec is not None and spec.target is not None) else None
     _check_conflict("--app / spec.target", app, spec_app)
     resolved_app = app if app is not None else spec_app
@@ -230,6 +265,8 @@ def merge_quick_test_run_inputs(
         "url": resolved_url,
         "launch_args": launch_args,
         "window_title_re": window_title_re,
+        "external_popups": resolved_external_popups,
+        "secret_env": merged_secret_env,
         "save_case": resolved_save_case,
         "sandbox_backend": resolved_sandbox_backend,
         "sandbox_spec": resolved_sandbox_spec,
@@ -245,6 +282,7 @@ def merge_quick_test_replay_inputs(
     url: str | None,
     sandbox: str | None,
     project_config: ProjectConfig | None,
+    secret_envs: Sequence[str] = (),
 ) -> dict[str, object]:
     """Merge CLI flags, --spec, and optional fsq.yaml for quick-test replay."""
     if spec is not None and spec.platform is not None and case_platform is not None and spec.platform != case_platform:
@@ -257,7 +295,19 @@ def merge_quick_test_replay_inputs(
         )
 
     effective_platform = case_platform or (spec.platform if spec is not None else None)
-    launch_args, window_title_re = _validate_spec_windows_target_options(spec, platform=effective_platform)
+    launch_args, window_title_re, spec_external_popups = _validate_spec_windows_target_options(spec, platform=effective_platform)
+    resolved_external_popups = spec_external_popups
+    if resolved_external_popups is None and effective_platform == "windows" and project_config is not None and project_config.windows is not None:
+        resolved_external_popups = project_config.windows.external_popups
+
+    merged_secret_env = _validate_secret_env_list(
+        [
+            *(project_config.secret_env if project_config is not None else ()),
+            *(spec.secret_env if spec is not None else ()),
+            *secret_envs,
+        ]
+    )
+
     spec_app = (spec.target.app_path or spec.target.app_id) if (spec is not None and spec.target is not None) else None
     _check_conflict("--app / spec.target", app, spec_app)
     resolved_app = app if app is not None else spec_app
@@ -291,6 +341,8 @@ def merge_quick_test_replay_inputs(
         "url": resolved_url,
         "launch_args": launch_args,
         "window_title_re": window_title_re,
+        "external_popups": resolved_external_popups,
+        "secret_env": merged_secret_env,
         "sandbox_backend": resolved_sandbox_backend,
         "sandbox_spec": resolved_sandbox_spec,
     }

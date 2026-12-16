@@ -32,11 +32,11 @@ fsq
 │   └── stop [--backend wsb] [--json]
 ├── quick-test
 │   ├── context [--sandbox BACKEND]
-│   ├── run [--spec -|FILE] [--app APP] [--save [MODULE/SLUG|PATH]] [--sandbox BACKEND]
-│   └── replay CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE]
+│   ├── run [--spec -|FILE] [--app APP] [--secret-env NAME]... [--save [MODULE/SLUG|PATH]] [--sandbox BACKEND]
+│   └── replay CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE]
 ├── case
-│   ├── create [--platform PLATFORM] [--goal TEXT] [--spec -|FILE] [--app APP] [--target-id ID] [--url URL] [--save [MODULE/SLUG|PATH|false]] [--sandbox BACKEND]
-│   ├── test CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE] [--suggest]
+│   ├── create [--platform PLATFORM] [--goal TEXT] [--spec -|FILE] [--app APP] [--target-id ID] [--url URL] [--secret-env NAME]... [--save [MODULE/SLUG|PATH|false]] [--sandbox BACKEND]
+│   ├── test CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE] [--suggest]
 │   └── format PATH
 ├── knowledge
 │   └── check [PATH] [--json]
@@ -44,6 +44,10 @@ fsq
 ├── providers
 │   ├── configure NAME
 │   └── status
+├── secrets
+│   ├── set NAME [--value-stdin]
+│   ├── list
+│   └── delete NAME
 ├── runs
 │   ├── list
 │   ├── show RUN_ID
@@ -135,6 +139,20 @@ With `--gh`, `fsq providers configure github_copilot --gh [--model MODEL]` reuse
 Azure OpenAI configuration supports endpoint + API key mode (default when `--credential` is omitted) and Microsoft Entra ID credential mode (`--credential`). `--credential` is rejected as a usage error for non-`azure_openai` Providers and cannot be combined with `--api-key`. Without `--credential`, Human interactive mode securely prompts for omitted base URL, model/deployment name, and API key (hidden), while JSON, JSONL, and `--non-interactive` require all three options; Application verifies non-inference `GET {base_url}models` access (`Authorization: Bearer`) before atomic persistence. With `--credential`, Human interactive mode prompts only for omitted base URL and model/deployment name without prompting for an API key, while JSON, JSONL, and `--non-interactive` require `--base-url` and `--model`; Application verifies `DefaultAzureCredential` token acquisition and non-inference `GET {base_url}models` access before atomic persistence. No output or error includes an API key or access token. A failed GitHub or Azure replacement leaves the previously active Provider and its credentials usable. When the active host Provider is `azure_openai` with `auth_mode="credential"`, Windows Sandbox (`--sandbox wsb`) is rejected on the host with `CONFIGURATION_INVALID` before staging or launching WSB for both Explore and Strict invocations.
 
 `providers status` loads the real active user Provider and model, performs pure local configuration validation through Application with zero network requests, zero `gh` subprocesses, zero `DefaultAzureCredential` calls, and never starts device login, discovers models, or sends model inference. It returns one result with `status` (`ready` or `unavailable`), `configured`, `provider`, `auth_mode` (`api_key`, `credential`, `device_flow`, `gh_cli`, or `null` when unconfigured), optional Kimi `region`, `model`, a safe `message`, and a safe repair `action` when needed (Human mode prints `Auth mode: <auth_mode>` for every configured Provider). The configured Provider value is `openai`, `azure_openai`, `deepseek`, `google_gemini`, `github_copilot`, or `kimi`. Human, JSON, and JSONL expose equivalent facts; JSONL emits one terminal record and no synthetic event. Ready exits `0`; a completed unconfigured or otherwise unavailable result exits `4`. Invalid user configuration is a configuration error, and unrecoverable orchestration failure is an internal error. Output never includes tokens, API keys, authorization data, raw backend responses, exception messages, or tracebacks.
+
+## Runtime Secrets Commands
+
+The supported user-level runtime-secret commands are:
+
+```bash
+fsq secrets set NAME [--value-stdin]
+fsq secrets list
+fsq secrets delete NAME
+```
+
+`fsq secrets` manages named local test secrets in `<user-config-root>/secrets.json` (outside `auth/`) through `application.secrets` without requiring a Workspace or Provider. `NAME` must match `^[A-Za-z_][A-Za-z0-9_]*$` (rejecting `KEY=VALUE` plaintext with exit `2`). `set` prompts interactively with hidden input by default, reads bounded input from stdin (stripping trailing `\r\n`, rejecting blank/empty values, NUL bytes, or values exceeding `8,192` characters) when `--value-stdin` is supplied, rejects `--non-interactive` without `--value-stdin`, and never accepts a `--value` CLI option. `list` emits sorted names only; `delete` removes an existing name or fails with `not_found`. Machine operations are `secrets.set`, `secrets.list`, and `secrets.delete`; Human, JSON, and JSONL outputs never emit secret values.
+
+`case create`, `case test`, `quick-test run`, and `quick-test replay` accept repeatable `--secret-env NAME` (validated against `^[A-Za-z_][A-Za-z0-9_]*$`, rejecting `KEY=VALUE`), merged as an order-preserving deduplicated union with `fsq.yaml` top-level `secret_env` and `QuickTestSpec.secret_env` to authorize allowlisted runtime-secret resolution (`os.environ` > `~/.fsq/secrets.json`) for that Run (and single-use WSB passthrough when `--sandbox wsb` is active). On Windows, `QuickTestSpec.target.external_popups` and `fsq.yaml` `windows.external_popups` propagate through host and WSB execution; non-Windows platforms reject `external_popups` with exit `2`.
 
 ## Quick Test Commands
 

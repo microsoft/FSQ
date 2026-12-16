@@ -57,6 +57,8 @@ from fsq_agent.application.contracts import (
     RunSource,
     RunStepCounts,
     RunSummary,
+    RuntimeSecretMutationResult,
+    RuntimeSecretsListResult,
     SandboxBackend,
     ShowRunRequest,
     ShowRunResult,
@@ -110,6 +112,7 @@ from fsq_agent.application.quick_test import (
     run_quick_test,
 )
 from fsq_agent.application.runs import export_run_report, generate_run_html, get_run_report, list_runs, read_run_logs, resolve_run_artifact, show_run
+from fsq_agent.application.secrets import delete_runtime_secret, list_runtime_secrets, set_runtime_secret
 
 __all__ = [
     "SANDBOX_BACKEND_PLATFORMS",
@@ -180,6 +183,8 @@ __all__ = [
     "RunSource",
     "RunStepCounts",
     "RunSummary",
+    "RuntimeSecretMutationResult",
+    "RuntimeSecretsListResult",
     "SandboxBackend",
     "ShowRunRequest",
     "ShowRunResult",
@@ -195,6 +200,7 @@ __all__ = [
     "configure_openai",
     "configure_saved_github_copilot_model",
     "create_case",
+    "delete_runtime_secret",
     "diagnose_host",
     "diagnose_platform_settings",
     "discover_quick_test_suite_cases",
@@ -213,6 +219,7 @@ __all__ = [
     "list_kimi_models",
     "list_openai_models",
     "list_runs",
+    "list_runtime_secrets",
     "list_saved_github_copilot_models",
     "normalize_application_error",
     "prepare_quick_test",
@@ -229,6 +236,7 @@ __all__ = [
     "result_record",
     "run_quick_test",
     "save_recorded_case",
+    "set_runtime_secret",
     "show_run",
     "test_case",
 ]

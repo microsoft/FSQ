@@ -7,6 +7,7 @@ from fsq_agent.config._loader import (
     PLATFORM_CONFIG_PATHS,
     load_platform_settings,
     load_settings,
+    populate_runtime_secrets_from_env,
     resolve_platform_config_path,
     validate_provider_settings,
     validate_runtime_settings,
@@ -28,6 +29,12 @@ from fsq_agent.config._user_provider import (
     update_github_copilot_model,
     update_github_copilot_provider_token_cache,
 )
+from fsq_agent.config._user_secrets import (
+    delete_user_runtime_secret,
+    list_user_runtime_secret_names,
+    load_user_runtime_secrets,
+    set_user_runtime_secret,
+)
 
 __all__ = [
     "PLATFORM_CONFIG_PATHS",
@@ -37,12 +44,16 @@ __all__ = [
     "Settings",
     "UserProviderConfig",
     "activate_github_copilot_provider",
+    "delete_user_runtime_secret",
+    "list_user_runtime_secret_names",
     "load_ios_signing",
     "load_platform_settings",
     "load_project_config",
     "load_settings",
     "load_user_provider_config",
+    "load_user_runtime_secrets",
     "load_windows_application_catalogue",
+    "populate_runtime_secrets_from_env",
     "refresh_provider_settings",
     "resolve_platform_config_path",
     "resolve_run_store_root",
@@ -52,6 +63,7 @@ __all__ = [
     "save_google_gemini_provider",
     "save_kimi_provider",
     "save_openai_provider",
+    "set_user_runtime_secret",
     "update_github_copilot_model",
     "update_github_copilot_provider_token_cache",
     "validate_provider_settings",

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import _thread
+import json
 import os
 import shutil
 import subprocess
@@ -20,6 +21,49 @@ if TYPE_CHECKING:
 
 
 _CANCEL_GRACE_SECONDS = 8.0
+_UNLINK_RETRY_ATTEMPTS = 5
+_UNLINK_RETRY_DELAY_SECONDS = 0.05
+
+
+def _unlink_file_with_retry(path: Path) -> None:
+    last_error: OSError | None = None
+    for attempt in range(_UNLINK_RETRY_ATTEMPTS):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            last_error = exc
+            if attempt < _UNLINK_RETRY_ATTEMPTS - 1:
+                time.sleep(_UNLINK_RETRY_DELAY_SECONDS)
+        else:
+            return
+    if last_error is not None and path.exists():
+        raise last_error
+
+
+def _merge_child_environment(base_env: dict[str, str], injected_secrets: dict[str, str]) -> dict[str, str] | None:
+    if not injected_secrets:
+        return None
+    if os.name == "nt":
+        overridden_upper = {key.upper() for key in injected_secrets}
+        merged = {key: value for key, value in base_env.items() if key.upper() not in overridden_upper}
+    else:
+        merged = dict(base_env)
+    merged.update(injected_secrets)
+    return merged
+
+
+def _load_and_delete_runtime_secrets(secrets_file: Path | None) -> dict[str, str]:
+    """Read transient per-run runtime secrets into memory and immediately delete the file."""
+    if secrets_file is None or not secrets_file.is_file():
+        return {}
+    try:
+        raw_text = secrets_file.read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        if not isinstance(payload, dict):
+            return {}
+        return {str(key): value for key, value in payload.items() if isinstance(key, str) and key and isinstance(value, str) and value != ""}
+    finally:
+        _unlink_file_with_retry(secrets_file)
 
 
 @contextmanager
@@ -70,8 +114,12 @@ def run_guest_command(
     stdout: TextIO,
     stderr: TextIO,
     cancel_file: Path,
+    secrets_file: Path | None = None,
 ) -> int:
     """Contain this invocation's Windows processes before any child code can execute."""
+    injected_secrets = _load_and_delete_runtime_secrets(secrets_file)
+    child_env = _merge_child_environment(dict(os.environ), injected_secrets)
+
     import msvcrt
 
     import win32api
@@ -100,7 +148,7 @@ def run_guest_command(
                 None,
                 True,
                 win32con.CREATE_SUSPENDED,
-                None,
+                child_env,
                 cwd,
                 startup,
             )

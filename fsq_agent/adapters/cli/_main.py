@@ -43,6 +43,7 @@ from fsq_agent.application import (
     configure_google_gemini,
     configure_kimi,
     configure_openai,
+    delete_runtime_secret,
     diagnose_host,
     discover_quick_test_suite_cases,
     event_record,
@@ -57,6 +58,7 @@ from fsq_agent.application import (
     list_kimi_models,
     list_openai_models,
     list_runs,
+    list_runtime_secrets,
     normalize_application_error,
     promote_recorded_quick_test_candidate,
     provider_status,
@@ -66,11 +68,12 @@ from fsq_agent.application import (
     resolve_explicit_save_destination,
     result_record,
     run_quick_test,
+    set_runtime_secret,
     show_run,
 )
 from fsq_agent.case_dsl import is_fsq_case_file
 from fsq_agent.config import load_project_config, resolve_run_store_root
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import ConfigurationError, ExternalPopupSettings
 
 from ._composition import create_case_agent
 from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inputs, merge_quick_test_run_inputs
@@ -259,7 +262,7 @@ def _requested_operation(args: list[str] | None) -> str:
         positional.append(value)
     if not positional:
         return "fsq"
-    if positional[0] in {"case", "knowledge", "providers", "runs", "quick-test", "sandbox"} and len(positional) > 1:
+    if positional[0] in {"case", "knowledge", "providers", "runs", "quick-test", "sandbox", "secrets"} and len(positional) > 1:
         return ".".join(positional[:2])
     return positional[0]
 
@@ -400,6 +403,13 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
 @click.option("--url", default=None, help="Exact HTTP(S) starting address (Web only).")
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: --platform windows only).")
 @click.option(
+    "--secret-env",
+    "secret_envs",
+    multiple=True,
+    metavar="NAME",
+    help="Allowlisted runtime secret environment variable name (repeatable; pass only NAME, never KEY=VALUE).",
+)
+@click.option(
     "--save",
     "save_case",
     is_flag=False,
@@ -418,6 +428,7 @@ def quick_test_run(
     target_id: str | None,
     url: str | None,
     sandbox: str | None,
+    secret_envs: tuple[str, ...],
     save_case: str | None,
     spec_source: str | None,
 ) -> None:
@@ -451,6 +462,7 @@ def quick_test_run(
             sandbox=sandbox,
             save_case=cli_save_case,
             project_config=project_cfg,
+            secret_envs=secret_envs,
         )
     except ApplicationError as error:
         _application_error(context, error)
@@ -462,6 +474,8 @@ def quick_test_run(
     resolved_url = merged["url"] if isinstance(merged["url"], str) else None
     resolved_launch_args: list[str] = list(merged.get("launch_args") or [])  # type: ignore[arg-type]
     resolved_window_title_re = merged["window_title_re"] if isinstance(merged.get("window_title_re"), str) else None
+    resolved_external_popups = merged["external_popups"] if isinstance(merged.get("external_popups"), ExternalPopupSettings) else None
+    resolved_secret_env: list[str] = list(merged.get("secret_env") or [])  # type: ignore[arg-type]
     resolved_save_case: str | bool | None = merged["save_case"]  # type: ignore[assignment]
     if creating and resolved_save_case is None:
         resolved_save_case = True
@@ -476,6 +490,8 @@ def quick_test_run(
         url=resolved_url,
         launch_args=resolved_launch_args,
         window_title_re=resolved_window_title_re,
+        external_popups=resolved_external_popups,
+        secret_env=resolved_secret_env,
         project_directory=cwd,
         save_case=resolved_save_case,
     )
@@ -509,6 +525,8 @@ def quick_test_run(
                     url=resolved_url,
                     launch_args=tuple(resolved_launch_args),
                     window_title_re=resolved_window_title_re,
+                    external_popups=resolved_external_popups,
+                    secret_env=tuple(resolved_secret_env),
                     save_case=request.save_case,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                     cli_wsb=True,
@@ -630,6 +648,13 @@ def _apply_host_sandbox_save_promotion(
 @click.option("--device", default=None, help="Target device serial (Android), UDID (iOS), or browser channel (Web).")
 @click.option("--url", default=None, help="Override starting HTTP(S) URL (Web only).")
 @click.option("--sandbox", type=SANDBOX_BACKENDS, default=None, help="Run inside an isolated sandbox backend (wsb: Windows only).")
+@click.option(
+    "--secret-env",
+    "secret_envs",
+    multiple=True,
+    metavar="NAME",
+    help="Allowlisted runtime secret environment variable name (repeatable; pass only NAME, never KEY=VALUE).",
+)
 @click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
 def quick_test_replay(
@@ -645,6 +670,7 @@ def quick_test_replay(
     device: str | None,
     url: str | None,
     sandbox: str | None,
+    secret_envs: tuple[str, ...],
     spec_source: str | None,
     suggest: bool = False,
 ) -> None:
@@ -669,14 +695,15 @@ def quick_test_replay(
     try:
         project_cfg = load_project_config(cwd)
     except ConfigurationError as error:
+        normalized = normalize_application_error(error)
         _application_error(
             context,
             ApplicationError(
                 code=ApplicationErrorCode.CONFIGURATION_INVALID,
                 category=ApplicationErrorCategory.CONFIGURATION,
-                message=str(error),
+                message=normalized.message,
                 action="Fix or remove the invalid fsq.yaml configuration.",
-                details=getattr(error, "context", None) or {},
+                details=normalized.details,
             ),
         )
     except Exception as error:  # noqa: BLE001 -- normalize unexpected errors safely.
@@ -704,6 +731,7 @@ def quick_test_replay(
             url=url,
             sandbox=sandbox,
             project_config=project_cfg,
+            secret_envs=secret_envs,
         )
     except ApplicationError as error:
         _application_error(context, error)
@@ -713,6 +741,8 @@ def quick_test_replay(
     resolved_url = merged["url"] if isinstance(merged["url"], str) else None
     resolved_launch_args: list[str] = list(merged.get("launch_args") or [])  # type: ignore[arg-type]
     resolved_window_title_re = merged["window_title_re"] if isinstance(merged.get("window_title_re"), str) else None
+    resolved_external_popups = merged["external_popups"] if isinstance(merged.get("external_popups"), ExternalPopupSettings) else None
+    resolved_secret_env: list[str] = list(merged.get("secret_env") or [])  # type: ignore[arg-type]
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
 
@@ -729,6 +759,8 @@ def quick_test_replay(
         url=resolved_url,
         launch_args=resolved_launch_args,
         window_title_re=resolved_window_title_re,
+        external_popups=resolved_external_popups,
+        secret_env=resolved_secret_env,
         junit_xml_path=junit_xml_path,
         markdown_summary_path=markdown_summary_path,
     )
@@ -757,6 +789,8 @@ def quick_test_replay(
                     url=resolved_url,
                     launch_args=tuple(resolved_launch_args),
                     window_title_re=resolved_window_title_re,
+                    external_popups=resolved_external_popups,
+                    secret_env=tuple(resolved_secret_env),
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                     cli_wsb=True,
                 ),
@@ -1085,6 +1119,82 @@ def providers_status(context: click.Context) -> None:
         _emit_terminal(context, value)
     if result.status != "ready":
         raise click.exceptions.Exit(ExitCode.UNAVAILABLE)
+
+
+@main.group()
+def secrets() -> None:
+    """Manage user-level named runtime test secrets (~/.fsq/secrets.json)."""
+
+
+@secrets.command(name="set")
+@click.argument("name")
+@click.option("--value-stdin", is_flag=True, default=False, help="Read the secret value from standard input instead of prompting interactively.")
+@click.pass_context
+def secrets_set(context: click.Context, name: str, value_stdin: bool) -> None:
+    """Store or update one named runtime secret without echoing its value."""
+    from fsq_agent.models import validate_runtime_secret_name
+
+    try:
+        validated_name = validate_runtime_secret_name(name)
+    except ValueError as exc:
+        _application_error(
+            context,
+            ApplicationError(
+                code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                category=ApplicationErrorCategory.REQUEST_VALIDATION,
+                message=str(exc),
+                action="Provide a valid environment variable name (never KEY=VALUE).",
+                details={"reason": "invalid_secret_name"},
+            ),
+        )
+    if value_stdin:
+        # Read at most 8192 + 16 chars so oversized pipes fail fast via value validation without buffering unbounded stdin.
+        raw_value = sys.stdin.read(8208).rstrip("\r\n")
+    else:
+        if context.obj["non_interactive"] or context.obj["output"] != "human":
+            raise click.UsageError("Use --value-stdin when setting a secret in --non-interactive or machine output mode.")
+        raw_value = click.prompt(f"Value for {validated_name}", hide_input=True)
+    try:
+        result = set_runtime_secret(name=validated_name, value=raw_value)
+    except ApplicationError as error:
+        _application_error(context, error)
+    if context.obj["output"] == "human":
+        click.echo(f"Saved runtime secret: {result.name}")
+    else:
+        _emit_terminal(context, result.model_dump(mode="json"))
+
+
+@secrets.command(name="list")
+@click.pass_context
+def secrets_list(context: click.Context) -> None:
+    """List stored runtime secret names (never prints secret values)."""
+    try:
+        result = list_runtime_secrets()
+    except ApplicationError as error:
+        _application_error(context, error)
+    if context.obj["output"] == "human":
+        if not result.names:
+            click.echo("No runtime secrets stored.")
+        else:
+            for item in result.names:
+                click.echo(item)
+    else:
+        _emit_terminal(context, result.model_dump(mode="json"))
+
+
+@secrets.command(name="delete")
+@click.argument("name")
+@click.pass_context
+def secrets_delete(context: click.Context, name: str) -> None:
+    """Delete one named runtime secret from ~/.fsq/secrets.json."""
+    try:
+        result = delete_runtime_secret(name=name)
+    except ApplicationError as error:
+        _application_error(context, error)
+    if context.obj["output"] == "human":
+        click.echo(f"Deleted runtime secret: {result.name}")
+    else:
+        _emit_terminal(context, result.model_dump(mode="json"))
 
 
 @main.group()

@@ -229,6 +229,9 @@ from fsq_agent.models._settings import (
     AndroidTarget,
     CaseSettings,
     ExecutionSettings,
+    ExternalPopupPreset,
+    ExternalPopupRule,
+    ExternalPopupSettings,
     HarnessSettings,
     IOSHarnessSettings,
     IOSTarget,
@@ -249,6 +252,7 @@ from fsq_agent.models._settings import (
     WindowsTarget,
     WorkspaceSettings,
     resolve_provider_auth_mode,
+    validate_runtime_secret_name,
 )
 from fsq_agent.models._skills import SkillBundle, SkillConfig
 from fsq_agent.models._task import (
@@ -366,6 +370,9 @@ __all__ = [
     "ExecutionPlan",
     "ExecutionSettings",
     "ExecutionStep",
+    "ExternalPopupPreset",
+    "ExternalPopupRule",
+    "ExternalPopupSettings",
     "FailureCategory",
     "FsqAgentError",
     "FsqCase",
@@ -569,5 +576,6 @@ __all__ = [
     "WindowsUiSnapshotParams",
     "WorkspaceSettings",
     "resolve_provider_auth_mode",
+    "validate_runtime_secret_name",
     "web_executable_matches_channel",
 ]

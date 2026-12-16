@@ -8,7 +8,22 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from fsq_agent.application.contracts.doctor import SANDBOX_BACKEND_PLATFORMS, DoctorPlatformResult, SandboxBackend
 from fsq_agent.config import Settings
-from fsq_agent.models import AndroidDevice, AndroidTarget, IOSDevice, IOSTarget, MacOSTarget, VerificationResult, WebTarget, WindowsTarget
+from fsq_agent.models import (
+    AndroidDevice,
+    AndroidTarget,
+    ExternalPopupSettings,
+    IOSDevice,
+    IOSTarget,
+    MacOSTarget,
+    VerificationResult,
+    WebTarget,
+    WindowsTarget,
+    validate_runtime_secret_name,
+)
+
+
+def _validate_secret_env_names(value: list[str]) -> list[str]:
+    return list(dict.fromkeys(validate_runtime_secret_name(item) for item in value))
 
 
 class _QuickTestBaseRequest(BaseModel):
@@ -50,8 +65,15 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     url: str | None = Field(default=None, strict=True, min_length=1)
     launch_args: list[str] = Field(default_factory=list, max_length=64)
     window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
+    external_popups: ExternalPopupSettings | None = None
+    secret_env: list[str] = Field(default_factory=list, max_length=64)
     project_directory: Path | None = None
     save_case: str | bool | None = None
+
+    @field_validator("secret_env")
+    @classmethod
+    def validate_secret_env(cls, value: list[str]) -> list[str]:
+        return _validate_secret_env_names(value)
 
     @field_validator("goal")
     @classmethod
@@ -175,8 +197,15 @@ class QuickTestReplayRequest(BaseModel):
     url: str | None = Field(default=None, strict=True, min_length=1)
     launch_args: list[str] = Field(default_factory=list, max_length=64)
     window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
+    external_popups: ExternalPopupSettings | None = None
+    secret_env: list[str] = Field(default_factory=list, max_length=64)
     user_config_root: Path | None = None
     suggest: bool = False
+
+    @field_validator("secret_env")
+    @classmethod
+    def validate_secret_env(cls, value: list[str]) -> list[str]:
+        return _validate_secret_env_names(value)
 
     @field_validator("app", "device", "window_title_re")
     @classmethod
@@ -231,10 +260,17 @@ class QuickTestSuiteReplayRequest(BaseModel):
     url: str | None = Field(default=None, strict=True, min_length=1)
     launch_args: list[str] = Field(default_factory=list, max_length=64)
     window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
+    external_popups: ExternalPopupSettings | None = None
+    secret_env: list[str] = Field(default_factory=list, max_length=64)
     junit_xml_path: Path | None = None
     markdown_summary_path: Path | None = None
     user_config_root: Path | None = None
     suggest: bool = False
+
+    @field_validator("secret_env")
+    @classmethod
+    def validate_secret_env(cls, value: list[str]) -> list[str]:
+        return _validate_secret_env_names(value)
 
     @field_validator("app", "device", "window_title_re", "filter_pattern")
     @classmethod
@@ -301,6 +337,7 @@ class QuickTestTargetSpec(BaseModel):
     url: str | None = Field(default=None, strict=True, min_length=1, max_length=4096)
     launch_args: list[str] = Field(default_factory=list, max_length=64)
     window_title_re: str | None = Field(default=None, strict=True, min_length=1, max_length=512)
+    external_popups: ExternalPopupSettings | None = None
 
     @field_validator("app_id", "app_path", "device_id", "window_title_re")
     @classmethod
@@ -379,7 +416,13 @@ class QuickTestSpec(BaseModel):
     acceptance_criteria: list[str] = Field(default_factory=list, max_length=64)
     target: QuickTestTargetSpec | None = None
     sandbox: QuickTestSandboxSpec | None = None
+    secret_env: list[str] = Field(default_factory=list, max_length=64)
     save_case: str | bool | None = None
+
+    @field_validator("secret_env")
+    @classmethod
+    def _validate_secret_env(cls, value: list[str]) -> list[str]:
+        return _validate_secret_env_names(value)
 
     @field_validator("goal")
     @classmethod

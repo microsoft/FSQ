@@ -840,6 +840,45 @@ def test_stage_runtime_dlls_uses_fallback_dirs_and_includes_pywin32_and_optional
     assert {"mfc140u.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll", "pythoncom312.dll", "pywintypes312.dll"} <= staged_names
     setup_cmd = (staging / "_setup.cmd").read_text(encoding="ascii")
     assert "if exist" in setup_cmd.lower()
+    assert r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application" in setup_cmd
+    assert "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" in setup_cmd
+    assert r"^\d+(\.\d+){1,3}$" in setup_cmd
+    assert "msedgewebview2.exe" in setup_cmd
+    assert "EBWebView" in setup_cmd
+    assert setup_cmd.rstrip().endswith("exit /b 0")
+
+
+def test_runtime_signature_uses_v2_and_rejects_v1_warm_lease(tmp_path: Path) -> None:
+    from fsq_agent.adapters.cli._windows_sandbox import _ensure_warm_runtime, _runtime_signature
+    from fsq_agent.adapters.cli._wsb_lease import Lease
+
+    runtime = (tmp_path / "py", (tmp_path / "site",), None)
+    sig = _runtime_signature(runtime)
+    assert b'"unified-run-store-v2"' in sig
+
+    staging = tmp_path / "lease_staging"
+    staging.mkdir()
+    v1_sig = sig.replace(b'"unified-run-store-v2"', b'"unified-run-store-v1"')
+    (staging / "runtime.json").write_bytes(v1_sig)
+    lease = Lease(
+        wsb_id="wsb-1",
+        staging_dir=staging,
+        mounts=(),
+        setup_fingerprint="fp",
+        ttl_seconds=3600,
+        expires_at=None,
+        last_run_id=None,
+        phase="ready",
+        watchdog_token=None,
+    )
+
+    with pytest.raises(ApplicationError) as exc_info:
+        _ensure_warm_runtime(lease, runtime)
+    assert exc_info.value.category.value == "unavailable"
+    assert "--reset" in exc_info.value.action
+
+    (staging / "runtime.json").write_bytes(sig)
+    _ensure_warm_runtime(lease, runtime)
 
 
 def test_stage_runtime_dlls_raises_unavailable_when_required_dll_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

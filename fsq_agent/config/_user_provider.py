@@ -550,6 +550,17 @@ def refresh_provider_settings(
     return refreshed
 
 
+def _has_persisted_user_data(root: Path) -> bool:
+    for name in (USER_CONFIG_FILENAME, "secrets.json"):
+        try:
+            (root / name).stat()
+        except FileNotFoundError:
+            continue
+        else:
+            return True
+    return False
+
+
 def _open_provider_lock(root: Path, *, initialize_missing: bool, allow_readonly_fallback: bool = False) -> tuple[Literal["locked", "missing", "readonly"], BinaryIO | None]:
     lock_path = root / _LOCK_FILENAME
     if initialize_missing:
@@ -557,19 +568,17 @@ def _open_provider_lock(root: Path, *, initialize_missing: bool, allow_readonly_
             root.mkdir(parents=True, exist_ok=True)
             return "locked", lock_path.open("a+b")
         except OSError as exc:
-            if allow_readonly_fallback and _is_readonly_os_error(exc) and (root / USER_CONFIG_FILENAME).is_file():
+            if allow_readonly_fallback and _is_readonly_os_error(exc) and _has_persisted_user_data(root):
                 return "readonly", None
             raise
     try:
         return "locked", lock_path.open("rb")
     except FileNotFoundError:
-        # A writer creates the lock before publishing any Provider document. If
-        # neither file exists, this probe is complete and must not read further.
-        try:
-            (root / USER_CONFIG_FILENAME).stat()
-        except FileNotFoundError:
+        # A writer creates the lock before publishing any Provider or secrets document.
+        # If none exists, this probe is complete and must not read further.
+        if not _has_persisted_user_data(root):
             return "missing", None
-    # Existing legacy installations may not yet have a lock file.
+    # Existing installations or pre-provisioned files may not yet have a lock file.
     try:
         return "locked", lock_path.open("a+b")
     except OSError as exc:

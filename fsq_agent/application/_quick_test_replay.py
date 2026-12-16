@@ -19,7 +19,15 @@ from xml.etree import ElementTree as ET
 
 from fsq_agent.ai_services import validate_quick_test_web_url
 from fsq_agent.application._case_suggestion import suggest_case
-from fsq_agent.application._quick_test import _bind_runtime_paths, _bind_target, _require_ios_signing, _resolve_explicit_native_app, _run_store_root, _validate_windows_target_options
+from fsq_agent.application._quick_test import (
+    _bind_runtime_paths,
+    _bind_runtime_secrets,
+    _bind_target,
+    _require_ios_signing,
+    _resolve_explicit_native_app,
+    _run_store_root,
+    _validate_windows_target_options,
+)
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_error_diagnosis, build_quick_test_run_diagnosis
 from fsq_agent.application._strict_replay_core import (
     collect_strict_secret_values,
@@ -46,6 +54,7 @@ from fsq_agent.execution import RunLifecycleService, load_run_metadata
 from fsq_agent.models import (
     AndroidTarget,
     ConfigurationError,
+    ExternalPopupSettings,
     IOSTarget,
     MacOSTarget,
     WebTarget,
@@ -221,7 +230,12 @@ def replay_quick_test(
         )
     platform = case.config.platform
 
-    _validate_windows_target_options(platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
+    _validate_windows_target_options(
+        platform,
+        launch_args=request.launch_args,
+        window_title_re=request.window_title_re,
+        external_popups=request.external_popups,
+    )
 
     if platform == "web" and request.app is not None:
         raise ApplicationError(
@@ -249,12 +263,14 @@ def replay_quick_test(
     try:
         project_config = load_project_config(current_directory)
     except ConfigurationError as exc:
+        from fsq_agent.application._errors import sanitize_configuration_error_details
+
         raise ApplicationError(
             code=ApplicationErrorCode.CONFIGURATION_INVALID,
             category=ApplicationErrorCategory.CONFIGURATION,
             message=str(exc),
             action="Fix or remove the invalid fsq.yaml configuration.",
-            details=getattr(exc, "context", None) or {},
+            details=sanitize_configuration_error_details(getattr(exc, "context", None)),
         ) from exc
     platform_cfg = project_config.platform_config(platform) if project_config is not None else None
 
@@ -331,6 +347,19 @@ def replay_quick_test(
             source=app_source,
             launch_args=request.launch_args,
         )
+        if platform == "windows":
+            settings.harness.windows.external_popups = (
+                request.external_popups
+                if request.external_popups is not None
+                else (platform_cfg.external_popups if platform_cfg is not None and platform_cfg.external_popups is not None else ExternalPopupSettings())
+            )
+
+    _bind_runtime_secrets(
+        settings,
+        project_config=project_config,
+        request_secret_env=request.secret_env,
+        user_config_root=request.user_config_root,
+    )
 
     diagnosis = diagnose_platform_settings(settings, provider_checks=False)
     if diagnosis.commands.case_test.status != "ready":
@@ -782,6 +811,7 @@ def replay_quick_test_suite(
         platform=effective_platform,
         launch_args=request.launch_args,
         window_title_re=request.window_title_re,
+        external_popups=request.external_popups,
     )
 
     run_store = _run_store_root(request.user_config_root) / ".fsq"
@@ -889,6 +919,8 @@ def replay_quick_test_suite(
             url=request.url,
             launch_args=list(request.launch_args),
             window_title_re=request.window_title_re,
+            external_popups=request.external_popups,
+            secret_env=list(request.secret_env),
             user_config_root=request.user_config_root,
             suggest=request.suggest,
         )

@@ -38,6 +38,8 @@ from fsq_agent.drivers._tree_compaction import (
 )
 from fsq_agent.models import (
     ConfigurationError,
+    ExternalPopupRule,
+    ExternalPopupSettings,
     SampleColorParams,
     WindowsAnchor,
     WindowsAssertElementsOrderParams,
@@ -98,6 +100,24 @@ _UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
 _BROWSER_EXECUTABLES = frozenset({"msedge.exe", "chrome.exe"})
 _BROWSER_POST_LAUNCH_SETTLE_SECONDS = 1.5
 _TYPE_TEXT_CLEAR_SETTLE_SECONDS = 0.050
+_BOUNDS_SETTLE_INTERVAL_SECONDS = 0.100
+_BOUNDS_SETTLE_TIMEOUT_SECONDS = 0.500
+_BOUNDS_SETTLE_MAX_POLLS = 5
+_DWMWA_CLOAKED = 14
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+_MAX_COMPOSITE_CANVAS_SIDE = 16_384
+_MAX_COMPOSITE_CANVAS_PIXELS = 64_000_000
+_PYWINAUTO_TYPE_KEYS_SPECIAL_RE = re.compile(r"([+^%~(){}])")
+_EXTERNAL_POPUP_DENY_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+
+
+def _escape_pywinauto_literal_text(text: str) -> str:
+    return _PYWINAUTO_TYPE_KEYS_SPECIAL_RE.sub(r"{\1}", text)
+
+
 _TRANSIENT_UIA_COM_HRESULTS = frozenset(
     {
         0x80040201,  # UIA_E_ELEMENTNOTAVAILABLE
@@ -294,12 +314,17 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         backend_kind: str = "uia",
         window_title_re: str | None = None,
         launch_args: list[str] | None = None,
+        external_popups: ExternalPopupSettings | None = None,
     ) -> None:
         raw_app_path = str(app_path).strip() if app_path is not None else ""
         self.app_path = raw_app_path or None
         self.backend_kind = backend_kind
         self.window_title_re = window_title_re.strip() if isinstance(window_title_re, str) and window_title_re.strip() else None
         self.launch_args = list(launch_args) if launch_args else []
+        self.external_popups: ExternalPopupSettings = external_popups if external_popups is not None else ExternalPopupSettings()
+        self._compiled_external_popup_rules: tuple[tuple[ExternalPopupRule, re.Pattern[str] | None], ...] = tuple(
+            (rule, re.compile(rule.title_re) if rule.title_re is not None else None) for rule in self.external_popups.resolved_rules()
+        )
         self._app: object | None = None
         self._launched: bool = False
         self._launched_pid: int | None = None
@@ -319,6 +344,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._borrowed_single_window_handle: int | None = None
         self._owns_process: bool = False
         self._snapshot_secret_values: tuple[str, ...] = ()
+        self._scan_target_disabled_cache: dict[tuple[int, int], bool] | None = None
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fsq-pywinauto")
 
     def configure_snapshot_redaction(self, private_values: tuple[str, ...]) -> None:
@@ -605,6 +631,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return connected, window
 
     def _is_candidate_top_window_visible_or_minimized(self, elem: Any, hwnd: int) -> bool:
+        if self._is_window_cloaked(hwnd):
+            return False
         elem_visible = getattr(elem, "visible", None)
         if callable(elem_visible):
             elem_visible = self._safe_call(elem_visible)
@@ -615,6 +643,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return elem_visible is not False
 
     def _is_win32_candidate_visible(self, elem: Any, hwnd: int) -> bool:
+        if self._is_window_cloaked(hwnd):
+            return False
         elem_visible = getattr(elem, "visible", None)
         if callable(elem_visible):
             elem_visible = self._safe_call(elem_visible)
@@ -637,7 +667,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             top_query["control_type"] = "Window"
         for elem in self._list_top_windows(**top_query):
             hwnd = getattr(elem, "handle", None)
-            if not isinstance(hwnd, int):
+            if not isinstance(hwnd, int) or isinstance(hwnd, bool) or self._is_window_cloaked(hwnd):
                 continue
             is_eligible_visibility = self._is_candidate_top_window_visible_or_minimized(elem, hwnd) if self.backend_kind == "uia" else self._is_win32_candidate_visible(elem, hwnd)
             pid = self._resolve_window_candidate_pid(elem, hwnd)
@@ -674,7 +704,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             if hwnd <= 0 or hwnd in seen or hwnd in self._pre_existing_handles:
                 continue
             seen.add(hwnd)
-            if self._is_window_iconic(hwnd):
+            if self._is_window_iconic(hwnd) or self._is_window_cloaked(hwnd):
                 continue
             pid = self._window_process_id(hwnd)
             if pid is None:
@@ -747,7 +777,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if callable(elem_visible):
             elem_visible = self._safe_call(elem_visible)
         if self._is_win32_window(hwnd):
-            if self._is_window_iconic(hwnd):
+            if self._is_window_iconic(hwnd) or self._is_window_cloaked(hwnd):
                 return False
             if elem_visible is not None:
                 return bool(elem_visible)
@@ -814,6 +844,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return wait_for
 
     def _try_connect_window_handle(self, application_cls: Any, handle: int, *, wait_for: str) -> tuple[object, object] | None:
+        if self._is_window_cloaked(handle):
+            return None
         try:
             connected = application_cls(backend=self.backend_kind).connect(handle=handle)
             window = connected.window(handle=handle)
@@ -916,9 +948,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         for elem in self._list_top_windows(**snapshot_query):
             hwnd = getattr(elem, "handle", None)
             if isinstance(hwnd, int) and not isinstance(hwnd, bool):
-                all_handles.add(hwnd)
-                if self._is_window_visible_and_non_iconic(elem, hwnd):
-                    visible_non_iconic_handles.add(hwnd)
+                if not self._is_window_cloaked(hwnd):
+                    all_handles.add(hwnd)
+                    if self._is_window_visible_and_non_iconic(elem, hwnd):
+                        visible_non_iconic_handles.add(hwnd)
                 pid = self._resolve_window_candidate_pid(elem, hwnd)
             else:
                 raw_pid = getattr(elem, "process_id", None)
@@ -998,6 +1031,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         self._session_binding_mode = None
         self._borrowed_single_window_handle = None
         self._owns_process = False
+        self._observed_foreground_hwnd = None
 
     @_windows_driver_tool("clickOn", description="Click a Windows control or explicit screen point.")
     def click_on(self, params: WindowsClickOnParams) -> dict[str, object]:
@@ -1104,6 +1138,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control, retried = self._control_with_retry_flag(params)
         if retried:
             hwnd = self._ensure_window_foreground_if_configured()
+        if hwnd is not None and self._is_native_pywinauto_control(control):
+            initial_bounds = self._read_control_positive_bounds(control)
+            self._wait_for_control_bounds_settle(control, initial_bounds)
         self._require_foreground(hwnd)
         control.click_input()
         if hwnd is not None:
@@ -1115,7 +1152,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             control.type_keys("^a{BACKSPACE}", with_spaces=True, set_foreground=hwnd is None)
         self._require_foreground(hwnd)
         time.sleep(_TYPE_TEXT_CLEAR_SETTLE_SECONDS)
-        control.type_keys(params.text, with_spaces=True, set_foreground=hwnd is None)
+        escaped_text = _escape_pywinauto_literal_text(params.text)
+        try:
+            control.type_keys(escaped_text, with_spaces=True, set_foreground=hwnd is None)
+        except AssertionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- sanitize type_keys parse/dispatch errors so secret substrings never leak.
+            raise RuntimeError(f"Failed to type text into Windows control ({type(exc).__name__}).") from None
         return self._passed()
 
     @_windows_driver_tool("pressKey", description="Send a keyboard key sequence to the active Windows window or desktop.")
@@ -1133,6 +1176,16 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return self._passed({"key": params.key, "scope": params.scope})
         window, hwnd = self._ensure_window_foreground()
         self._require_foreground(hwnd)
+        if hwnd is not None:
+            fg_hwnd = self._observed_foreground_hwnd if self._observed_foreground_hwnd is not None else self._foreground_window_handle()
+            if fg_hwnd and fg_hwnd != hwnd:
+                target_pid = self._window_process_id(hwnd)
+                is_external = target_pid is not None and self._is_external_popup(fg_hwnd, hwnd, target_pid)
+                if is_external or not self._is_win32_window_enabled(hwnd):
+                    if self._foreground_window_handle() != fg_hwnd:
+                        self._require_foreground(hwnd)
+                    self._send_desktop_keys(params.key)
+                    return self._passed({"key": params.key})
         window.type_keys(params.key, with_spaces=True, set_foreground=hwnd is None)
         return self._passed({"key": params.key})
 
@@ -1369,6 +1422,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 return obs["value"], candidate, "value"
         return None, "auto", "unavailable"
 
+    def _deduplicate_controls_by_runtime_id(self, controls: list[Any]) -> list[Any]:
+        seen_runtime_ids: set[tuple[Any, ...]] = set()
+        deduped: list[Any] = []
+        for control in controls:
+            runtime_id = self._element_runtime_id(control)
+            if runtime_id is not None:
+                if runtime_id in seen_runtime_ids:
+                    continue
+                seen_runtime_ids.add(runtime_id)
+            deduped.append(control)
+        return deduped
+
     def _assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]:
         window = self._require_window()
         locator = params.locator.model_dump(exclude_none=True)
@@ -1378,8 +1443,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         attempts = 0
         while True:
             try:
+                windows = [window, *self._active_auxiliary_windows(window)]
                 if parent_kwargs:
-                    parent_matches = self._matching_controls(window, **parent_kwargs)
+                    raw_parents: list[Any] = []
+                    for candidate_window in windows:
+                        raw_parents.extend(self._matching_controls(candidate_window, **parent_kwargs))
+                    parent_matches = self._deduplicate_controls_by_runtime_id(raw_parents)
                     visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
                     if not visible_parents:
                         return self._passed()
@@ -1393,10 +1462,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                                 "visible_parent_match_count": len(visible_parents),
                             },
                         )
-                    scope = visible_parents[0]
+                    scopes = [visible_parents[0]]
                 else:
-                    scope = window
-                matches = self._matching_controls(scope, **target_kwargs)
+                    scopes = windows
+                raw_matches: list[Any] = []
+                for scope in scopes:
+                    raw_matches.extend(self._matching_controls(scope, **target_kwargs))
+                matches = self._deduplicate_controls_by_runtime_id(raw_matches)
                 visible_matches = [control for control in matches if self._control_is_visible(control)]
                 if not visible_matches:
                     return self._passed()
@@ -1425,6 +1497,23 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
         return self._run_sync(lambda: self._assert_elements_order(params))
 
+    def _resolve_order_element_control(
+        self,
+        window: Any,
+        aux_windows: list[Any],
+        locator_dict: dict[str, Any],
+    ) -> Any | None:
+        for aux_window in aux_windows:
+            try:
+                return self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
+            except LookupError as exc:
+                if "Multiple visible" in str(exc):
+                    return None
+        try:
+            return self._visible_control_from_locator(window, locator_dict, exact_control_titles=True)
+        except LookupError:
+            return None
+
     def _assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]:
         window = self._require_window()
         horizontal = params.direction == "horizontal"
@@ -1436,23 +1525,36 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             control_identities: set[tuple | int] = set()
             missing_indexes: list[int] = []
             aux_windows: list[Any] | None = None
+            prioritize_popups = self._should_prioritize_auxiliary_popups(window)
+            if prioritize_popups:
+                aux_windows = self._active_auxiliary_windows(window)
             try:
                 for index, element in enumerate(params.elements):
                     locator_dict = element.locator.model_dump(exclude_none=True)
-                    try:
-                        control = self._visible_control_from_locator(window, locator_dict, exact_control_titles=True)
-                    except LookupError as exc:
-                        control = None
-                        if "Multiple visible" not in str(exc):
-                            if aux_windows is None:
-                                aux_windows = self._active_auxiliary_windows(window)
-                            for aux_window in aux_windows:
-                                with suppress(LookupError):
-                                    control = self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
-                                    break
-                        if control is None:
-                            missing_indexes.append(index)
-                            continue
+                    if not prioritize_popups:
+                        try:
+                            control = self._visible_control_from_locator(window, locator_dict, exact_control_titles=True)
+                        except LookupError as exc:
+                            control = None
+                            if "Multiple visible" not in str(exc):
+                                if aux_windows is None:
+                                    aux_windows = self._active_auxiliary_windows(window)
+                                for aux_window in aux_windows:
+                                    try:
+                                        control = self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
+                                        break
+                                    except LookupError as aux_exc:
+                                        if "Multiple visible" in str(aux_exc):
+                                            break
+                    else:
+                        control = self._resolve_order_element_control(
+                            window,
+                            aux_windows or [],
+                            locator_dict,
+                        )
+                    if control is None:
+                        missing_indexes.append(index)
+                        continue
                     rect = self._element_rectangle(control)
                     if rect is None or rect["left"] >= rect["right"] or rect["top"] >= rect["bottom"]:
                         missing_indexes.append(index)
@@ -1905,7 +2007,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             base_rect = self._win32_window_rect(hwnd)
             image = self._capture_window_via_print_window(hwnd)
             if not was_iconic and base_rect is not None:
-                self._composite_owned_popups(image, hwnd, target_pid, base_rect)
+                image = self._composite_owned_popups(image, hwnd, target_pid, base_rect, expand_canvas=True)
         finally:
             if was_iconic and self._window_process_id(hwnd) == target_pid:
                 self._minimize_window_no_activate(hwnd)
@@ -1948,7 +2050,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             rect_before = self._win32_window_rect(hwnd)
             image = self._capture_window_via_print_window(hwnd)
             if not was_iconic and rect_before is not None:
-                self._composite_owned_popups(image, hwnd, target_pid, rect_before)
+                image = self._composite_owned_popups(image, hwnd, target_pid, rect_before, expand_canvas=False)
             rect_after = self._win32_window_rect(hwnd)
             if not was_iconic and rect_before is not None and rect_before == rect_after:
                 active_rect = rect_after
@@ -1977,6 +2079,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         def _wrapped() -> _T:
             self._action_set_focus_attempted = False
             self._action_pre_dispatch_recovered = False
+            self._observed_foreground_hwnd = None
             return func()
 
         if self._executor is None:
@@ -2082,23 +2185,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         anchor: WindowsAnchor,
         hwnd: int | None,
     ) -> tuple[tuple[int, int], tuple[int, int, int, int]]:
-        rect_fn = getattr(control, "rectangle", None)
-        raw_rect = rect_fn() if callable(rect_fn) else None
-        if raw_rect is None:
-            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.")
-        try:
-            left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.") from exc
-        width = right - left
-        height = bottom - top
-        if width <= 0 or height <= 0:
-            raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
-        raw_x = round(left + width * anchor.x)
-        raw_y = round(top + height * anchor.y)
-        x = min(max(raw_x, left), right - 1)
-        y = min(max(raw_y, top), bottom - 1)
-        return self._validated_pointer_point(x, y, hwnd), (left, top, right, bottom)
+        bounds = self._read_control_anchor_bounds(control)
+        return self._anchored_point_for_bounds(bounds, anchor, hwnd), bounds
 
     def _point_in_authorized_popup(self, x: int, y: int, hwnd: int | None) -> bool:
         if hwnd is None:
@@ -2457,6 +2545,63 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
         return GetClassName(hwnd)
 
+    def _window_title_text(self, hwnd: int) -> str:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return ""
+        from win32gui import GetWindowText
+
+        return GetWindowText(hwnd) or ""
+
+    def _is_win32_window_enabled(self, hwnd: int) -> bool:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        is_window = user32.IsWindow
+        is_window.argtypes = [wintypes.HWND]
+        is_window.restype = wintypes.BOOL
+        if not is_window(hwnd):
+            return True
+        is_enabled = user32.IsWindowEnabled
+        is_enabled.argtypes = [wintypes.HWND]
+        is_enabled.restype = wintypes.BOOL
+        if bool(is_enabled(hwnd)):
+            return True
+        # Re-verify window existence so a handle destroyed mid-call is not misclassified as modal-disabled.
+        return not bool(is_window(hwnd))
+
+    def _virtual_screen_rect(self) -> _WindowRect | None:
+        if os.name != "nt":
+            return None
+        import ctypes
+
+        with suppress(Exception):
+            user32 = ctypes.windll.user32
+            left = int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+            top = int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+            width = int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+            height = int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+            if width > 0 and height > 0:
+                return left, top, left + width, top + height
+        return None
+
+    def _is_window_cloaked(self, hwnd: int) -> bool:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        cloaked = wintypes.DWORD(0)
+        with suppress(Exception):
+            dwm_get_attr = ctypes.windll.dwmapi.DwmGetWindowAttribute
+            dwm_get_attr.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            dwm_get_attr.restype = ctypes.c_long
+            if dwm_get_attr(hwnd, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                return bool(cloaked.value)
+        return False
+
     def _is_win32_window(self, hwnd: int) -> bool:
         if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
             return False
@@ -2679,7 +2824,167 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         left, top, right, bottom = cand_rect
         return (right - left) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT and (bottom - top) >= _MIN_HIDDEN_OWNER_WIDGET_EXTENT
 
-    def _is_owned_popup(self, candidate: int, hwnd: int, target_pid: int) -> bool:
+    def _is_same_process_owned_chain(self, candidate: int, hwnd: int, target_pid: int) -> bool:
+        seen: set[int] = set()
+        current = candidate
+        while current != hwnd:
+            if not current or current in seen or len(seen) >= 2048:
+                return False
+            cand_pid = self._window_process_id(current)
+            if cand_pid is None or not self._is_same_target_executable_pid(cand_pid, target_pid):
+                return False
+            seen.add(current)
+            current = self._window_owner_handle(current)
+        return current == hwnd
+
+    def _is_target_or_owned_modal_disabled(self, hwnd: int, target_pid: int) -> bool:
+        if not self._is_win32_window_enabled(hwnd):
+            return True
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        enum_windows = user32.EnumWindows
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        enum_windows.argtypes = [enum_proc, wintypes.LPARAM]
+        enum_windows.restype = wintypes.BOOL
+        found_disabled = False
+
+        def _callback(candidate: int, _lparam: int) -> bool:
+            nonlocal found_disabled
+            cand = int(candidate)
+            if cand <= 0 or cand == hwnd:
+                return True
+            if not self._is_win32_window_visible(cand) or self._is_window_iconic(cand):
+                return True
+            with suppress(_PopupWindowDisappearedError, OSError):
+                if self._is_same_process_owned_chain(cand, hwnd, target_pid) and not self._is_win32_window_enabled(cand):
+                    found_disabled = True
+                    return False
+            return True
+
+        with suppress(OSError):
+            enum_windows(enum_proc(_callback), 0)
+        return found_disabled
+
+    def _has_valid_external_popup_owner(
+        self,
+        candidate: int,
+        hwnd: int,
+        target_pid: int,
+        cand_pid: int | None,
+    ) -> bool:
+        seen: set[int] = {candidate}
+        try:
+            current = self._window_owner_handle(candidate)
+        except (_PopupWindowDisappearedError, OSError, LookupError):
+            return False
+        while current not in (0, hwnd):
+            if current in seen or len(seen) >= 64:
+                return False
+            seen.add(current)
+            try:
+                owner_pid = self._window_process_id(current)
+            except Exception:  # noqa: BLE001 -- treat unreadable owner PID as unverified.
+                return False
+            if owner_pid is None:
+                return False
+            if self._is_same_target_executable_pid(owner_pid, target_pid):
+                try:
+                    return self._is_same_process_owned_chain(current, hwnd, target_pid)
+                except (_PopupWindowDisappearedError, OSError, LookupError):
+                    return False
+            if cand_pid is not None and owner_pid == cand_pid and not self._is_win32_window_visible(current):
+                try:
+                    current = self._window_owner_handle(current)
+                except (_PopupWindowDisappearedError, OSError, LookupError):
+                    return False
+                continue
+            return False
+        return True
+
+    def _is_external_popup(
+        self,
+        candidate: int,
+        hwnd: int,
+        target_pid: int,
+    ) -> bool:
+        if not self._compiled_external_popup_rules or candidate <= 0 or candidate == hwnd:
+            return False
+        if not self._is_win32_window_visible(candidate) or self._is_window_iconic(candidate) or self._is_window_cloaked(candidate):
+            return False
+        class_name: str | None = None
+        with suppress(Exception):
+            class_name = self._window_class_name(candidate)
+        if class_name in _EXTERNAL_POPUP_DENY_CLASSES:
+            return False
+
+        cand_pid: int | None = None
+        pid_checked = False
+        cand_process_name: str | None = None
+        process_checked = False
+        cand_title: str | None = None
+        target_iconic: bool | None = None
+        owner_validated: bool | None = None
+        cache_key = (hwnd, target_pid)
+        local_disabled: bool | None = self._scan_target_disabled_cache.get(cache_key) if self._scan_target_disabled_cache is not None else None
+
+        for rule, compiled_title_re in self._compiled_external_popup_rules:
+            if rule.lifecycle == "post_launch_only":
+                if not self._launched or candidate in self._pre_existing_handles:
+                    continue
+            if rule.class_name is not None and class_name != rule.class_name:
+                continue
+            if rule.process_name is not None:
+                if not process_checked:
+                    process_checked = True
+                    if not pid_checked:
+                        pid_checked = True
+                        with suppress(Exception):
+                            cand_pid = self._window_process_id(candidate)
+                    with suppress(Exception):
+                        if cand_pid is not None:
+                            exe_path = self._process_executable_path(cand_pid)
+                            if exe_path:
+                                cand_process_name = ntpath.basename(exe_path).casefold()
+                if cand_process_name != rule.process_name.casefold():
+                    continue
+            if compiled_title_re is not None:
+                if cand_title is None:
+                    with suppress(Exception):
+                        cand_title = self._window_title_text(candidate)
+                    if cand_title is None:
+                        cand_title = ""
+                if compiled_title_re.search(cand_title) is None:
+                    continue
+            if rule.require_target_disabled:
+                if local_disabled is None:
+                    local_disabled = self._is_target_or_owned_modal_disabled(hwnd, target_pid)
+                    if self._scan_target_disabled_cache is not None:
+                        self._scan_target_disabled_cache[cache_key] = local_disabled
+                if not local_disabled:
+                    continue
+            if target_iconic is None:
+                target_iconic = self._is_window_iconic(hwnd)
+            if target_iconic:
+                return False
+            if owner_validated is None:
+                if not pid_checked:
+                    pid_checked = True
+                    with suppress(Exception):
+                        cand_pid = self._window_process_id(candidate)
+                owner_validated = self._has_valid_external_popup_owner(candidate, hwnd, target_pid, cand_pid)
+            return owner_validated
+        return False
+
+    def _is_owned_popup(
+        self,
+        candidate: int,
+        hwnd: int,
+        target_pid: int,
+    ) -> bool:
         if candidate <= 0:
             return False
         if candidate == hwnd:
@@ -2703,11 +3008,14 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         if self._is_system_menu_window(candidate, target_pid):
             return True
         if first_owner is not None and first_owner != 0:
-            return self._is_post_launch_hidden_owner_widget(candidate, hwnd, target_pid, first_owner=first_owner)
-        return self._is_post_launch_same_pid_overlay(candidate, hwnd, target_pid, owner_verified_zero=(first_owner == 0))
+            if self._is_post_launch_hidden_owner_widget(candidate, hwnd, target_pid, first_owner=first_owner):
+                return True
+        elif self._is_post_launch_same_pid_overlay(candidate, hwnd, target_pid, owner_verified_zero=(first_owner == 0)):
+            return True
+        return self._is_external_popup(candidate, hwnd, target_pid)
 
     def _enumerate_visible_system_menu_handles(self, hwnd: int, target_pid: int) -> list[int]:
-        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0 or not self._window_handle_exists(hwnd):
             return []
         import ctypes
         from ctypes import wintypes
@@ -2787,7 +3095,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         return result
 
     def _enumerate_visible_owned_popups(self, hwnd: int, target_pid: int, base_rect: _WindowRect | None) -> list[tuple[int, _WindowRect]]:
-        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0:
+        if os.name != "nt" or not isinstance(hwnd, int) or hwnd <= 0 or not self._window_handle_exists(hwnd):
             return []
         import ctypes
         from ctypes import wintypes
@@ -2802,12 +3110,18 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         is_window_visible.restype = wintypes.BOOL
 
         popups_top_to_bottom: list[tuple[int, _WindowRect]] = []
+        owns_scan_cache = self._scan_target_disabled_cache is None
+        if owns_scan_cache:
+            self._scan_target_disabled_cache = {}
 
         def _callback(candidate: int, _lparam: int) -> bool:
             cand = int(candidate)
-            if cand == hwnd or cand <= 0:
+            if cand <= 0:
                 return True
-            if not is_window_visible(cand) or self._is_window_iconic(cand):
+            if cand == hwnd:
+                # EnumWindows iterates top-to-bottom in Z-order; stop at hwnd so windows behind hwnd are excluded.
+                return False
+            if not is_window_visible(cand) or self._is_window_iconic(cand) or self._is_window_cloaked(cand):
                 return True
             try:
                 if not self._is_owned_popup(cand, hwnd, target_pid):
@@ -2825,28 +3139,116 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             popups_top_to_bottom.append((cand, popup_rect))
             return True
 
-        with suppress(OSError):
-            enum_windows(enum_proc(_callback), 0)
+        try:
+            with suppress(OSError):
+                enum_windows(enum_proc(_callback), 0)
+        finally:
+            if owns_scan_cache:
+                self._scan_target_disabled_cache = None
         popups_top_to_bottom.reverse()
         return popups_top_to_bottom
 
-    def _composite_owned_popups(self, base_image: Any, hwnd: int, target_pid: int, base_rect: _WindowRect) -> None:
-        base_left, base_top, _base_right, _base_bottom = base_rect
-        for popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, base_rect):
-            popup_image: Any | None = None
-            try:
-                with suppress(Exception):
-                    popup_image = self._capture_window_via_print_window(popup_hwnd)
-                    popup_pid = self._window_process_id(popup_hwnd)
-                    if popup_pid is None or (popup_pid != target_pid and not self._is_owned_popup(popup_hwnd, hwnd, target_pid)):
-                        continue
-                    offset_x = popup_rect[0] - base_left
-                    offset_y = popup_rect[1] - base_top
-                    base_image.paste(popup_image, (offset_x, offset_y))
-            finally:
-                if popup_image is not None:
+    def _capture_verified_popups(
+        self,
+        hwnd: int,
+        target_pid: int,
+        filter_rect: _WindowRect | None,
+    ) -> list[tuple[_WindowRect, Any]]:
+        captured: list[tuple[_WindowRect, Any]] = []
+        owns_scan_cache = self._scan_target_disabled_cache is None
+        if owns_scan_cache:
+            self._scan_target_disabled_cache = {}
+        try:
+            for popup_hwnd, popup_rect in self._enumerate_visible_owned_popups(hwnd, target_pid, filter_rect):
+                popup_image: Any | None = None
+                accepted = False
+                try:
                     with suppress(Exception):
-                        popup_image.close()
+                        popup_image = self._capture_window_via_print_window(popup_hwnd)
+                        popup_pid = self._window_process_id(popup_hwnd)
+                        if popup_pid is None or (popup_pid != target_pid and not self._is_owned_popup(popup_hwnd, hwnd, target_pid)):
+                            continue
+                        captured.append((popup_rect, popup_image))
+                        accepted = True
+                finally:
+                    if popup_image is not None and not accepted:
+                        with suppress(Exception):
+                            popup_image.close()
+        finally:
+            if owns_scan_cache:
+                self._scan_target_disabled_cache = None
+        return captured
+
+    @staticmethod
+    def _union_within_canvas_budget(rect: _WindowRect) -> bool:
+        width = rect[2] - rect[0]
+        height = rect[3] - rect[1]
+        return 0 < width <= _MAX_COMPOSITE_CANVAS_SIDE and 0 < height <= _MAX_COMPOSITE_CANVAS_SIDE and (width * height) <= _MAX_COMPOSITE_CANVAS_PIXELS
+
+    def _composite_owned_popups(
+        self,
+        base_image: Any,
+        hwnd: int,
+        target_pid: int,
+        base_rect: _WindowRect,
+        *,
+        expand_canvas: bool = False,
+    ) -> Any:
+        captured = self._capture_verified_popups(hwnd, target_pid, base_rect if not expand_canvas else None)
+        if not captured:
+            return base_image
+
+        try:
+            if not expand_canvas:
+                base_left, base_top, _base_right, _base_bottom = base_rect
+                for popup_rect, popup_image in captured:
+                    base_image.paste(popup_image, (popup_rect[0] - base_left, popup_rect[1] - base_top))
+                return base_image
+
+            virt_rect = self._virtual_screen_rect()
+            union_rect = base_rect
+            eligible: list[tuple[_WindowRect, Any]] = []
+            for popup_rect, popup_image in captured:
+                if virt_rect is not None and not self._rects_intersect(popup_rect, virt_rect):
+                    continue
+                candidate_union = (
+                    min(union_rect[0], popup_rect[0]),
+                    min(union_rect[1], popup_rect[1]),
+                    max(union_rect[2], popup_rect[2]),
+                    max(union_rect[3], popup_rect[3]),
+                )
+                if not self._union_within_canvas_budget(candidate_union):
+                    continue
+                union_rect = candidate_union
+                eligible.append((popup_rect, popup_image))
+
+            if not eligible:
+                return base_image
+
+            min_left, min_top, max_right, max_bottom = union_rect
+            base_left, base_top, _base_right, _base_bottom = base_rect
+            result_image = base_image
+            if union_rect != base_rect:
+                from PIL import Image
+
+                try:
+                    canvas = Image.new(base_image.mode, (max_right - min_left, max_bottom - min_top))
+                    canvas.paste(base_image, (base_left - min_left, base_top - min_top))
+                except Exception:
+                    with suppress(Exception):
+                        base_image.close()
+                    raise
+                with suppress(Exception):
+                    base_image.close()
+                result_image = canvas
+
+            for popup_rect, popup_image in eligible:
+                result_image.paste(popup_image, (popup_rect[0] - min_left, popup_rect[1] - min_top))
+            return result_image
+        finally:
+            for _popup_rect, popup_image in captured:
+                with suppress(Exception):
+                    popup_image.close()
 
     def _capture_window_via_print_window(self, hwnd: int) -> Any:
         if os.name != "nt":
@@ -3015,19 +3417,31 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 retried = True
                 time.sleep(min(remaining, _LOCATOR_LOOKUP_POLL_SECONDS))
 
-    def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
-        window = self._require_window()
-        if "title_re" in locator or "parent_title_re" in locator:
-            try:
-                return self._visible_control_from_locator(window, locator)
-            except LookupError as exc:
-                if "Multiple visible" in str(exc):
-                    raise
-                for aux_window in self._active_auxiliary_windows(window):
-                    with suppress(LookupError):
-                        return self._visible_control_from_locator(aux_window, locator)
-                raise
+    def _is_native_pywinauto_control(self, control: Any) -> bool:
+        return self._native_uia_element(control) is not None or self._native_win32_hwnd(control) is not None
 
+    def _should_prioritize_auxiliary_popups(self, window: Any) -> bool:
+        hwnd = self._real_window_handle(window)
+        if hwnd is None:
+            return False
+        if not self._is_win32_window_enabled(hwnd):
+            return True
+        if "_active_auxiliary_windows" in self.__dict__ or (os.name == "nt" and self._window_handle_exists(hwnd)):
+            fg_hwnd = self._foreground_window_handle()
+        else:
+            return False
+        if fg_hwnd <= 0 or fg_hwnd == hwnd:
+            return False
+        target_pid = self._window_process_id(hwnd)
+        if target_pid is None:
+            return False
+        with suppress(_PopupWindowDisappearedError, OSError, LookupError):
+            return self._is_owned_popup(fg_hwnd, hwnd, target_pid)
+        return False
+
+    def _resolve_in_main_window(self, window: Any, locator: dict[str, Any]) -> Any:
+        if "title_re" in locator or bool(self._parent_locator_kwargs(locator)):
+            return self._visible_control_from_locator(window, locator)
         kwargs: dict[str, Any] = {}
         title = locator.get("title")
         if isinstance(title, str):
@@ -3043,10 +3457,35 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         control = self._child_window(window=window, **kwargs)
         if control is not None and control.exists():
             return control.wrapper_object()
-        for aux_window in self._active_auxiliary_windows(window):
-            with suppress(LookupError):
-                return self._visible_control_from_locator(aux_window, locator, exact_control_titles=True)
         raise self._control_lookup_error(kwargs)
+
+    def _resolve_in_auxiliary_windows(self, aux_windows: list[Any], locator: dict[str, Any]) -> Any | None:
+        exact_titles = not ("title_re" in locator or bool(self._parent_locator_kwargs(locator)))
+        for aux_window in aux_windows:
+            try:
+                return self._visible_control_from_locator(aux_window, locator, exact_control_titles=exact_titles)
+            except LookupError as exc:
+                if "Multiple visible" in str(exc):
+                    raise
+        return None
+
+    def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
+        window = self._require_window()
+        if self._should_prioritize_auxiliary_popups(window):
+            found = self._resolve_in_auxiliary_windows(self._active_auxiliary_windows(window), locator)
+            if found is not None:
+                return found
+            return self._resolve_in_main_window(window, locator)
+
+        try:
+            return self._resolve_in_main_window(window, locator)
+        except LookupError as exc:
+            if "Multiple visible" in str(exc):
+                raise
+            found = self._resolve_in_auxiliary_windows(self._active_auxiliary_windows(window), locator)
+            if found is not None:
+                return found
+            raise
 
     @staticmethod
     def _extract_positive_rect_bounds(raw_rect: Any) -> tuple[int, int, int, int] | None:
@@ -3103,6 +3542,81 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         )
         return point, retried
 
+    def _read_control_positive_bounds(
+        self,
+        control: Any,
+        *,
+        propagate_errors: bool = False,
+    ) -> tuple[int, int, int, int] | None:
+        rect_fn = getattr(control, "rectangle", None)
+        if not callable(rect_fn):
+            return None
+        if propagate_errors:
+            raw_rect = rect_fn()
+        else:
+            try:
+                raw_rect = rect_fn()
+            except Exception:  # noqa: BLE001 -- best-effort bounds read before settling.
+                return None
+        return self._extract_positive_rect_bounds(raw_rect)
+
+    def _wait_for_control_bounds_settle(
+        self,
+        control: Any,
+        initial_bounds: tuple[int, int, int, int] | None,
+    ) -> tuple[int, int, int, int] | None:
+        """Poll BoundingRectangle until two consecutive positive reads match or the 500ms budget expires."""
+        rect_fn = getattr(control, "rectangle", None)
+        if not callable(rect_fn):
+            return initial_bounds
+        prev = initial_bounds
+        deadline = time.monotonic() + _BOUNDS_SETTLE_TIMEOUT_SECONDS
+        for _ in range(_BOUNDS_SETTLE_MAX_POLLS):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return prev
+            time.sleep(min(_BOUNDS_SETTLE_INTERVAL_SECONDS, remaining))
+            try:
+                current = self._extract_positive_rect_bounds(rect_fn())
+            except Exception as exc:  # noqa: BLE001 -- transient UIA/COM errors are retried; other failures keep last valid bounds.
+                if _is_transient_uia_com_error(exc):
+                    continue
+                return prev
+            if current is None:
+                continue
+            if prev is not None and current == prev:
+                return current
+            prev = current
+        return prev
+
+    def _read_control_anchor_bounds(self, control: Any) -> tuple[int, int, int, int]:
+        rect_fn = getattr(control, "rectangle", None)
+        raw_rect = rect_fn() if callable(rect_fn) else None
+        if raw_rect is None:
+            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.")
+        try:
+            left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise LookupError("Cannot read Windows control rectangle for anchored pointer action.") from exc
+        if right <= left or bottom <= top:
+            raise LookupError(f"Windows control has non-positive bounds ({left}, {top}, {right}, {bottom}).")
+        return left, top, right, bottom
+
+    def _anchored_point_for_bounds(
+        self,
+        bounds: tuple[int, int, int, int],
+        anchor: WindowsAnchor,
+        hwnd: int | None,
+    ) -> tuple[int, int]:
+        left, top, right, bottom = bounds
+        width = right - left
+        height = bottom - top
+        raw_x = round(left + width * anchor.x)
+        raw_y = round(top + height * anchor.y)
+        x = min(max(raw_x, left), right - 1)
+        y = min(max(raw_y, top), bottom - 1)
+        return self._validated_pointer_point(x, y, hwnd)
+
     def _resolve_locator_point_with_bounds(
         self,
         locator: dict[str, Any],
@@ -3124,8 +3638,23 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 control, control_retried = self._poll_control_from_kwargs(locator, deadline=lookup_deadline)
             retried = retried or control_retried
             try:
+                is_native_control = hwnd is not None and self._is_native_pywinauto_control(control)
                 if anchor is not None:
-                    point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+                    if is_native_control:
+                        initial_bounds = self._read_control_positive_bounds(control, propagate_errors=True)
+                        settled = self._wait_for_control_bounds_settle(control, initial_bounds)
+                        bounds = settled if settled is not None else self._read_control_anchor_bounds(control)
+                        point = self._anchored_point_for_bounds(bounds, anchor, hwnd)
+                    else:
+                        point, bounds = self._anchored_control_point_with_bounds(control, anchor, hwnd)
+                elif is_native_control:
+                    initial_bounds = self._read_control_positive_bounds(control, propagate_errors=True)
+                    settled = self._wait_for_control_bounds_settle(control, initial_bounds)
+                    if settled is not None:
+                        bounds = settled
+                        point = ((settled[0] + settled[2]) // 2, (settled[1] + settled[3]) // 2)
+                    else:
+                        point, bounds = self._control_center_with_bounds(control, require_positive_area=validate_center)
                 else:
                     point, bounds = self._control_center_with_bounds(control, require_positive_area=validate_center)
             except Exception as exc:

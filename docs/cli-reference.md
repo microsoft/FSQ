@@ -18,6 +18,7 @@ FSQ installs `fsq` and the compatibility alias `fsq-agent`. Both invoke the same
 | `fsq init --agent skill` | Install the project-local Coding Agent Skill. |
 | `fsq doctor [--platform PLATFORM] [--sandbox wsb]` | Diagnose host and Provider prerequisites. |
 | `fsq providers configure/status` | Configure or inspect the user-level Provider. |
+| `fsq secrets set/list/delete` | Manage user-level named runtime test secrets (`~/.fsq/secrets.json`). |
 | `fsq case create` | Explore one goal and save a validated passing recording. |
 | `fsq case test CASE_PATHS...` | Strictly replay Case files or directories; optionally export CI reports. |
 | `fsq case format PATH` | Check, diff, or format Case YAML without executing it. |
@@ -39,13 +40,21 @@ fsq case test fsq-tests/web --device chrome --junit-xml junit.xml --markdown-sum
 Both execution commands accept `--spec FILE` (JSON or YAML) or `--spec -` (stdin). Explicit flags and spec values take priority over an optional `fsq.yaml`; conflicting explicit values are invalid. FSQ searches upward from the current directory and stops at the nearest `.git` boundary or filesystem root. No file is required. Put shareable defaults here, not credentials:
 
 ```yaml
+secret_env:
+  - MSA_EMAIL
+  - MSA_PASSWORD
 web:
   target_id: chrome
   url: https://example.com/
 windows:
   app: out/Default/msedge.exe
   sandbox: wsb
+  external_popups:
+    presets:
+      - system_auth
 ```
+
+`secret_env` declares only allowlisted environment variable names (never plaintext values). Pass repeatable `--secret-env NAME` on `case create`, `case test`, `quick-test run`, or `quick-test replay` (or declare `secret_env` in `fsq.yaml` / `--spec`) to authorize those variables for a Run; values resolve with precedence `os.environ` > `~/.fsq/secrets.json` (and are injected single-use into Windows Sandbox when `--sandbox wsb` is active). On Windows, `windows.external_popups` (defaulting to `presets: [system_auth]`) controls cross-process system popup claiming (`system_auth`, `file_dialog`, or `custom_rules`).
 
 `case create` uses goal inference or built-in defaults when inputs leave the target unresolved. Pass `--app` for an exact native app or `--url` for a known complete HTTP(S) starting address. Omit the URL for explicitly requested Web discovery. Select a mobile device or Web channel via `--target-id`; omission uses only the sole usable choice. Passing, valid recordings are published by default under `fsq-tests/<platform>/<module>/<slug>.fsq.yaml`. Explicit `--save MODULE/SLUG` or a project-contained relative `.fsq.yaml` path skips model naming. For verification only, use `--save=false` or `save_case: false` in a spec. Publication never overwrites different bytes; a save failure can produce exit `1` with an independently passing Run and retained candidate.
 
@@ -146,6 +155,17 @@ Google Gemini uses the same hidden-key prompt, explicit model selection, machine
 Kimi requires an explicit region: `cn` uses `https://api.moonshot.cn/v1`, while `global` uses `https://api.moonshot.ai/v1`. Keys are region-specific and are never retried against the other endpoint. Human mode prompts for region with no default, hides the key, loads stable K3-or-later models, and requires explicit selection even when only one model is returned. JSON, JSONL, and `--non-interactive` require `--region`, `--model`, and `--api-key`. Kimi rejects `--base-url`, uses Responses only, and never falls back to Chat Completions, Messages, another model, or another region. The selected region/model are stored in version-3 user configuration and the key in `~/.fsq/auth/kimi.json`.
 
 All Provider commands are user-level and share the one active configuration under `~/.fsq` with Settings. Status does not discover models or send inference. Use Settings **Test connection** for an explicit saved-model request. A disconnected save is not a guaranteed cancellation and is never automatically retried. See the [setup guide](getting-started.md#configure-ai-exploration).
+
+## Runtime test secrets
+
+```bash
+fsq secrets set MSA_PASSWORD          # interactive hidden prompt
+echo "$MSA_PASSWORD" | fsq secrets set MSA_PASSWORD --value-stdin
+fsq secrets list                      # names only; never prints values
+fsq secrets delete MSA_PASSWORD
+```
+
+`fsq secrets` stores named local test secrets (intended for dedicated test accounts rather than personal production credentials; non-empty NUL-free values up to `8,192` characters) in `~/.fsq/secrets.json` (outside `~/.fsq/auth/`, never copied into WSB Provider snapshots or touched by Provider switching). Secret names must match `^[A-Za-z_][A-Za-z0-9_]*$` (`KEY=VALUE` and `--value` CLI arguments are rejected). Runs never implicitly expose stored secrets: declare the allowed variable names per Run via `--secret-env NAME`, `QuickTestSpec.secret_env`, or top-level `secret_env` in `fsq.yaml`. For each allowlisted name, FSQ resolves the value with precedence `os.environ` > `~/.fsq/secrets.json` and redacts it from snapshots, events, reports, and recorded Cases.
 
 ## Static Case formatting
 

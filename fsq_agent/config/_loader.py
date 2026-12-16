@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,8 @@ from pydantic import ValidationError
 from fsq_agent.config._paths import _user_config_root, resolve_runtime_paths
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import refresh_provider_settings
-from fsq_agent.models import PROVIDER_SPECS, ConfigurationError, resolve_provider_auth_mode, web_executable_matches_channel
+from fsq_agent.config._user_secrets import load_user_runtime_secrets
+from fsq_agent.models import PROVIDER_SPECS, ConfigurationError, RuntimeSecretSettings, resolve_provider_auth_mode, web_executable_matches_channel
 
 DEFAULT_CONFIG_PATHS = (Path("config.yaml"), Path("config.yml"))
 _PLATFORM_CONFIG_FILENAMES = {
@@ -101,13 +103,46 @@ def _find_default_config() -> Path | None:
     return None
 
 
+def populate_runtime_secrets_from_env(
+    runtime_secrets: RuntimeSecretSettings,
+    *,
+    env: Mapping[str, str] | None = None,
+    user_config_root: str | Path | None = None,
+    include_user_secrets: bool = True,
+) -> None:
+    """Populate allowlisted runtime-secret values with precedence env (default os.environ) > ~/.fsq/secrets.json."""
+    allowed = runtime_secrets.allowed_names
+    if not allowed:
+        runtime_secrets.populate_values({})
+        return
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for name in allowed:
+        value = source_env.get(name)
+        if isinstance(value, str) and value != "":
+            resolved[name] = value
+        else:
+            missing.append(name)
+    if missing and include_user_secrets:
+        stored = load_user_runtime_secrets(user_config_root)
+        for name in missing:
+            value = stored.get(name)
+            if isinstance(value, str) and value != "":
+                resolved[name] = value
+    runtime_secrets.populate_values(resolved)
+
+
 def load_settings(
     path: str | Path | None = None,
     workspace: str | Path | None = None,
     user_config_root: str | Path | None = None,
 ) -> Settings:
     settings = _load_runtime_settings(path, workspace)
-    return refresh_provider_settings(settings, user_config_root)
+    refreshed = refresh_provider_settings(settings, user_config_root)
+    if refreshed.runtime_secrets.allowed_env_names:
+        populate_runtime_secrets_from_env(refreshed.runtime_secrets, user_config_root=user_config_root)
+    return refreshed
 
 
 def _load_runtime_settings(path: str | Path | None, workspace: str | Path | None) -> Settings:
@@ -120,7 +155,10 @@ def _load_runtime_settings(path: str | Path | None, workspace: str | Path | None
     try:
         settings = Settings.model_validate(data)
     except ValidationError as exc:
-        raise ConfigurationError("Invalid configuration.", context={"errors": exc.errors()}) from exc
+        raise ConfigurationError(
+            "Invalid configuration.",
+            context={"errors": exc.errors(include_input=False, include_context=False, include_url=False)},
+        ) from exc
     if workspace is not None:
         settings.workspace.root_dir = Path(workspace)
     base_dir = config_path.parent if config_path is not None else Path.cwd()

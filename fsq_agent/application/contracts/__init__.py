@@ -71,6 +71,7 @@ from fsq_agent.application.contracts.runs import (
     ShowRunRequest,
     ShowRunResult,
 )
+from fsq_agent.application.contracts.secrets import RuntimeSecretMutationResult, RuntimeSecretsListResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode, ApplicationRecordType, event_record, result_record
 
 __all__ = [
@@ -142,6 +143,8 @@ __all__ = [
     "RunSource",
     "RunStepCounts",
     "RunSummary",
+    "RuntimeSecretMutationResult",
+    "RuntimeSecretsListResult",
     "SandboxBackend",
     "ShowRunRequest",
     "ShowRunResult",

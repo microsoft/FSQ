@@ -149,19 +149,52 @@ class LocalToolOutputSettings(BaseModel):
         return value
 
 
+RUNTIME_SECRET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_RUNTIME_SECRET_NAME_LENGTH = 128
+
+
+def validate_runtime_secret_name(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Runtime secret name must be a string.")  # noqa: TRY004 -- normalize boundary validation to ValueError.
+    stripped = value.strip()
+    if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+        raise ValueError("Runtime secret name must be non-blank without control characters.")
+    if "=" in stripped:
+        raise ValueError("Runtime secret entries must specify only the environment variable name, not a KEY=VALUE pair.")
+    if len(stripped) > _MAX_RUNTIME_SECRET_NAME_LENGTH or not RUNTIME_SECRET_NAME_PATTERN.fullmatch(stripped):
+        raise ValueError("Invalid runtime secret name; use at most 128 ASCII letters, digits, and underscores starting with a letter or underscore.")
+    return stripped
+
+
 class RuntimeSecretSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     allowed_env_names: list[str] = Field(default_factory=list)
     _values: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @field_validator("allowed_env_names", mode="before")
+    @classmethod
+    def _validate_allowed_env_names(cls, value: object) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("allowed_env_names must be a list of environment variable names.")  # noqa: TRY004 -- normalize boundary validation to ValueError.
+        return list(dict.fromkeys(validate_runtime_secret_name(item) for item in value))
 
     @property
     def allowed_names(self) -> list[str]:
         return list(self.allowed_env_names)
 
+    def populate_values(self, values: Mapping[str, str]) -> None:
+        """Populate private values only for already-allowlisted names without overwriting allowed_env_names."""
+        populated: dict[str, str] = {}
+        for name in self.allowed_env_names:
+            raw = values.get(name)
+            if isinstance(raw, str) and raw != "":
+                populated[name] = raw
+        self._values = populated
+
     def set_values(self, values: dict[str, str]) -> None:
-        self.allowed_env_names = list(values)
-        self._values = dict(values)
+        self.allowed_env_names = list(dict.fromkeys(validate_runtime_secret_name(name) for name in values))
+        self._values = {validate_runtime_secret_name(name): value for name, value in values.items()}
 
     def resolve(self, name: str) -> str:
         return self._values[name]
@@ -299,6 +332,115 @@ class WebHarnessSettings(BaseModel):
         raise ValueError("viewport_width and viewport_height must be configured together")
 
 
+ExternalPopupPreset = Literal["system_auth", "file_dialog"]
+ExternalPopupLifecycle = Literal["post_launch_only", "any"]
+
+
+def _normalize_optional_popup_text(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+        raise ValueError(f"{field_name} must be non-blank without control characters.")
+    return stripped
+
+
+class ExternalPopupRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=128)
+    process_name: str | None = Field(default=None, min_length=1, max_length=256)
+    class_name: str | None = Field(default=None, min_length=1, max_length=256)
+    title_re: str | None = Field(default=None, min_length=1, max_length=512)
+    lifecycle: ExternalPopupLifecycle = "post_launch_only"
+    require_target_disabled: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        normalized = _normalize_optional_popup_text(value, field_name="name")
+        if normalized is None:
+            raise ValueError("name must not be blank.")
+        return normalized
+
+    @field_validator("process_name", "class_name", "title_re")
+    @classmethod
+    def _validate_optional_fields(cls, value: str | None, info: Any) -> str | None:
+        return _normalize_optional_popup_text(value, field_name=info.field_name)
+
+    @field_validator("title_re")
+    @classmethod
+    def _validate_title_re(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"Invalid external popup title_re regular expression: {exc}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _require_at_least_one_filter(self) -> "ExternalPopupRule":
+        if self.process_name is None and self.class_name is None and self.title_re is None:
+            raise ValueError("ExternalPopupRule requires at least one of process_name, class_name, or title_re.")
+        return self
+
+
+EXTERNAL_POPUP_PRESET_RULES: Mapping[ExternalPopupPreset, tuple[ExternalPopupRule, ...]] = MappingProxyType(
+    {
+        "system_auth": (
+            ExternalPopupRule(
+                name="wam_appframe_host",
+                process_name="ApplicationFrameHost.exe",
+                class_name="ApplicationFrameWindow",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+            ExternalPopupRule(
+                name="wam_explorer_frame",
+                process_name="explorer.exe",
+                class_name="ApplicationFrameWindow",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+            ExternalPopupRule(
+                name="credential_ui_broker",
+                process_name="CredentialUIBroker.exe",
+                class_name="Credential Dialog Xaml Host",
+                lifecycle="post_launch_only",
+                require_target_disabled=False,
+            ),
+        ),
+        "file_dialog": (
+            ExternalPopupRule(
+                name="win32_file_dialog",
+                class_name="#32770",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+        ),
+    }
+)
+
+
+class ExternalPopupSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    presets: list[ExternalPopupPreset] = Field(default_factory=lambda: ["system_auth"])
+    custom_rules: list[ExternalPopupRule] = Field(default_factory=list, max_length=32)
+
+    @field_validator("presets")
+    @classmethod
+    def _deduplicate_presets(cls, value: list[ExternalPopupPreset]) -> list[ExternalPopupPreset]:
+        return list(dict.fromkeys(value))
+
+    def resolved_rules(self) -> tuple[ExternalPopupRule, ...]:
+        rules: list[ExternalPopupRule] = []
+        for preset in self.presets:
+            rules.extend(EXTERNAL_POPUP_PRESET_RULES[preset])
+        rules.extend(self.custom_rules)
+        return tuple(rules)
+
+
 class WindowsHarnessSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -307,6 +449,7 @@ class WindowsHarnessSettings(BaseModel):
     launch_args: list[str] = Field(default_factory=list)
     app_path: Path | None = None
     window_title_re: str | None = None
+    external_popups: ExternalPopupSettings = Field(default_factory=ExternalPopupSettings)
 
     _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
 

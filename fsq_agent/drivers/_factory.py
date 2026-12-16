@@ -62,7 +62,13 @@ class _DriverFactoryImplementation:
 
     def create_windows_driver(self, settings):
         _ensure_backend("windows", settings.backend)
-        return PywinautoWindowsDriver(app_path=settings.app_path, backend_kind=settings.backend_kind, window_title_re=settings.window_title_re, launch_args=settings.launch_args)
+        return PywinautoWindowsDriver(
+            app_path=settings.app_path,
+            backend_kind=settings.backend_kind,
+            window_title_re=settings.window_title_re,
+            launch_args=settings.launch_args,
+            external_popups=settings.external_popups,
+        )
 
     def create_macos_driver(self, settings, *, bundle_id=None):
         _ensure_backend("macos", settings.backend)

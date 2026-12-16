@@ -21,11 +21,21 @@ from fsq_agent.config import (
     load_platform_settings,
     load_project_config,
     load_windows_application_catalogue,
+    populate_runtime_secrets_from_env,
     resolve_run_store_root,
     validate_runtime_settings,
 )
 from fsq_agent.environments import AndroidDeviceDiscovery, IOSDeviceDiscovery, PlatformRuntimeService
-from fsq_agent.models import AndroidTarget, ConfigurationError, IOSTarget, MacOSTarget, WebTarget, WindowsApplicationConfig, WindowsTarget
+from fsq_agent.models import (
+    AndroidTarget,
+    ConfigurationError,
+    ExternalPopupSettings,
+    IOSTarget,
+    MacOSTarget,
+    WebTarget,
+    WindowsApplicationConfig,
+    WindowsTarget,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -347,13 +357,19 @@ def _resolve_explicit_native_app(
     return IOSTarget(bundle_id=raw_app), raw_app, None
 
 
-def _validate_windows_target_options(platform: str, *, launch_args: Sequence[str], window_title_re: str | None) -> None:
-    if (launch_args or window_title_re is not None) and platform != "windows":
+def _validate_windows_target_options(
+    platform: str,
+    *,
+    launch_args: Sequence[str],
+    window_title_re: str | None,
+    external_popups: ExternalPopupSettings | None = None,
+) -> None:
+    if (launch_args or window_title_re is not None or external_popups is not None) and platform != "windows":
         raise ApplicationError(
             code=ApplicationErrorCode.CASE_INVALID,
             category=ApplicationErrorCategory.REQUEST_VALIDATION,
-            message="'launch_args' and 'window_title_re' are supported only for Windows targets.",
-            action="Omit launch_args / window_title_re or target the Windows platform.",
+            message="'launch_args', 'window_title_re', and 'external_popups' are supported only for Windows targets.",
+            action="Omit Windows-only target options or target the Windows platform.",
         )
     if window_title_re is not None:
         try:
@@ -367,10 +383,49 @@ def _validate_windows_target_options(platform: str, *, launch_args: Sequence[str
             ) from None
 
 
+def _bind_runtime_secrets(
+    settings: Settings,
+    *,
+    project_config: ProjectConfig | None,
+    request_secret_env: Sequence[str],
+    user_config_root: Path | None,
+) -> None:
+    existing_values = settings.runtime_secrets.private_values()
+    merged = list(
+        dict.fromkeys(
+            [
+                *settings.runtime_secrets.allowed_names,
+                *(project_config.secret_env if project_config is not None else ()),
+                *request_secret_env,
+            ]
+        )
+    )
+    if not merged:
+        return
+    settings.runtime_secrets.allowed_env_names = merged
+    try:
+        populate_runtime_secrets_from_env(settings.runtime_secrets, user_config_root=user_config_root)
+    except ConfigurationError as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=str(exc),
+            action="Repair or remove ~/.fsq/secrets.json and retry.",
+            details={"reason": exc.context.get("reason", "invalid_secrets_store")} if exc.context else None,
+        ) from None
+    if existing_values:
+        settings.runtime_secrets.populate_values({**existing_values, **settings.runtime_secrets.private_values()})
+
+
 def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Callable[[], None] | None = None) -> QuickTestPrepareResult:
     cancel = check_cancelled or (lambda: None)
     cancel()
-    _validate_windows_target_options(request.platform, launch_args=request.launch_args, window_title_re=request.window_title_re)
+    _validate_windows_target_options(
+        request.platform,
+        launch_args=request.launch_args,
+        window_title_re=request.window_title_re,
+        external_popups=request.external_popups,
+    )
 
     project_base_dir = (request.project_directory or Path.cwd()).expanduser().resolve()
     try:
@@ -626,7 +681,24 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             target = target.model_copy(update=target_updates)
 
     cancel()
-    _bind_target(settings, target, effective_target_id, launch_args=request.launch_args)
+    effective_external_popups = (
+        request.external_popups
+        if request.external_popups is not None
+        else (project_platform.external_popups if project_platform is not None and project_platform.external_popups is not None else ExternalPopupSettings())
+    )
+    _bind_target(
+        settings,
+        target,
+        effective_target_id,
+        launch_args=request.launch_args,
+        external_popups=effective_external_popups if request.platform == "windows" else None,
+    )
+    _bind_runtime_secrets(
+        settings,
+        project_config=project_config,
+        request_secret_env=request.secret_env,
+        user_config_root=request.user_config_root,
+    )
     try:
         validate_runtime_settings(settings)
         available, _, _ = runtime.check_target_availability(settings)
@@ -665,7 +737,14 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
     )
 
 
-def _bind_target(settings, target, target_id, *, launch_args: Sequence[str] = ()):
+def _bind_target(
+    settings,
+    target,
+    target_id,
+    *,
+    launch_args: Sequence[str] = (),
+    external_popups: ExternalPopupSettings | None = None,
+):
     if isinstance(target, AndroidTarget):
         settings.harness.android.app_id = target.app_id
         settings.harness.android.serial = target_id
@@ -683,6 +762,8 @@ def _bind_target(settings, target, target_id, *, launch_args: Sequence[str] = ()
         settings.harness.windows.app_path = target.app_path
         settings.harness.windows.window_title_re = target.window_title_re
         settings.harness.windows.launch_args = list(launch_args)
+        if external_popups is not None:
+            settings.harness.windows.external_popups = external_popups
 
 
 def _check_ios_signing(settings: Settings, goal: str) -> None:
