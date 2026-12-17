@@ -2,7 +2,10 @@
 # Licensed under the MIT License.
 
 import asyncio
+import base64
 import builtins
+import hashlib
+import io
 import json
 import time
 from pathlib import Path
@@ -10,13 +13,31 @@ from pathlib import Path
 import httpx
 import pytest
 from openai import AsyncOpenAI
+from PIL import Image
 
 from fsq_agent.adapters.coding_agent import DefaultCodingAgentRuntime
 from fsq_agent.agent_engine import AgentResult, EngineError, ModelRequest, ModelResult, OutputContract, _openai_backend
-from fsq_agent.ai_services import AIAssertionEvaluator, CaseSuggestionAnalyzer, build_ai_assertion_evaluator, build_case_suggestion_analyzer
+from fsq_agent.ai_services import AIAssertionEvaluator, CaseSuggestionAnalyzer, QuickTestIntentAnalyzer, build_ai_assertion_evaluator, build_case_suggestion_analyzer, build_quick_test_intent_analyzer
 from fsq_agent.config import Settings, refresh_provider_settings, save_azure_openai_provider
 from fsq_agent.core.evidence import EvidenceRecorder
-from fsq_agent.models import AgentFinalOutput, AgentRuntimeSettings, AIAssertionRequest, ConfigurationError, GoalPrePlan, KnowledgeBundle, PlanningError, RunExecutionContext, Task
+from fsq_agent.models import (
+    AgentFinalOutput,
+    AgentRuntimeSettings,
+    AIAssertionRequest,
+    AIVisualCandidate,
+    AIVisualInspectionRequest,
+    AIVisualInspectionResult,
+    ConfigurationError,
+    GoalPrePlan,
+    HarnessArtifactRef,
+    HostCaptureEnvelopeV1,
+    KnowledgeBundle,
+    PlanningError,
+    RunExecutionContext,
+    Task,
+    VisualImageBounds,
+    VisualRect,
+)
 from fsq_agent.providers import build_model_provider_session, test_model_provider_connection
 
 
@@ -49,11 +70,68 @@ async def _run_main(runtime, task, run_id):
     )
 
 
-@pytest.mark.parametrize("path", ["pre_plan", "main", "verification", "assertion", "connection", "suggestion"])
+def _web_assertion_request(run_dir: Path) -> AIAssertionRequest:
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), "blue").save(buffer, format="PNG")
+    pixels = buffer.getvalue()
+    relative = Path("screen.png")
+    (run_dir / relative).write_bytes(pixels)
+    now = time.monotonic_ns()
+    digest = hashlib.sha256(pixels).hexdigest()
+    capture = HostCaptureEnvelopeV1(
+        run_id="assertion-run",
+        step_id="source",
+        step_execution_id="assertion-exec",
+        capture_sequence=1,
+        host_capture_started_monotonic_ns=now,
+        host_capture_finished_monotonic_ns=now,
+        captured_wall_clock="2026-01-01T00:00:00Z",
+        png_sha256=digest,
+        png_size_bytes=len(pixels),
+        image_width=8,
+        image_height=8,
+    )
+    return AIAssertionRequest(
+        platform="web",
+        prompt="Visible?",
+        surface="image_content",
+        run_id="assertion-run",
+        step_id="assertion-exec",
+        run_dir=run_dir,
+        screenshot_path=relative,
+        screenshot_artifact_ref=HarnessArtifactRef(artifact_id="sample", kind="screenshot", path=relative, sha256=digest, size_bytes=len(pixels)),
+        capture=capture,
+        upload_authorized=True,
+        frame_sensitivity="non_sensitive",
+    )
+
+
+def _inspection_request(mode: str) -> AIVisualInspectionRequest:
+    buffer = io.BytesIO()
+    Image.new("RGB", (40, 30), "white").save(buffer, format="PNG")
+    image = buffer.getvalue()
+    now = time.monotonic_ns()
+    return AIVisualInspectionRequest(
+        prompt="Read the heading" if mode == "extract" else "Locate the heading",
+        mode=mode,
+        region=VisualRect(left=3, top=4, right=30, bottom=25),
+        max_candidates=2,
+        png_bytes=image,
+        image_width=40,
+        image_height=30,
+        image_sha256=hashlib.sha256(image).hexdigest(),
+        capture_started_monotonic_ns=now - 2,
+        capture_finished_monotonic_ns=now - 1,
+        upload_authorized=True,
+        frame_sensitivity="non_sensitive",
+    )
+
+
+@pytest.mark.parametrize("path", ["pre_plan", "main", "verification", "assertion", "connection", "suggestion", "quick_test", "inspection_extract", "inspection_locate"])
 @pytest.mark.parametrize("failure_kind", [None, "incomplete", "failed", "refusal"])
 @pytest.mark.parametrize("provider", ["azure_openai", "openai", "deepseek", "google_gemini", "github_copilot", "kimi"])
 @pytest.mark.parametrize("effort", ["low", "high"])
-async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str, failure_kind: str | None, provider: str, effort: str) -> None:
+async def test_inference_paths_use_real_engine_without_sdk_import(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: str, failure_kind: str | None, provider: str, effort: str) -> None:
     settings = Settings(agent_runtime=AgentRuntimeSettings(provider=provider, tracing_enabled=False, reasoning_effort=effort))
     settings.agent_runtime.base_url = "https://api.openai.com/v1/" if provider == "openai" else "https://model.example.test/openai/v1/"
     if provider == "deepseek":
@@ -78,10 +156,28 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
         "pre_plan": GoalPrePlan(goal="Open the app.", verification_goal="The app is open.").model_dump_json(),
         "main": AgentFinalOutput(status="success", summary="Done.").model_dump_json(),
         "verification": AgentFinalOutput(status="success", summary="Verified.").model_dump_json(),
-        "assertion": '{"passed":true,"explanation":"Visible.","confidence":0.9}',
+        "assertion": '{"outcome":"passed","explanation":"Visible.","confidence":0.9}',
         "connection": "FSQ_OK",
         "suggestion": '{"summary":"No change needed.","suggestions":[],"candidate_case_yaml":null}',
+        "quick_test": json.dumps(
+            {
+                "sufficient": True,
+                "reason": "sufficient",
+                "target_name": "微信",
+                "candidate_id": "c001",
+                "explicit_reference": None,
+                "base_url": None,
+                "candidate_ids": [],
+                "explanation": None,
+            }
+        ),
     }
+    inspection_candidates = [
+        {"label": "Heading", "image_bounds": {"x": 4, "y": 5, "width": 10, "height": 8}, "confidence": None},
+        {"label": "Subheading", "image_bounds": {"x": 16, "y": 14, "width": 8, "height": 6}, "confidence": 0.9},
+    ]
+    results["inspection_extract"] = json.dumps({"summary": "Readable heading", "candidates": []})
+    results["inspection_locate"] = json.dumps({"summary": "Found headings", "candidates": inspection_candidates})
 
     def respond(request: httpx.Request) -> httpx.Response:
         if provider == "google_gemini":
@@ -191,12 +287,42 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
         else:
             assert payloads[0]["text"]["format"]["strict"] is True
     elif path == "assertion":
-        screenshot = tmp_path / "sample.png"
-        screenshot.write_bytes(b"synthetic-image")
-        result = build_ai_assertion_evaluator(settings).evaluate(AIAssertionRequest(platform="web", prompt="Visible?", screenshot_path=screenshot))
+        result = build_ai_assertion_evaluator(settings).evaluate(_web_assertion_request(tmp_path))
         assert result.passed is (failure_kind is None)
-        assert result.status == ("error" if failure_kind else "passed")
+        assert result.status == ("inconclusive" if failure_kind else "passed")
         assert payloads[0]["input"][0]["content"][1]["type"] == ("image" if provider == "google_gemini" else "input_image")
+    elif path in {"inspection_extract", "inspection_locate"}:
+        request = _inspection_request(path.removeprefix("inspection_"))
+        evaluator = build_ai_assertion_evaluator(settings)
+        if failure_kind is not None:
+            with pytest.raises(EngineError) as failure:
+                evaluator.inspect(request)
+            if failure_kind in {"refusal", "incomplete"}:
+                assert failure.value.category == failure_kind
+            assert "private" not in str(failure.value)
+        else:
+            result = evaluator.inspect(request)
+            candidates = (
+                ()
+                if request.mode == "extract"
+                else (
+                    AIVisualCandidate(label="Heading", image_bounds=VisualImageBounds(x=4, y=5, width=10, height=8), confidence=None),
+                    AIVisualCandidate(label="Subheading", image_bounds=VisualImageBounds(x=16, y=14, width=8, height=6), confidence=0.9),
+                )
+            )
+            assert type(result) is AIVisualInspectionResult
+            assert result == AIVisualInspectionResult(summary="Readable heading" if request.mode == "extract" else "Found headings", candidates=candidates)
+            assert set(result.model_dump()) == {"summary", "candidates"}
+            assert all(type(candidate) is AIVisualCandidate for candidate in result.candidates)
+        assert len(payloads[0]["input"]) == 1
+        content = payloads[0]["input"][0]["content"]
+        assert len(content) == 2
+        assert content[0]["type"] == ("text" if provider == "google_gemini" else "input_text")
+        encoded_image = base64.b64encode(request.png_bytes).decode("ascii")
+        if provider == "google_gemini":
+            assert content[1] == {"type": "image", "mime_type": "image/png", "data": encoded_image}
+        else:
+            assert content[1] == {"type": "input_image", "image_url": f"data:image/png;base64,{encoded_image}"}
     elif path == "connection":
         monkeypatch.setattr("fsq_agent.providers._connection_test.refresh_provider_settings", lambda *args: settings)
         if failure_kind is not None:
@@ -205,7 +331,7 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
         else:
             result = test_model_provider_connection()
             assert result.model == model_name
-    else:
+    elif path == "suggestion":
         analyzer = build_case_suggestion_analyzer(settings)
         if failure_kind is not None:
             with pytest.raises(EngineError):
@@ -214,6 +340,23 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
             result = analyzer.analyze(parsed_case={"platform": "web"}, execution_report={"status": "success"})
             assert result.summary == "No change needed."
             assert result.candidate_case_yaml is None
+    else:
+        from fsq_agent.models import ApplicationCandidate
+
+        analyzer = build_quick_test_intent_analyzer(settings)
+        goal = "用微信搜索联系人张三\uff0c确认出现匹配结果"
+        candidates = (ApplicationCandidate(candidate_id="c001", identity="com.tencent.mm", label="微信", app_id="com.tencent.mm", source="android_package"),)
+        if failure_kind is not None:
+            with pytest.raises(EngineError) as failure:
+                analyzer.analyze(platform="android", goal=goal, candidates=candidates)
+            if failure_kind in {"refusal", "incomplete"}:
+                assert failure.value.category == failure_kind
+        else:
+            result = analyzer.analyze(platform="android", goal=goal, candidates=candidates)
+            assert result.sufficient
+            assert result.target_name == "微信"
+            assert result.candidate_id == "c001"
+            assert result.explicit_reference is None
     split_finalization = provider == "kimi" and path == "pre_plan" and failure_kind is None
     assert len(payloads) == (2 if split_finalization else 1)
     assert payloads[0]["model"] == model_name
@@ -228,7 +371,7 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
         if provider == "kimi":
             assert "include" not in payloads[0]
             assert "verbosity" not in payloads[0].get("text", {})
-    if path in {"assertion", "connection", "suggestion"}:
+    if path in {"assertion", "connection", "suggestion", "quick_test", "inspection_extract", "inspection_locate"}:
         assert not payloads[0].get("tools")
         assert not payloads[0].get("stream")
         output_format = payloads[0].get("response_format") if provider == "google_gemini" else payloads[0].get("text", {}).get("format")
@@ -237,10 +380,38 @@ async def test_six_inference_paths_use_real_engine_without_sdk_import(monkeypatc
         else:
             assert output_format is not None
             schema = output_format["schema"]
-            expected = {"passed", "explanation", "confidence"} if path == "assertion" else {"summary", "suggestions", "candidate_case_yaml"}
+            expected = {
+                "assertion": {"outcome", "explanation", "confidence"},
+                "suggestion": {"summary", "suggestions", "candidate_case_yaml"},
+                "quick_test": {"sufficient", "reason", "target_name", "candidate_id", "explicit_reference", "base_url", "candidate_ids", "explanation"},
+                "inspection_extract": {"summary", "candidates"},
+                "inspection_locate": {"summary", "candidates"},
+            }[path]
             assert set(schema["properties"]) == expected
             assert set(schema["required"]) == expected
             assert schema["additionalProperties"] is False
+            if path == "quick_test":
+                assert "launch_args" not in schema["properties"]
+                assert "window_title_re" not in schema["properties"]
+            elif path in {"inspection_extract", "inspection_locate"}:
+                if provider == "google_gemini":
+                    assert output_format["mime_type"] == "application/json"
+                else:
+                    assert output_format["strict"] is True
+                candidate_ref = schema["properties"]["candidates"]["items"]["$ref"]
+                candidate_schema = schema["$defs"][candidate_ref.removeprefix("#/$defs/")]
+                assert set(candidate_schema["properties"]) == {"label", "image_bounds", "confidence"}
+                assert set(candidate_schema["required"]) == {"label", "image_bounds", "confidence"}
+                assert candidate_schema["additionalProperties"] is False
+                confidence_schema = candidate_schema["properties"]["confidence"]
+                assert {branch["type"] for branch in confidence_schema["anyOf"]} == {"number", "null"}
+                assert "default" not in confidence_schema
+                bounds_ref = candidate_schema["properties"]["image_bounds"]["$ref"]
+                bounds_schema = schema["$defs"][bounds_ref.removeprefix("#/$defs/")]
+                assert set(bounds_schema["properties"]) == {"x", "y", "width", "height"}
+                assert set(bounds_schema["required"]) == {"x", "y", "width", "height"}
+                assert bounds_schema["additionalProperties"] is False
+                assert all(field["type"] == "integer" for field in bounds_schema["properties"].values())
     assert clients
     assert all(client.is_closed for client in clients)
     if provider == "github_copilot":
@@ -263,7 +434,7 @@ async def test_reasoning_effort_task_snapshot_and_injected_evaluator_survive_pro
 
         async def complete(self, request):
             model_requests.append((self.model_name, request))
-            text = '{"passed":true,"explanation":"Visible.","confidence":null}'
+            text = '{"outcome":"passed","explanation":"Visible.","confidence":null}'
             return ModelResult(text=text, parsed_output=request.output.parse(text))
 
         async def aclose(self):
@@ -277,7 +448,43 @@ async def test_reasoning_effort_task_snapshot_and_injected_evaluator_survive_pro
             else:
                 text = AgentFinalOutput(status="success", summary="Done.").model_dump_json()
                 if request.name == "snapshot-agent":
-                    result = evaluators[-1].evaluate(AIAssertionRequest(platform="android", prompt="Visible?"))
+                    run_dir = tmp_path / "assertion-evidence"
+                    run_dir.mkdir(exist_ok=True)
+                    buffer = io.BytesIO()
+                    Image.new("RGB", (4, 4), "blue").save(buffer, format="PNG")
+                    pixels = buffer.getvalue()
+                    relative = Path("screen.png")
+                    (run_dir / relative).write_bytes(pixels)
+                    now = time.monotonic_ns()
+                    digest = hashlib.sha256(pixels).hexdigest()
+                    capture = HostCaptureEnvelopeV1(
+                        run_id="assertion-run",
+                        step_id="source",
+                        step_execution_id="assertion-execution",
+                        capture_sequence=len(model_requests) + 1,
+                        host_capture_started_monotonic_ns=now,
+                        host_capture_finished_monotonic_ns=now,
+                        captured_wall_clock="2026-01-01T00:00:00Z",
+                        png_sha256=digest,
+                        png_size_bytes=len(pixels),
+                        image_width=4,
+                        image_height=4,
+                    )
+                    result = evaluators[-1].evaluate(
+                        AIAssertionRequest(
+                            platform="android",
+                            prompt="Visible?",
+                            surface="appearance",
+                            run_id="assertion-run",
+                            step_id="assertion-execution",
+                            run_dir=run_dir,
+                            screenshot_path=relative,
+                            screenshot_artifact_ref=HarnessArtifactRef(artifact_id="screen", kind="screenshot", path=relative, sha256=digest, size_bytes=len(pixels)),
+                            capture=capture,
+                            upload_authorized=True,
+                            frame_sensitivity="non_sensitive",
+                        )
+                    )
                     assert result.status == "passed"
             return AgentResult(final_output=request.output.parse(text))
 
@@ -414,19 +621,19 @@ def structured_session(request, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("service", ["assertion", "suggestion"])
 @pytest.mark.parametrize("effort,next_effort", [("low", "high"), ("high", "low")])
-def test_reasoning_effort_service_factory_captures_value_before_source_settings_change(structured_session, monkeypatch, service, effort, next_effort):
+def test_reasoning_effort_service_factory_captures_value_before_source_settings_change(structured_session, monkeypatch, tmp_path, service, effort, next_effort):
     session, control, payloads = structured_session
     settings = Settings(agent_runtime=AgentRuntimeSettings(reasoning_effort=effort))
     monkeypatch.setattr("fsq_agent.ai_services._factory.build_model_provider_session", lambda configured: session)
     if service == "assertion":
         service_instance = build_ai_assertion_evaluator(settings)
-        control["text"] = '{"passed":true,"explanation":"Visible.","confidence":null}'
+        control["text"] = '{"outcome":"passed","explanation":"Visible.","confidence":null}'
     else:
         service_instance = build_case_suggestion_analyzer(settings)
         control["text"] = '{"summary":"No changes.","suggestions":[],"candidate_case_yaml":null}'
     settings.agent_runtime.reasoning_effort = next_effort
     if service == "assertion":
-        assert service_instance.evaluate(AIAssertionRequest(platform="web", prompt="Visible?")).status == "passed"
+        assert service_instance.evaluate(_web_assertion_request(tmp_path)).outcome == "passed"
     else:
         assert service_instance.analyze(parsed_case={}, execution_report={}).summary == "No changes."
     assert len(payloads) == 1
@@ -438,14 +645,14 @@ def test_reasoning_effort_service_factory_captures_value_before_source_settings_
 
 @pytest.mark.parametrize("service", ["assertion", "suggestion"])
 @pytest.mark.parametrize("effort", [None, "low", "high", "auto"])
-def test_services_reasoning_effort_constructor_compatibility(structured_session, service, effort):
+def test_services_reasoning_effort_constructor_compatibility(structured_session, tmp_path, service, effort):
     session, control, payloads = structured_session
     options = {} if effort is None else {"reasoning_effort": effort}
     if service == "assertion":
-        control["text"] = '{"passed":true,"explanation":"Visible.","confidence":null}'
-        result = AIAssertionEvaluator(session, **options).evaluate(AIAssertionRequest(platform="web", prompt="Visible?"))
+        control["text"] = '{"outcome":"passed","explanation":"Visible.","confidence":null}'
+        result = AIAssertionEvaluator(session, **options).evaluate(_web_assertion_request(tmp_path))
         if effort == "auto":
-            assert result.status == "error"
+            assert result.outcome == "inconclusive"
             assert result.metadata["engine_error"]["category"] == "configuration"
         else:
             assert result.status == "passed"
@@ -545,29 +752,54 @@ def test_single_unsupported_schema_fails_before_request(structured_session):
         "null",
         "[]",
         "not JSON",
-        '{"passed":false,"explanation":"Absent"}',
-        '{"passed":"false","explanation":"Absent","confidence":null}',
-        '{"passed":1,"explanation":"Absent","confidence":null}',
-        '{"passed":true,"explanation":1,"confidence":null}',
-        '{"passed":true,"explanation":" ","confidence":null}',
-        '{"passed":true,"explanation":"Visible","confidence":true}',
-        '{"passed":true,"explanation":"Visible","confidence":"0.9"}',
-        '{"passed":true,"explanation":"Visible","confidence":1.1}',
-        '{"passed":true,"explanation":"Visible","confidence":NaN}',
-        '{"passed":true,"explanation":"Visible","confidence":Infinity}',
-        '{"passed":true,"explanation":"Visible","confidence":null,"extra":true}',
-        '```json\n{"passed":true,"explanation":"Visible","confidence":null}\n```',
-        'prose {"passed":true,"explanation":"Visible","confidence":null}',
+        '{"passed":true,"explanation":"Visible","confidence":null}',
+        '{"outcome":"failed","explanation":"Absent"}',
+        '{"outcome":"unknown","explanation":"Absent","confidence":null}',
+        '{"outcome":false,"explanation":"Absent","confidence":null}',
+        '{"outcome":"passed","explanation":1,"confidence":null}',
+        '{"outcome":"passed","explanation":" ","confidence":null}',
+        '{"outcome":"passed","explanation":"Visible","confidence":true}',
+        '{"outcome":"passed","explanation":"Visible","confidence":"0.9"}',
+        '{"outcome":"passed","explanation":"Visible","confidence":1.1}',
+        '{"outcome":"passed","explanation":"Visible","confidence":NaN}',
+        '{"outcome":"passed","explanation":"Visible","confidence":Infinity}',
+        '{"outcome":"passed","explanation":"Visible","confidence":null,"extra":true}',
+        '```json\n{"outcome":"passed","explanation":"Visible","confidence":null}\n```',
+        'prose {"outcome":"passed","explanation":"Visible","confidence":null}',
     ],
 )
-def test_assertion_invalid_output_through_real_clients(structured_session, text):
+def test_assertion_invalid_output_through_real_clients(structured_session, tmp_path, text):
     session, control, payloads = structured_session
     control["text"] = text
-    result = AIAssertionEvaluator(session).evaluate(AIAssertionRequest(platform="web", prompt="Check"))
-    assert result.status == "error"
+    result = AIAssertionEvaluator(session).evaluate(_web_assertion_request(tmp_path))
+    assert result.outcome == "inconclusive"
     assert result.passed is False
     assert result.metadata["engine_error"]["category"] == "invalid_output"
     assert len(payloads) == 1
+
+
+@pytest.mark.parametrize("outcome", ["malformed", "fenced_json", "executable", "pointer_center", "nested_pointer", "missing_confidence"])
+def test_inspection_invalid_output_through_real_clients(structured_session, outcome):
+    session, control, payloads = structured_session
+    candidate = {"label": "Heading", "image_bounds": {"x": 4, "y": 5, "width": 10, "height": 8}, "confidence": None}
+    value = {"summary": "Found heading", "candidates": [candidate]}
+    if outcome == "executable":
+        value["action"] = {"name": "tap", "x": 9, "y": 9}
+    elif outcome == "pointer_center":
+        candidate["pointer_center"] = {"x": 9, "y": 9}
+    elif outcome == "nested_pointer":
+        candidate["image_bounds"]["pointer_center"] = {"x": 9, "y": 9}
+    elif outcome == "missing_confidence":
+        del candidate["confidence"]
+    text = json.dumps(value)
+    control["text"] = "not JSON" if outcome == "malformed" else f"```json\n{text}\n```" if outcome == "fenced_json" else text
+    with pytest.raises(EngineError) as failure:
+        AIAssertionEvaluator(session, reasoning_effort="high").inspect(_inspection_request("locate"))
+    assert failure.value.category == "invalid_output"
+    assert "private" not in str(failure.value)
+    assert len(payloads) == 1
+    assert not payloads[0].get("tools")
+    assert not payloads[0].get("stream")
 
 
 @pytest.mark.parametrize(
@@ -596,3 +828,75 @@ def test_suggestion_invalid_output_through_real_clients(structured_session, text
         CaseSuggestionAnalyzer(session).analyze(parsed_case={}, execution_report={})
     assert failure.value.category == "invalid_output"
     assert len(payloads) == 1
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["sufficient", "web_search", "insufficient", "application_not_found", "ambiguous_application", "malformed", "invalid_bool", "unknown_candidate", "invalid_explicit", "refusal", "incomplete"],
+)
+def test_quick_intent_actual_schema_through_pinned_clients(structured_session, outcome):
+    from fsq_agent.models import ApplicationCandidate
+
+    session, control, payloads = structured_session
+    candidates = (
+        ApplicationCandidate(candidate_id="c001", identity="com.tencent.mm", label="微信", app_id="com.tencent.mm", source="android_package"),
+        ApplicationCandidate(candidate_id="c002", identity="com.tencent.wework", label="企业微信", app_id="com.tencent.wework", source="android_package"),
+    )
+    value: dict[str, object] = {
+        "sufficient": True,
+        "reason": "sufficient",
+        "target_name": "微信",
+        "candidate_id": "c001",
+        "explicit_reference": None,
+        "base_url": None,
+        "candidate_ids": [],
+        "explanation": None,
+    }
+    if outcome == "web_search":
+        value.update(reason="web_search", target_name="FSQ", candidate_id=None, base_url=None)
+    elif outcome == "insufficient":
+        value.update(sufficient=False, reason="insufficient", candidate_id=None)
+    elif outcome == "application_not_found":
+        value.update(sufficient=False, reason="application_not_found", target_name="微信", candidate_id=None, explanation="Not installed.")
+    elif outcome == "ambiguous_application":
+        value.update(sufficient=False, reason="ambiguous_application", target_name="微信", candidate_id=None, candidate_ids=["c001", "c002"])
+    elif outcome == "invalid_bool":
+        value["sufficient"] = "true"
+    elif outcome == "unknown_candidate":
+        value["candidate_id"] = "c999"
+    elif outcome == "invalid_explicit":
+        value.update(candidate_id=None, explicit_reference="com.tencent.mm")
+    elif outcome in {"refusal", "incomplete"}:
+        control["failure"] = outcome
+    control["text"] = "not JSON" if outcome == "malformed" else json.dumps(value)
+    analyzer = QuickTestIntentAnalyzer(session, reasoning_effort="low")
+    if outcome == "web_search":
+        result = analyzer.analyze(platform="web", goal="搜索 FSQ github\uff0c并且帮我找到FSQ 的官网地址")
+        assert result.sufficient
+        assert result.reason == "web_search"
+        assert result.target_name == "FSQ"
+        assert result.base_url is None
+        assert result.candidate_id is None
+    elif outcome in {"sufficient", "insufficient", "application_not_found", "ambiguous_application"}:
+        result = analyzer.analyze(platform="android", goal="用微信搜索联系人张三\uff0c确认出现匹配结果", candidates=candidates)
+        assert result.sufficient is (outcome == "sufficient")
+        assert result.reason == outcome
+        assert result.explicit_reference is None
+        assert result.candidate_id == ("c001" if outcome == "sufficient" else None)
+        if outcome == "ambiguous_application":
+            assert result.candidate_ids == ("c001", "c002")
+    else:
+        with pytest.raises(EngineError) as failure:
+            analyzer.analyze(platform="android", goal="用微信搜索联系人张三\uff0c确认出现匹配结果", candidates=candidates)
+        assert failure.value.category == (outcome if outcome in {"refusal", "incomplete"} else "invalid_output")
+        assert "private" not in str(failure.value)
+    assert len(payloads) == 1
+    payload = payloads[0]
+    assert not payload.get("tools")
+    assert not payload.get("stream")
+    output = payload["response_format"] if session.provider == "google_gemini" else payload["text"]["format"]
+    schema = output["schema"]
+    assert set(schema["required"]) == {"sufficient", "reason", "target_name", "candidate_id", "explicit_reference", "base_url", "candidate_ids", "explanation"}
+    assert schema["additionalProperties"] is False
+    assert "launch_args" not in schema["properties"]
+    assert "window_title_re" not in schema["properties"]

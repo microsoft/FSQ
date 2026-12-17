@@ -5,12 +5,18 @@ from typing import Protocol, runtime_checkable
 
 from fsq_agent.core.interfaces._harness import DriverObservationInterface
 from fsq_agent.models import (
+    SampleColorParams,
+    WindowsAssertElementsOrderParams,
+    WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
+    WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
     WindowsPressKeyParams,
@@ -47,8 +53,18 @@ class WindowsDriverInterface(DriverObservationInterface, Protocol):
 
     def assert_visible(self, params: WindowsAssertVisibleParams) -> dict[str, object]: ...
 
+    def assert_not_visible(self, params: WindowsAssertNotVisibleParams) -> dict[str, object]: ...
+
+    def assert_state(self, params: WindowsAssertStateParams) -> dict[str, object]: ...
+    def assert_elements_order(self, params: WindowsAssertElementsOrderParams) -> dict[str, object]: ...
+
     def assert_with_ai(self, params: WindowsAssertWithAIParams) -> dict[str, object]: ...
 
     def ui_snapshot(self, params: WindowsUiSnapshotParams) -> dict[str, object]: ...
+
+    def inspect_element(self, params: WindowsInspectElementParams) -> dict[str, object]: ...
+    def inspect_with_ai(self, params: WindowsInspectWithAIParams) -> dict[str, object]: ...
+
+    def sample_color(self, params: SampleColorParams) -> dict[str, object]: ...
 
     def screenshot(self, params: object | None = None) -> bytes: ...

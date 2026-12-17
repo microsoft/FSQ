@@ -8,15 +8,41 @@ import secrets
 import tempfile
 import threading
 import time
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fsq_agent.models import RunArtifactIndex, RunMetadata, RunResultSummary, RunRuntime, RunSource, RunStepCounts
+from fsq_agent.core import RuntimeSecretStore
+from fsq_agent.models import RunArtifactIndex, RunMetadata, RunnerStepResult, RunResultSummary, RunRuntime, RunSource, RunStepCounts
 from fsq_agent.report import RunReportService
 
 _TERMINAL = {"success", "failed", "inconclusive", "cancelled", "error"}
 _START_TIMES: dict[Path, float] = {}
 _WRITE_LOCK = threading.RLock()
+_SANDBOX_REUSED: ContextVar[bool | None] = ContextVar("sandbox_reused", default=None)
+
+
+@contextmanager
+def sandbox_run_provenance(reused: bool | None) -> Iterator[None]:
+    """Scope the host-declared execution fact to the private CLI Sandbox guest invocation.
+
+    Only the trusted guest bootstrap supplies this value; native invocations leave it unset.
+    """
+    if reused is not None and type(reused) is not bool:
+        raise TypeError("Sandbox reuse must be a boolean or None.")
+    token = _SANDBOX_REUSED.set(reused)
+    try:
+        yield
+    finally:
+        _SANDBOX_REUSED.reset(token)
+
+
+def _initial_provenance() -> dict[str, bool]:
+    reused = _SANDBOX_REUSED.get()
+    return {} if reused is None else {"sandbox_reused": reused}
 
 
 def allocate_run(
@@ -33,18 +59,20 @@ def allocate_run(
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     slug = re.sub(r"[^a-z0-9]+", "-", source_id.casefold()).strip("-")[:60] or "run"
     runs_root = workspace / ".fsq" / "runs"
-    target_root = (platform_runs_dir or runs_root / platform).resolve()
+    target_root = (platform_runs_dir or runs_root / platform).absolute()
+    if target_root.resolve() != target_root or any(path.is_symlink() for path in (target_root, *target_root.parents)):
+        raise ValueError("Run allocation requires a non-redirected output directory.")
     target_root.mkdir(parents=True, exist_ok=True)
     for _ in range(5):
         run_id = f"{slug}-{moment.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
-        if any((runs_root / candidate / run_id).exists() for candidate in ("android", "web", "windows", "macos")):
+        if any((runs_root / candidate / run_id).exists() for candidate in ("android", "web", "windows", "macos", "ios")):
             continue
         run_dir = target_root / run_id
         try:
             run_dir.mkdir()
         except FileExistsError:
             continue
-        metadata = RunMetadata(run_id=run_id, workspace={"name": workspace_name}, platform=platform, mode=mode, status="preparing", started_at=moment, source=source)
+        metadata = RunMetadata(run_id=run_id, workspace={"name": workspace_name}, platform=platform, mode=mode, status="preparing", started_at=moment, source=source, provenance=_initial_provenance())
         try:
             write_run_metadata(run_dir, metadata)
             _START_TIMES[run_dir.resolve()] = time.perf_counter()
@@ -150,6 +178,7 @@ __all__ = [
     "RunStepCounts",
     "allocate_run",
     "load_run_metadata",
+    "sandbox_run_provenance",
     "transition_run",
     "write_run_metadata",
 ]
@@ -164,13 +193,22 @@ class RunLifecycleService:
         run_dir.mkdir(parents=True, exist_ok=True)
         if (run_dir / "run.json").exists():
             metadata = load_run_metadata(run_dir)
-            if metadata.run_id != run_id or metadata.platform != platform or metadata.mode != mode or metadata.status in _TERMINAL:
+            if metadata.run_id != run_id or metadata.platform != platform or metadata.mode != mode or metadata.status in (*_TERMINAL, "finalizing") or (run_dir / "execution-result.json").exists():
                 raise ValueError("Run identity or active lifecycle is incompatible with execution.")
+            if any((run_dir / name).exists() for name in ("evidence-events.jsonl", "evidence-manifest.json")):
+                raise ValueError("Existing Run evidence cannot be adopted as a new execution.")
             return metadata
         if any((run_dir / name).exists() for name in ("execution-result.json", "evidence-events.jsonl", "evidence-manifest.json")):
             raise ValueError("Existing Run evidence cannot be adopted as a new execution.")
         metadata = RunMetadata(
-            run_id=run_id, workspace={"name": workspace_name or run_dir.parent.name or "local"}, platform=platform, mode=mode, status="preparing", started_at=datetime.now(UTC), source=source
+            run_id=run_id,
+            workspace={"name": workspace_name or run_dir.parent.name or "local"},
+            platform=platform,
+            mode=mode,
+            status="preparing",
+            started_at=datetime.now(UTC),
+            source=source,
+            provenance=_initial_provenance(),
         )
         write_run_metadata(run_dir, metadata)
         _START_TIMES[run_dir] = time.perf_counter()
@@ -233,14 +271,18 @@ class RunLifecycleService:
         result = {
             "platform": platform,
             "backend": getattr(block, "backend", None),
-            "agent_runtime": {"reasoning_effort": settings.agent_runtime.reasoning_effort, "max_turns": settings.agent_runtime.max_turns},
+            "agent_runtime": {
+                "reasoning_effort": settings.agent_runtime.reasoning_effort,
+                "max_turns": settings.agent_runtime.max_turns,
+                "verification_enabled": settings.agent_runtime.verification_enabled,
+            },
             "post_action_delay_seconds": settings.execution.post_action_delay_seconds.model_dump(),
             "app_version": None,
             "app_version_unavailable_reason": "not_reported",
             "git_revision": None,
             "git_revision_unavailable_reason": "not_reported",
         }
-        for name in ("headless", "channel", "viewport_width", "viewport_height", "action_timeout_seconds", "new_command_timeout_seconds", "backend_kind"):
+        for name in ("headless", "channel", "viewport_width", "viewport_height", "action_timeout_seconds", "new_command_timeout_seconds", "skip_app_kill", "backend_kind"):
             if hasattr(block, name):
                 result[name] = getattr(block, name)
         return result
@@ -315,6 +357,44 @@ class RunLifecycleService:
         return RunExecutionContext(run_id=metadata.run_id, platform=metadata.platform, run_dir=run_dir, workspace_name=metadata.workspace["name"], provenance=metadata.provenance)
 
     @staticmethod
+    def validate_execution_context(run_dir: Path, *, run_id: str, platform: str, execution_context=None, workspace_name: str | None = None) -> None:
+        from fsq_agent.models import ConfigurationError
+
+        if execution_context is None:
+            return
+        resolved_dir = run_dir.resolve()
+        expected_workspace = workspace_name or (load_run_metadata(resolved_dir).workspace["name"] if (resolved_dir / "run.json").is_file() else (resolved_dir.parent.name or "local"))
+        if (
+            execution_context.run_id != run_id
+            or execution_context.platform != platform
+            or execution_context.run_dir.resolve() != resolved_dir
+            or (execution_context.workspace_name and execution_context.workspace_name != expected_workspace)
+        ):
+            raise ConfigurationError(
+                "RunExecutionContext does not match the allocated Run.",
+                context={
+                    "expected_run_id": run_id,
+                    "actual_run_id": execution_context.run_id,
+                    "expected_platform": platform,
+                    "actual_platform": execution_context.platform,
+                },
+            )
+
+    @staticmethod
+    def bind_context(run_dir: Path, metadata: RunMetadata, execution_context=None):
+        RunLifecycleService.validate_execution_context(
+            run_dir,
+            run_id=metadata.run_id,
+            platform=metadata.platform,
+            execution_context=execution_context,
+            workspace_name=metadata.workspace["name"],
+        )
+        expected = RunLifecycleService.context(run_dir, metadata)
+        if execution_context is None:
+            return expected
+        return expected.model_copy(update={"capture_action_before": execution_context.capture_action_before})
+
+    @staticmethod
     def snapshot_sources(
         run_dir: Path, metadata: RunMetadata, *, sources: dict[str, Path | str | bytes], secret_values: tuple[str, ...] = (), configuration: dict[str, object] | None = None
     ) -> RunMetadata:
@@ -365,7 +445,9 @@ class RunLifecycleService:
             "git_revision_unavailable_reason",
             "action_timeout_seconds",
             "new_command_timeout_seconds",
+            "skip_app_kill",
             "backend_kind",
+            "quick_test_target",
         }
         safe_config = {key: value for key, value in (configuration or {}).items() if key in allowed}
         runtime_policy = (configuration or {}).get("agent_runtime")
@@ -375,11 +457,13 @@ class RunLifecycleService:
                 safe_policy["reasoning_effort"] = runtime_policy["reasoning_effort"]
             if type(runtime_policy.get("max_turns")) is int and runtime_policy["max_turns"] > 0:
                 safe_policy["max_turns"] = runtime_policy["max_turns"]
+            if type(runtime_policy.get("verification_enabled")) is bool:
+                safe_policy["verification_enabled"] = runtime_policy["verification_enabled"]
             if safe_policy:
                 safe_config["agent_runtime"] = safe_policy
         import platform as python_platform
 
-        packages = {"web": "playwright", "android": "uiautomator2", "windows": "pywinauto", "macos": "Appium-Python-Client"}
+        packages = {"web": "playwright", "android": "appium-connect-agent", "windows": "pywinauto", "macos": "appium-connect-agent", "ios": "appium-connect-agent"}
         try:
             backend_version = version(packages[metadata.platform])
         except PackageNotFoundError:
@@ -388,6 +472,7 @@ class RunLifecycleService:
         if entries:
             source_update = source_update.model_copy(update={"snapshot_path": entries[0]["path"], "digest": entries[0]["sha256"]})
         provenance = {
+            **persisted.provenance,
             "sources": entries,
             "producer": {
                 "fsq_version": producer,
@@ -420,8 +505,10 @@ class RunLifecycleService:
         fatal_errors=(),
         secret_values: tuple[str, ...] = (),
         duration_ms: int | None = None,
+        preserve_evidence_error: bool = False,
     ):
-        from fsq_agent.models import RunExecutionResult
+        from fsq_agent.agent import Verifier
+        from fsq_agent.models import RunExecutionResult, VerificationResult
 
         if bundle.run_id != metadata.run_id:
             raise ValueError("Evidence Run identity does not match metadata.")
@@ -450,41 +537,113 @@ class RunLifecycleService:
             counts[str(step["status"]) if step["status"] in counts else "incomplete"] += 1
         counted = RunStepCounts(total=len(leaves), attempt_count=attempts, **counts)
         first = next((step for step in leaves.values() if step["status"] == "failed" or (step["status"] == "skipped" and (step.get("failure_category") or step.get("step_execution_id")))), None)
-        evidence_errors = [error for step in step_values for error in step.get("evidence_errors", [])]
-        evidence_failed = bool(evidence_errors) or any(step.get("failure_category") == "artifact_error" for step in step_values)
-        evidence_failed = evidence_failed or bundle.completeness in {"partial", "unavailable"} or any(ref.availability not in {"available", "not_applicable"} for ref in bundle.artifacts)
-        for step in bundle.steps:
-            policy = step.metadata.get("evidence_policy") or {}
-            if step.step_execution_id is None and step.status in {"skipped", "incomplete"}:
-                continue
-            for phase, enabled in (("prepare", policy.get("capture_before")), ("finalize", policy.get("capture_after"))):
-                if not enabled:
-                    continue
-                refs = [ref for item in step.phase_reports if item.phase == phase for ref in item.artifact_refs]
-                for kind in policy.get("artifact_kinds", []):
-                    if not any(
-                        (ref.kind == kind or ref.metadata.get("requested_kind") == kind or ref.metadata.get("requested_artifact_kind") == kind) and ref.availability in {"available", "not_applicable"}
-                        for ref in refs
-                    ):
-                        evidence_failed = True
-                        evidence_errors.append({"step_id": step.step_id, "phase": phase, "kind": kind, "reason": "required_capture_missing"})
-        evidence = {"status": "partial" if evidence_failed else "complete" if step_values else "not_applicable", "errors": evidence_errors, "warnings": bundle.warnings}
         verdict = verification.model_dump(mode="json") if hasattr(verification, "model_dump") else dict(verification or {"status": "not_requested"})
-        outcome = status or ("cancelled" if counts["cancelled"] else "inconclusive" if counts["incomplete"] or not leaves or not attempts else "failed" if counts["failed"] else "success")
+        unverified_assertion = False
+        if verdict.get("status") in {"success", "failed", "inconclusive", "not_requested"}:
+            baseline = (
+                VerificationResult(status="inconclusive", summary="Verification was not requested.")
+                if verdict["status"] == "not_requested"
+                else VerificationResult.model_validate(
+                    {
+                        "summary": summary or "Execution verification.",
+                        **{key: value for key, value in verdict.items() if key in VerificationResult.model_fields},
+                    }
+                )
+            )
+            effective = Verifier.reconcile_execution_evidence(baseline, step_values)
+            if effective is not baseline:
+                unverified_assertion = True
+                # The frozen mapping also supports safe provenance outside the typed goal-verification contract.
+                verdict.update(effective.model_dump(mode="json"))
+                summary = effective.summary
+        outcome = status or ("cancelled" if counts["cancelled"] else "failed" if counts["failed"] else "inconclusive" if counts["incomplete"] or not leaves or not attempts else "success")
         if metadata.mode == "explore" and not status and not counts["cancelled"] and not counts["incomplete"]:
             outcome = verdict.get("status", "inconclusive")
+        cancelled_attempt = any(step.status == "cancelled" or step.action_status == "cancelled" for step in bundle.steps)
         if metadata.mode == "strict" and outcome == "success" and (first is not None or counts["skipped"] or verdict.get("status") == "failed"):
             outcome = "failed" if first is not None or verdict.get("status") == "failed" else "inconclusive"
         if fatal_errors or status == "error":
             outcome = "error"
-        if status == "cancelled" or counts["cancelled"] or verdict.get("status") == "cancelled":
+        if status == "cancelled" or cancelled_attempt or verdict.get("status") == "cancelled":
             outcome = "cancelled"
         elif verdict.get("status") == "error":
             outcome = "error"
         elif (counts["incomplete"] and outcome == "success") or (not attempts and verdict.get("status") not in {"success", "passed"} and outcome == "success"):
             outcome = "inconclusive"
-        if evidence_failed and outcome == "success":
+        attempt_counts = Counter(step.step_execution_id for step in bundle.steps if step.step_execution_id)
+        owner_indices = {step.step_execution_id: index for index, step in enumerate(bundle.steps) if step.step_execution_id and attempt_counts[step.step_execution_id] == 1}
+        session_errors = []
+        for event in bundle.events:
+            if event.step_id or event.step_execution_id:
+                continue
+            session_errors.extend(error for error in (event.payload.get("evidence_errors") or []) if isinstance(error, dict))
+            if event.payload.get("failure_category") == "artifact_error" or (event.event_type == "artifact_failed" and not isinstance(event.payload.get("artifact"), dict)):
+                session_errors.append({"phase": event.phase, "reason": "session_evidence_failed"})
+        step_errors = {}
+        explained_partial = False
+        recorded_failed_refs = set()
+        for index, step in enumerate(bundle.steps):
+            errors = list(step.evidence_errors)
+            explained_partial |= bool(errors)
+            for error in errors:
+                if isinstance(error.get("artifact_id"), str):
+                    recorded_failed_refs.add((index, error["artifact_id"]))
+            if not errors and step.failure_category == "artifact_error":
+                errors.append({"step_id": step.step_id, "reason": "artifact_error", "message": step.error_message})
+            if step.step_execution_id is not None or step.status not in {"skipped", "incomplete"}:
+                missing_captures = _missing_captures(step)
+                errors.extend(missing_captures)
+                explained_partial |= bool(missing_captures)
+            if errors:
+                step_errors[index] = errors
+        for ref in bundle.artifacts:
+            if ref.availability == "available" or (ref.availability == "not_applicable" and ref.unavailable_reason):
+                continue
+            explained_partial |= ref.availability not in {"available", "not_applicable"}
+            index = owner_indices.get(ref.step_execution_id or ref.step_id)
+            if index is not None and (index, ref.artifact_id) in recorded_failed_refs:
+                continue
+            error = {"artifact_id": ref.artifact_id, "phase": ref.phase, "kind": ref.kind, "reason": ref.unavailable_reason or ref.availability}
+            if index is None:
+                session_errors.append(error)
+            else:
+                step_errors.setdefault(index, []).append({"step_id": bundle.steps[index].step_id, **error})
+
+        journal_clean = (
+            bundle.completeness in {"complete", "partial"}
+            and not bundle.warnings
+            and not any(step.status in {"pending", "running"} or step.metadata.get("recovered_incomplete") for step in bundle.steps)
+        )
+        recovered_indices: set[int] = set()
+        if metadata.mode == "explore" and outcome == "success" and journal_clean and not session_errors:
+            recovered_indices = _recovered_attempts(bundle.steps, owner_indices)
+        recovery_is_complete = bool(step_errors) and step_errors.keys() <= recovered_indices and (bundle.completeness == "complete" or (bundle.completeness == "partial" and explained_partial))
+        evidence_errors = [*session_errors, *(error for errors in step_errors.values() for error in errors)] if not recovery_is_complete else []
+        capture_failed = bool(evidence_errors)
+        evidence_failed = capture_failed or (bundle.completeness in {"partial", "unavailable"} and not recovery_is_complete)
+        evidence_warnings = list(bundle.warnings)
+        if recovery_is_complete:
+            for index, errors in step_errors.items():
+                reason = next((error.get("message") or error.get("reason") for error in errors if error.get("message") or error.get("reason")), "capture_failed")
+                evidence_warnings.append(f"Recovered intermediate step {bundle.steps[index].step_id} had capture failure ({reason}); final verified steps have complete evidence.")
+        evidence = {
+            "status": "partial" if evidence_failed else "complete" if step_values else "not_applicable",
+            "errors": evidence_errors,
+            "warnings": evidence_warnings,
+        }
+        if not evidence_failed and recovered_indices:
+            evidence["recovered_step_execution_ids"] = [step.step_execution_id for index, step in enumerate(bundle.steps) if index in recovered_indices]
+        evidence = RunLifecycleService.safe_value(evidence, secret_values)
+        # A search evidence gap or an unverified visual assertion must not
+        # hide a recorded capture failure that would otherwise block success.
+        downgraded_capture_error = capture_failed and outcome == "inconclusive" and (unverified_assertion or (preserve_evidence_error and not counts["incomplete"]))
+        if evidence_failed and (outcome == "success" or downgraded_capture_error or (metadata.mode == "strict" and capture_failed and outcome == "failed")):
             outcome = "error"
+            summary = "Execution could not be confirmed because required evidence is missing or unavailable."
+        elif outcome == "error" and status != "error":
+            summary = "Execution failed before it could be completed."
+        elif outcome == "cancelled" and status != "cancelled":
+            summary = "Execution cancelled."
         if outcome not in {"success", "failed", "inconclusive", "cancelled", "error"}:
             outcome = "inconclusive"
         if metadata.mode == "explore" and outcome == "success":
@@ -570,6 +729,69 @@ class RunLifecycleService:
             os.fsync(stream.fileno())
 
 
+def _recovered_attempts(steps: list[RunnerStepResult], owner_indices: dict[str, int]) -> set[int]:
+    # A later independent call to the same capability is not a retry.
+    identities = Counter((step.source_step_id, step.invocation_path, step.attempt_index) for step in steps)
+    effective: dict[tuple[str, tuple[str, ...]], RunnerStepResult] = {}
+    recovered = set()
+    for index in range(len(steps) - 1, -1, -1):
+        step = steps[index]
+        if not step.source_step_id or not step.invocation_path:
+            continue
+        key = (step.source_step_id, step.invocation_path)
+        retry = effective.setdefault(key, step)
+        if (
+            step.status == "failed"
+            and step.action_status not in {"cancelled", "incomplete"}
+            and step.step_execution_id == step.step_id
+            and step.step_execution_id in owner_indices
+            and identities[(*key, step.attempt_index)] == 1
+            and retry.attempt_index > step.attempt_index
+            and identities[(*key, retry.attempt_index)] == 1
+            and retry.step_execution_id == retry.step_id
+            and retry.step_execution_id in owner_indices
+            and step.action_name
+            and retry.action_name == step.action_name
+            and retry.status == "passed"
+            and retry.action_status in {None, "passed"}
+            and any(phase.phase == "invoke" and phase.status == "passed" for phase in retry.phase_reports)
+            and all(phase.status == "passed" for phase in retry.phase_reports)
+        ):
+            recovered.add(index)
+    return recovered
+
+
+def _missing_captures(step: RunnerStepResult) -> list[dict[str, object]]:
+    policy = step.metadata.get("evidence_policy") or {}
+    required = [item for item in (step.metadata.get("required_evidence") or []) if isinstance(item, dict) and "phase" in item and "kind" in item]
+    for phase, enabled in (("prepare", policy.get("capture_before")), ("finalize", policy.get("capture_after"))):
+        if enabled:
+            required.extend({"phase": phase, "kind": kind} for kind in policy.get("artifact_kinds", []))
+    entered_invoke = any(item.phase in {"invoke", "settle", "finalize"} for item in step.phase_reports)
+    prepare_phases = [item for item in step.phase_reports if item.phase == "prepare"]
+    prepare_aborted = not entered_invoke and any(item.status != "passed" for item in prepare_phases)
+    prepare_pre_capture_aborted = (
+        prepare_aborted
+        and (step.failure_category == "configuration_error" or any(item.failure_category == "configuration_error" for item in prepare_phases))
+        and not step.evidence_errors
+        and not any(ref.availability == "failed" for item in prepare_phases for ref in item.artifact_refs)
+    )
+    return [
+        {"step_id": step.step_id, "phase": item["phase"], "kind": item["kind"], "reason": "required_capture_missing"}
+        for item in required
+        if not (item["phase"] == "finalize" and prepare_aborted)
+        and not (item["phase"] == "prepare" and prepare_pre_capture_aborted)
+        and not any(
+            (ref.step_execution_id or ref.step_id) == (step.step_execution_id or step.step_id)
+            and (ref.kind == item["kind"] or ref.metadata.get("requested_kind") == item["kind"] or ref.metadata.get("requested_artifact_kind") == item["kind"])
+            and (ref.availability == "available" or (ref.availability == "not_applicable" and ref.unavailable_reason))
+            for phase in step.phase_reports
+            if phase.phase == item["phase"]
+            for ref in phase.artifact_refs
+        )
+    ]
+
+
 def _process_start(pid: int) -> str | None:
     import subprocess
     import sys
@@ -599,12 +821,12 @@ def _process_start(pid: int) -> str | None:
 
 
 def _safe_text(text: str, secrets_to_remove: tuple[str, ...] = ()) -> str:
-    for value in sorted((item for item in secrets_to_remove if item), key=len, reverse=True):
-        text = text.replace(value, "[REDACTED]")
-    text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s,;]+", "[REDACTED_AUTH]", text)
-    text = re.sub(r"(?im)((?:authorization|cookie|password|passwd|api[_-]?key|client[_-]?secret|secret|(?:access_|refresh_|id_)?token)[\"']?\s*[:=]\s*)[^\r\n]+", r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)([?&](?:token|access_token|api[_-]?key|secret|password|signature|sig|authorization)=)[^&#\s\"']*", r"\1[REDACTED]", text)
-    return _safe_urls(text)
+    return RuntimeSecretStore.redact_text(
+        text,
+        secrets_to_remove,
+        replacement="[REDACTED]",
+        auth_replacement="[REDACTED_AUTH]",
+    )
 
 
 def _safe_source_text(text: str, secret_values: tuple[str, ...] = ()) -> str:
@@ -658,71 +880,22 @@ def _safe_source_text(text: str, secret_values: tuple[str, ...] = ()) -> str:
     return _safe_urls(text)
 
 
-def _safe_urls(text):
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-    def replace(match):
-        raw = match.group(0)
-        try:
-            parsed = urlsplit(raw)
-            query = parse_qsl(parsed.query, keep_blank_values=True)
-            if "@" not in parsed.netloc and not any(_credential_key(key) or key.casefold() in {"signature", "sig"} for key, _ in query):
-                return raw
-            safe_query = urlencode([(key, "[REDACTED]" if _credential_key(key) or key.casefold() in {"signature", "sig"} else value) for key, value in query])
-            return urlunsplit((parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, safe_query, parsed.fragment))
-        except ValueError:
-            return "[REDACTED_URL]"
-
-    return re.sub(r"https?://[^\s<>\"']+", replace, text, flags=re.I)
+def _safe_urls(text: str) -> str:
+    return RuntimeSecretStore.sanitize_urls(text)
 
 
-def _credential_key(key):
-    from urllib.parse import unquote
-
-    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", unquote(str(key)).strip()).lower().replace("-", "_")
-    return normalized in {
-        "password",
-        "passwd",
-        "pwd",
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "client_secret",
-        "secret",
-        "authorization",
-        "proxy_authorization",
-        "cookie",
-        "set_cookie",
-        "private_values",
-        "credentials",
-    }
+def _credential_key(key: object) -> bool:
+    return RuntimeSecretStore.is_credential_key(key)
 
 
-def _safe_structure(value, secret_values=(), depth=0):
-    if depth > 20:
-        return "[REDACTED: nesting limit]"
-    if isinstance(value, dict):
-        return {key: "[REDACTED]" if _credential_key(key) else _safe_structure(item, secret_values, depth + 1) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_safe_structure(item, secret_values, depth + 1) for item in value]
-    if not isinstance(value, str):
-        return value
-    for secret in sorted((item for item in secret_values if item), key=len, reverse=True):
-        value = value.replace(secret, "[REDACTED]")
-    if value.strip().startswith(("{", "[", '"')):
-        try:
-            decoded = json.loads(value)
-        except ValueError:
-            decoded = None
-        if isinstance(decoded, (dict, list, str)) and decoded != value:
-            safe = _safe_structure(decoded, secret_values, depth + 1)
-            if safe != decoded:
-                return json.dumps(safe, ensure_ascii=False)
-    value = re.sub(r"(?im)((?:proxy[-_]authorization|authorization|set[-_]cookie|cookie)\s*[:=]\s*)[^\r\n]+", r"\1[REDACTED]", value)
-    return _safe_text(value, secret_values)
+def _safe_structure(value: object, secret_values: tuple[str, ...] = (), depth: int = 0) -> object:
+    return RuntimeSecretStore.redact_structure(
+        value,
+        secret_values,
+        replacement="[REDACTED]",
+        auth_replacement="[REDACTED_AUTH]",
+        depth=depth,
+    )
 
 
 def _contained_destination(root: Path, destination: Path) -> None:

@@ -23,7 +23,7 @@ def discovery(monkeypatch):
         calls.append(api_key)
         return (DeepSeekModel(id="deepseek-flash", name="deepseek-flash"), DeepSeekModel(id="deepseek-v4-pro", name="deepseek-v4-pro"))
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_deepseek_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._deepseek.list_deepseek_models", discover)
     return calls
 
 
@@ -37,7 +37,7 @@ def test_deepseek_http_and_cli_share_saved_configuration(tmp_path, monkeypatch, 
 
     status, saved = server.handle_put("/api/control-plane/config/deepseek", {"apiKey": "candidate-key", "modelName": "deepseek-flash"})
     assert status == 200
-    assert saved["provider"] == {"type": "deepseek", "apiKey": "candidate-key", "modelName": "deepseek-flash"}
+    assert saved["provider"] == {"type": "deepseek", "authMode": "api_key", "apiKey": "candidate-key", "modelName": "deepseek-flash"}
 
     result = CliRunner().invoke(main, ["--output", "json", "--non-interactive", "providers", "configure", "deepseek", "--model", "deepseek-v4-pro", "--api-key", "cli-key"])
     assert result.exit_code == 0, result.output
@@ -47,7 +47,7 @@ def test_deepseek_http_and_cli_share_saved_configuration(tmp_path, monkeypatch, 
 
 
 def test_deepseek_application_revalidates_exact_model_membership(tmp_path, monkeypatch):
-    monkeypatch.setattr("fsq_agent.application.providers._discover_deepseek_models", lambda **kwargs: (DeepSeekModel(id="deepseek-flash", name="deepseek-flash"),))
+    monkeypatch.setattr("fsq_agent.providers._deepseek.list_deepseek_models", lambda **kwargs: (DeepSeekModel(id="deepseek-flash", name="deepseek-flash"),))
     with pytest.raises(ApplicationError) as caught:
         configure_deepseek(model="deepseek-v4-pro", api_key="candidate-key", user_config_root=tmp_path)
     assert caught.value.details == {"provider": "deepseek", "reason": "model_not_offered"}
@@ -62,7 +62,7 @@ def test_deepseek_errors_preserve_previous_provider_and_hide_details(tmp_path, m
     def fail(**kwargs):
         raise ConfigurationError("secret raw detail", context={"provider": "deepseek", "reason": reason})
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_deepseek_models", fail)
+    monkeypatch.setattr("fsq_agent.providers._deepseek.list_deepseek_models", fail)
     save_openai_provider(model="gpt-5", api_key="old-key", user_config_root=tmp_path)
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     actual, body = server.handle_put("/api/control-plane/config/deepseek", {"apiKey": "secret", "modelName": "deepseek-flash"})
@@ -135,7 +135,7 @@ def test_deepseek_failed_transaction_preserves_previous_provider(tmp_path, monke
 def test_deepseek_cli_status_uses_saved_configuration_without_discovery(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     save_deepseek_provider(model="deepseek-flash", api_key="hidden-key", user_config_root=tmp_path / ".fsq")
-    monkeypatch.setattr("fsq_agent.application.providers._discover_deepseek_models", lambda **kwargs: pytest.fail("Status must not discover models"))
+    monkeypatch.setattr("fsq_agent.providers._deepseek.list_deepseek_models", lambda **kwargs: pytest.fail("Status must not discover models"))
     result = CliRunner().invoke(main, ["--output", "json", "providers", "status"])
     assert result.exit_code == 0, result.output
     record = json.loads(result.output)

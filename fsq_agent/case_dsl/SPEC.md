@@ -12,9 +12,9 @@ The package must not import Core, Capabilities, Execution, Application, adapters
 
 ## Public Interface
 
-`__init__.py` exports `FSQ_CASE_SUFFIX`, `FsqCaseLoader`, `FsqCaseValidator`, `FsqCaseSerializer`, `FsqExecutableStepAdapter`, and `is_fsq_case_file`. The legacy `fsq` package forwards these exact objects and preserves existing private module identity where repository callers observe it.
+`__init__.py` exports `FSQ_CASE_SUFFIX`, `FsqCaseLoader`, `FsqCaseValidator`, `FsqCaseSerializer`, `FsqExecutableStepAdapter`, `check_case_hygiene`, and `is_fsq_case_file`. The legacy `fsq` package forwards these exact objects and preserves existing private module identity where repository callers observe it.
 
-`FsqCaseLoader` accepts file paths and in-memory YAML with a diagnostic source path through `load_case` and `load_text`. `FsqCaseValidator.validate(case)` validates a parsed Case against its supplied registry snapshot without persistence or execution. `FsqCaseSerializer.normalize(case)` returns a canonical Case without mutating the input; `serialize(case)` validates and returns canonical UTF-8 bytes. Serializer and step adapter share command validation and parameter normalization rather than maintaining separate rules.
+`FsqCaseLoader` accepts file paths and in-memory YAML with a diagnostic source path through `load_case` and `load_text`. `FsqCaseValidator.validate(case)` validates a parsed Case against its supplied registry snapshot without persistence or execution. `FsqCaseSerializer.normalize(case)` returns a canonical Case without mutating the input; `serialize(case)` validates and returns canonical UTF-8 bytes. Serializer and step adapter share command validation and parameter normalization rather than maintaining separate rules. `check_case_hygiene(case)` inspects a parsed Case statically (zero LLM, zero I/O) and returns deterministic non-blocking warning strings with stable `case.hygiene.*` codes for recording-detour smells: `case.hygiene.multiple_launches` (at least two `launchApp` commands or any `killApp` command), `case.hygiene.recovery_target_hint` (command `target` or `reason` matching `(?i)(accidental|workaround|fallback|retry|oops)`), `case.hygiene.precision_anchor` (a locator `anchor` with `x` or `y` strictly `< 0.1` or `> 0.9`), `case.hygiene.timestamped_arg` (`extra_args` entry containing a `20\d{6}` date/timestamp token), and `case.hygiene.excessive_scrolls` (at least three consecutive same-direction `scrollOn` commands).
 
 ## Internal Structure
 
@@ -22,13 +22,14 @@ The package must not import Core, Capabilities, Execution, Application, adapters
 - `_step_adapter.py`: registry-backed command resolution, parameter validation, and executable-step conversion.
 - `_validation.py`: shared static Case and command validation and model-backed parameter normalization.
 - `_serializer.py`: deterministic Case document construction and YAML byte serialization.
+- `_hygiene.py`: deterministic static Case hygiene heuristics returning non-blocking `case.hygiene.*` warnings.
 
 ## Python Architecture
 
 - Architecture level: Level 2 Simple Package.
-- Public API: loader, validator, serializer, step adapter, suffix, and filename predicate.
-- Internal modules: `_loader.py`, `_validation.py`, `_serializer.py`, and `_step_adapter.py`.
-- Domain boundaries: deterministic Case syntax, validation, and normalization only.
+- Public API: loader, validator, serializer, step adapter, hygiene checker, suffix, and filename predicate.
+- Internal modules: `_loader.py`, `_validation.py`, `_serializer.py`, `_step_adapter.py`, and `_hygiene.py`.
+- Domain boundaries: deterministic Case syntax, validation, normalization, and non-blocking static hygiene warnings only.
 - Boundary models: shared values come from `models`.
 - Dependency direction: depends only on public Models contracts.
 - Rationale: parsing and normalization are focused stateless behavior.
@@ -54,9 +55,11 @@ Diagnostics identify source path, zero-based command index or metadata field pat
 
 Validation covers the selected document's schema, metadata, hook syntax, active platform command/replay support, parameter models, and timeout fields. It does not inspect live UI, load Workspace configuration, check credentials, resolve `runCase` files, inspect `runShell` scripts, or determine runtime readiness. Referenced-file existence, recursion, containment, and config-level hooks remain Execution preflight responsibilities.
 
+Windows `locator.title_re` is accepted in `fsq.ai-test/v1` through the registered capability parameter models. Static validation and step conversion use the same model rules, and canonical formatting and serialization preserve the exact pattern string without attempting control lookup.
+
 ## Verification Scope
 
-Verification proves deterministic bytes, reload/serialize idempotence, model-aware null/default behavior, preservation of ordered hooks and steps, timeout and runtime-secret semantics, shared generation/formatting behavior, safe validation failures, and no execution or input mutation during static operations.
+Verification proves deterministic bytes, reload/serialize idempotence, model-aware null/default behavior, preservation of ordered hooks and steps, timeout and runtime-secret semantics, shared generation/formatting behavior, safe validation failures, deterministic `case.hygiene.*` warning detection and non-mutation, and no execution or input mutation during static operations.
 
 ## Current Invariants
 

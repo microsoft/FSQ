@@ -2,10 +2,9 @@
 
 ## Direction
 
-A light, minimal developer workspace: neutral surfaces, graphite typography,
-compact controls, and restrained indigo emphasis. Hierarchy comes from alignment,
-spacing, and fine borders. The interface supports repeated test operation,
-reading source, and comparing evidence. Every page belongs to the same workspace.
+A light developer workbench: neutral surfaces, graphite typography, compact
+controls, and restrained indigo emphasis. One shell supports repeated test
+operation, reading Case source, and comparing persisted evidence.
 
 The module [SPEC](./SPEC.md) owns supported behavior and layout constraints.
 This document provides component recipes within that contract.
@@ -59,59 +58,43 @@ than non-interactive panel dividers.
 - Use 4 / 8 / 12 / 16 / 20 / 24 / 28 / 32px spacing. Labels sit close to their
   fields; separate workflow regions with more space than rows inside a region.
 - Controls use 6–8px corners and ordinary panels 10–12px. Small status chips may
-  use 4–6px corners. Selected-Action screenshot edges and the full-bleed browser stay square.
+  use 4–6px corners. Original screenshot edges remain unaltered.
 
 ## Component recipes
 
 ### Shell and navigation
 
-Use a pale sidebar, bundled FSQ light SVG logo, aligned icons, and a white context
-bar. A selected item has a soft indigo fill, darker indigo text, and a vertical
-edge cue. Workspace names elide with safe platform metadata on the following
-line. Order the primary pages Home, Test Runner, Runs, then the Workspaces group. Keep one Settings entry at the bottom, using the existing Provider page. Runs stays Coming soon. Workspaces only expands/collapses; it never navigates or clears state. Current Workspace uses a checkmark and accessible description, while only the current page uses page-current styling. The shell owns the mobile drawer.
+Use a pale sidebar, bundled FSQ light SVG and aligned icon/label rows. The order
+is **Create / Run**, **Cases**, **Runs**, and bottom **Settings**. Only the active
+page has `aria-current="page"`; a soft indigo fill and vertical edge identify
+it visually. A fresh launch opens Create / Run. The same shell owns the narrow
+drawer and keyboard focus restoration.
 
-### Home (overview feature)
+### Create / Run
 
-The start page has a centered 1120px maximum content area. Before selection, show
-one Workspace chooser/create region. After selection, show a compact identity bar
-with Change Workspace and Configure Workspace; reveal the chooser on demand.
-Place two equally weighted task regions side by side: Record new case from a goal,
-and Browse Cases for existing YAML. Buttons stay content-sized. Keep the safe global
-Provider summary in a compact lower region. Stack these regions on narrow screens.
-No fixed three-step onboarding list or fabricated Case/Run history is shown.
+Place the composer beside environment checks, with the Start action and its
+first blocking reason together. Unselected or unchecked conditions are not
+failures. As soon as Start is pending, show the activity/evidence workbench,
+with actual status and no fabricated action rows or captures. Keep the
+activity/Case-step column narrower than the Screen/UI Tree/Logs/Case YAML
+panel; only Screen uses the grid. Desktop panes scroll independently below
+the context and action bars. Terminal actions include Save Case, Replay Case,
+Open report, and New test when applicable.
 
-### Workspace
+### Cases and Runs
 
-One identity area shows name, full path, platform labels and visible Record new
-case. Files and Configuration share the same content tabs directly underneath.
-Files uses a 260px desktop tree with 32px rows, shared Lucide file/folder icons,
-and independent content scrolling. One file header contains the breadcrumb,
-readonly metadata and eligible Replay Case action together. Metadata does not
-vanish for Cases. Markdown has Preview/Code tabs; YAML has its source viewer
-without extra Code or YAML toolbars. Configuration shares the Workspace identity,
-then uses platform tabs and the existing private-detail edit workflow.
-
-### Test Runner (devices feature)
-
-Preparation uses a wide composer beside environment checks. Workspace/platform/
-target selection sits in the page, not in the global title bar. Explore/Strict
-Replay use descriptive radio-mode cards. Start and its first blocking explanation
-sit together at the composer edge. Unselected conditions are neutral Not checked,
-not red failures. There is no empty live-evidence workbench before a run exists.
-
-During execution and terminal review, selectors collapse into a run context bar.
-It displays the frozen Workspace/platform/target, backend status and available
-Cancel or Save yaml/New run actions. The activity/Case-step column sits beside a
-larger Screen/UI Tree/Logs panel, with independent desktop scrolling. Only Screen
-uses the grid. Original selected screenshot edges, replay sizing, logs, source
-preservation and Action selection behavior remain unchanged.
+Cases groups the current project's Cases by platform and module. Keep replay
+selection, progress, and retry controls separate from the YAML preview.
+Runs starts with the persisted history list; it needs no Workspace selection.
+When inspecting a Run, show the result above timeline and evidence, preserve
+original image edges, and keep artifact/export errors local to their region.
 
 ### Settings (config feature) and dialogs
 
-Use the same type hierarchy and field treatments as Workspace. Provider details
-are aligned label/value rows. Dialogs have an opaque white surface, modest shadow,
-clear heading, body, and action group. Secrets remain masked by default, and
-visibility controls remain native, named, and keyboard operable.
+Settings shares the global type hierarchy and control tiers. Provider details
+are aligned label/value rows. Dialogs use an opaque white surface, restrained
+shadow, and a labelled action group. Secrets are masked by default; visibility
+controls remain native, named, and keyboard operable.
 
 ## Interaction and responsive behavior
 
@@ -120,11 +103,10 @@ Keyboard focus has a visible 2px indigo outline. Reduced motion disables transit
 and spinner animation. Loading and errors preserve input context and explain the
 available next action. Busy and disabled controls retain recognizable geometry.
 
-Desktop panels contain long content and scrolling. The existing shell drawer
-breakpoint and Workspace tree stacking at 820px remain authoritative. Narrow forms
-stack fields and action groups; wrapped status labels never collide with controls.
-Review desktop and narrow screenshots, keyboard navigation, long content, and the
-browser console whenever shared styles change.
+Desktop panels contain long content and independent scrolling. Narrow pages
+stack the workbench, controls and status labels without clipping. Verify the
+shell, dialog focus, responsive evidence and browser errors on desktop and
+narrow viewports.
 
 
 ## Shared controls
@@ -135,10 +117,9 @@ browser console whenever shared styles change.
 - Button variants: primary, secondary, quiet and destructive. One group emphasizes
   its principal action. Status chips have no button hover affordance.
 - ContentTabs owns roving keyboard focus and underline selection; feature owners
-  retain selected state, eligibility and transitions. Reuse it for Workspace,
-  platform, Markdown and evidence views.
-- Fields keep visible labels, optional/required guidance and local errors. Native
-  selects retain platform/target semantics; Case choices keep their directory tree.
+  retain state and eligibility. Use it for evidence and Preview/Code views.
+- Fields keep visible labels, optional/required guidance, and local errors.
+  Native selects retain platform/target semantics.
 - Disabled Start always has a nearby reason. Retry never starts execution. Secret
   controls keep show/hide names, masking and cleanup. Focus returns to a connected
   initiating control after cancellation.
@@ -147,6 +128,6 @@ browser console whenever shared styles change.
 
 Typography roles and line heights come from tokens.css: page 24/32, dialog 20/28, section 18/26, subsection 16/24, body 14/21, label 13/20 and metadata 12/18. Weights are 400 for values, 500 for controls and 600 for headings. Browser-default heading and legend margins are reset.
 
-The supplied FSQ light SVG is bundled locally without altering its artwork. Workspace platform indicators have their own wrapped row below identity; Record new case occupies a separate action column. Target headings are subordinate to Platform configuration. Full revision identifiers live inside Configuration details rather than dominating the summary.
-
-Create, add, edit and Provider fields share control geometry and 6px label gaps, 16px field gaps and 24px section spacing. Add/edit stay left-aligned with Configuration content at a 640px maximum measure. Target sections stack vertically. Environment rows retain masked values and aligned visibility/delete controls. Dialogs use 12px corners and 24px padding (16px on narrow screens) with bounded scrolling.
+The bundled FSQ light SVG retains its original artwork. Forms use 6px label gaps,
+16px field gaps, and 24px section spacing. Dialogs have 12px corners, 24px
+padding (16px on narrow screens), and bounded scrolling.

@@ -87,7 +87,7 @@ button:disabled, select:disabled, textarea:disabled { cursor: not-allowed; opaci
 .content-tabs { display:flex; align-items:stretch; gap:20px; border-bottom:1px solid var(--cp-border); min-width:0; overflow-x:auto; }
 .content-tabs > button { display:inline-flex; align-items:center; gap:7px; min-height:40px; padding:9px 2px; border:0; border-bottom:2px solid transparent; border-radius:0; background:transparent; color:var(--cp-muted); font-size:var(--cp-type-label); font-weight:var(--cp-weight-control); white-space:nowrap;  line-height: var(--cp-leading-label); }
 .content-tabs > button[aria-selected="true"] { border-bottom-color:var(--cp-accent); background:transparent; color:var(--cp-accent-hover); font-weight:600; }
-@media(pointer:coarse) { .button,.cp-icon-button,.config-icon-button,.content-tabs > button { min-height:44px; } .cp-icon-button,.config-icon-button { min-width:44px; } input,select,textarea { font-size:16px; } }
+@media(pointer:coarse) { .button,.config-icon-button,.content-tabs > button { min-height:44px; } .config-icon-button { min-width:44px; } input,select,textarea { font-size:16px; } }
 
 /* Shared application typography; Markdown keeps its document hierarchy. */
 :where(h1, h2, h3, h4, legend, p) { margin: 0; }
@@ -95,19 +95,15 @@ button:disabled, select:disabled, textarea:disabled { cursor: not-allowed; opaci
 :where(h2, legend) { font-size: var(--cp-type-section); line-height: var(--cp-leading-section); font-weight: var(--cp-weight-heading); }
 :where(h3, h4) { font-size: var(--cp-type-subsection); line-height: var(--cp-leading-subsection); font-weight: var(--cp-weight-heading); }
 :where(input, select, textarea) { line-height: var(--cp-leading-body); }
-:is(.cp-form-grid, .cp-env-row, .config-field, .cp-platform-select, .cp-platform-draft-tools) :is(input, select),
-.toolbar-select select { min-width: 0; min-height: var(--cp-control-height); padding: 8px 10px; border: 1px solid var(--cp-border-strong); border-radius: var(--cp-radius); background: var(--cp-surface); font-size: var(--cp-type-body); font-weight: var(--cp-weight-body);  line-height: var(--cp-leading-body); }
-:is(.cp-form-grid, .cp-env-row, .config-field) input[readonly] { background: var(--cp-surface-soft); color: var(--cp-muted); }
-:is(.cp-form-grid, .cp-env-row, .config-field) input:focus-visible, :is(.cp-form-grid, .config-field, .cp-platform-select) select:focus-visible { border-color: var(--cp-focus); outline: 2px solid var(--cp-focus); outline-offset: 2px; }
-.cp-form-grid label > span, .cp-env-row label > span:first-child, .config-field > label, .config-field > span:first-child, .cp-platform-select, .cp-platform-draft-tools label { font-size: var(--cp-type-label); line-height: var(--cp-leading-label); font-weight: var(--cp-weight-control); }
-.cp-form-grid label > span, .cp-env-row label > span:first-child { margin-bottom: var(--cp-field-gap); }
+.config-field :is(input, select) { min-width: 0; min-height: var(--cp-control-height); padding: 8px 10px; border: 1px solid var(--cp-border-strong); border-radius: var(--cp-radius); background: var(--cp-surface); font-size: var(--cp-type-body); font-weight: var(--cp-weight-body); line-height: var(--cp-leading-body); }
+.config-field input[readonly] { background: var(--cp-surface-soft); color: var(--cp-muted); }
+.config-field :is(input, select):focus-visible { border-color: var(--cp-focus); outline: 2px solid var(--cp-focus); outline-offset: 2px; }
+.config-field > label, .config-field > span:first-child { font-size: var(--cp-type-label); line-height: var(--cp-leading-label); font-weight: var(--cp-weight-control); }
 .config-field { gap: var(--cp-field-gap); }
-@media (pointer: coarse) { :is(.cp-form-grid, .cp-env-row, .config-field, .cp-platform-select, .cp-platform-draft-tools) :is(input, select), .toolbar-select select { min-height: 44px; font-size: 16px; } }
-
-.cp-secret-input input { border-radius: var(--cp-radius) 0 0 var(--cp-radius); }
+@media (pointer: coarse) { .config-field :is(input, select) { min-height: 44px; font-size: 16px; } }
 .config-secret-input input { padding-right: 48px; }
 .config-secret-input .config-icon-button { top: 0; right: 0; width: 40px; height: 40px; }
-:is(.config-form-actions, .config-dialog-actions, .cp-form-actions) { gap: 12px; }
-:is(.config-field small, .field-help, .cp-form-grid label small) { line-height: var(--cp-leading-meta); }
+:is(.config-form-actions, .config-dialog-actions) { gap: 12px; }
+:is(.config-field small, .field-help) { line-height: var(--cp-leading-meta); }
 @media (pointer: coarse) { .config-secret-input input { padding-right: 54px; } .config-secret-input .config-icon-button { width: 44px; height: 44px; } }
 .content-tabs > button { flex: 0 0 auto; }

@@ -2,29 +2,18 @@
 # Licensed under the MIT License.
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
-from fsq_agent.config._paths import resolve_runtime_paths, resolve_workspace_runtime_paths
+from fsq_agent.config._paths import _user_config_root, resolve_runtime_paths
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import refresh_provider_settings
-from fsq_agent.config._workspace import (
-    WEB_CHANNEL_EXECUTABLE_NAMES,
-    _is_macos_app_bundle_or_executable,
-    load_workspace_config,
-)
-from fsq_agent.models import (
-    AndroidWorkspaceTarget,
-    ConfigurationError,
-    MacOSWorkspaceTarget,
-    WebWorkspaceTarget,
-    WindowsWorkspaceTarget,
-    WorkspaceSettings,
-    web_executable_matches_channel,
-)
+from fsq_agent.config._user_secrets import load_user_runtime_secrets
+from fsq_agent.models import PROVIDER_SPECS, ConfigurationError, RuntimeSecretSettings, resolve_provider_auth_mode, web_executable_matches_channel
 
 DEFAULT_CONFIG_PATHS = (Path("config.yaml"), Path("config.yml"))
 _PLATFORM_CONFIG_FILENAMES = {
@@ -32,9 +21,47 @@ _PLATFORM_CONFIG_FILENAMES = {
     "web": "config.web.yaml",
     "windows": "config.windows.yaml",
     "macos": "config.macos.yaml",
+    "ios": "config.ios.yaml",
 }
 
-_MACOS_APPIUM_SERVER_URL_ENV = "FSQ_MACOS_APPIUM_SERVER_URL"
+WEB_CHANNEL_EXECUTABLE_NAMES = {
+    "chromium": {"chromium", "chromium.exe", "chromium-browser"},
+    "chrome": {"chrome", "chrome.exe", "google chrome", "google-chrome", "google-chrome-stable"},
+    "chrome-beta": {"chrome", "chrome.exe", "google chrome beta", "google-chrome-beta"},
+    "chrome-dev": {"chrome", "chrome.exe", "google chrome dev", "google-chrome-unstable"},
+    "chrome-canary": {"chrome", "chrome.exe", "google chrome canary"},
+    "msedge": {"msedge", "msedge.exe", "microsoft edge"},
+    "msedge-beta": {"msedge", "msedge.exe", "microsoft edge beta"},
+    "msedge-dev": {"msedge", "msedge.exe", "microsoft edge dev"},
+    "msedge-canary": {"msedge", "msedge.exe", "microsoft edge canary"},
+}
+
+
+def _is_macos_app_bundle_or_executable(path: Path) -> bool:
+    return (path.is_dir() and path.suffix.casefold() == ".app") or (path.is_file() and (os.name == "nt" or os.access(path, os.X_OK)))
+
+
+def _is_ios_app_bundle_or_ipa(path: Path) -> bool:
+    expanded = path.expanduser()
+    if not expanded.is_absolute() or "." in expanded.parts or ".." in expanded.parts:
+        return False
+    suffix = expanded.suffix.casefold()
+    if suffix not in {".app", ".ipa"}:
+        return False
+    current = Path(expanded.anchor)
+    try:
+        if current.is_symlink():
+            return False
+        for part in expanded.parts[1:]:
+            current /= part
+            if current.is_symlink():
+                return False
+        if suffix == ".app":
+            plist = expanded / "Info.plist"
+            return expanded.is_dir() and not plist.is_symlink() and plist.is_file() and os.access(plist, os.R_OK)
+        return expanded.is_file() and os.access(expanded, os.R_OK)
+    except OSError:
+        return False
 
 
 def _package_config_root() -> Path:
@@ -76,24 +103,67 @@ def _find_default_config() -> Path | None:
     return None
 
 
+def populate_runtime_secrets_from_env(
+    runtime_secrets: RuntimeSecretSettings,
+    *,
+    env: Mapping[str, str] | None = None,
+    user_config_root: str | Path | None = None,
+    include_user_secrets: bool = True,
+) -> None:
+    """Populate allowlisted runtime-secret values with precedence env (default os.environ) > ~/.fsq/secrets.json."""
+    allowed = runtime_secrets.allowed_names
+    if not allowed:
+        runtime_secrets.populate_values({})
+        return
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for name in allowed:
+        value = source_env.get(name)
+        if isinstance(value, str) and value != "":
+            resolved[name] = value
+        else:
+            missing.append(name)
+    if missing and include_user_secrets:
+        stored = load_user_runtime_secrets(user_config_root)
+        for name in missing:
+            value = stored.get(name)
+            if isinstance(value, str) and value != "":
+                resolved[name] = value
+    runtime_secrets.populate_values(resolved)
+
+
 def load_settings(
     path: str | Path | None = None,
     workspace: str | Path | None = None,
     user_config_root: str | Path | None = None,
 ) -> Settings:
+    settings = _load_runtime_settings(path, workspace)
+    refreshed = refresh_provider_settings(settings, user_config_root)
+    if refreshed.runtime_secrets.allowed_env_names:
+        populate_runtime_secrets_from_env(refreshed.runtime_secrets, user_config_root=user_config_root)
+    return refreshed
+
+
+def _load_runtime_settings(path: str | Path | None, workspace: str | Path | None) -> Settings:
     config_path = Path(path) if path is not None else _find_default_config()
     data = _read_yaml(config_path) if config_path else {}
+    package_preset = config_path is not None and _is_package_platform_config(config_path)
+    if package_preset:
+        _reject_preset_runtime_paths(data)
     _reject_obsolete_settings(data)
     try:
         settings = Settings.model_validate(data)
     except ValidationError as exc:
-        raise ConfigurationError("Invalid configuration.", context={"errors": exc.errors()}) from exc
+        raise ConfigurationError(
+            "Invalid configuration.",
+            context={"errors": exc.errors(include_input=False, include_context=False, include_url=False)},
+        ) from exc
     if workspace is not None:
         settings.workspace.root_dir = Path(workspace)
-    settings = refresh_provider_settings(settings, user_config_root)
     base_dir = config_path.parent if config_path is not None else Path.cwd()
     resolve_runtime_paths(settings, base_dir)
-    if config_path is not None and _is_package_platform_config(config_path):
+    if package_preset:
         _bind_package_skill_resources(settings)
     return settings
 
@@ -118,70 +188,30 @@ def load_platform_settings(
     platform: str,
     workspace: str | Path | None = None,
     user_config_root: str | Path | None = None,
+    *,
+    load_provider: bool = True,
+    initialize_missing: bool = True,
 ) -> Settings:
+    """Compose a package preset with optional, independently controlled Provider loading."""
     platform_id = platform.strip().lower()
     preset_path = resolve_platform_config_path(platform_id)
-    settings = load_settings(preset_path, workspace, user_config_root)
+    settings = _load_runtime_settings(preset_path, workspace)
     if settings.harness.platform != platform_id:
         raise ConfigurationError(
             "Platform configuration does not match requested platform.",
             context={"platform": platform_id, "configured_platform": settings.harness.platform},
         )
+    if load_provider:
+        return refresh_provider_settings(settings, user_config_root, initialize_missing=initialize_missing)
+    settings.agent_runtime.user_config_root = _user_config_root(user_config_root)
     return settings
 
 
-def load_workspace_platform_settings(
-    workspace: str | Path,
-    platform: str,
-    user_config_root: str | Path | None = None,
-) -> Settings:
-    platform_id = platform.strip().lower()
-    workspace_config, workspace_root, workspace_config_path = load_workspace_config(workspace, platform_id)
-    preset_path = resolve_platform_config_path(platform_id)
-    preset_data = _read_yaml(preset_path)
-    _reject_obsolete_settings(preset_data)
-    _reject_workspace_owned_preset_settings(preset_data)
-    try:
-        settings = Settings.model_validate(preset_data)
-    except ValidationError as exc:
-        raise ConfigurationError("Invalid platform preset.", context={"errors": exc.errors()}) from exc
-    _bind_package_skill_resources(settings)
-
-    settings.workspace = WorkspaceSettings(root_dir=workspace_root, config_path=workspace_config_path)
-    settings.harness.platform = platform_id
-    target = workspace_config.target
-    if isinstance(target, AndroidWorkspaceTarget):
-        settings.harness.android.app_id = target.app_id
-    elif isinstance(target, WebWorkspaceTarget):
-        settings.harness.web.channel = target.browser_channel
-        settings.harness.web.browser_executable_path = target.browser_executable_path
-    elif isinstance(target, WindowsWorkspaceTarget):
-        settings.harness.windows.app_path = target.app_path
-        settings.harness.windows.window_title_re = target.window_title_re
-        settings.harness.windows.launch_args = _parse_windows_launch_args(target.launch_args) if target.launch_args else []
-    elif isinstance(target, MacOSWorkspaceTarget):
-        settings.harness.macos.bundle_id = target.bundle_id
-        settings.harness.macos.app_path = target.app_path
-
-    settings.runtime_secrets.set_values(workspace_config.env)
-    settings = refresh_provider_settings(settings, user_config_root)
-    resolve_workspace_runtime_paths(settings, workspace_root, preset_path.parent, platform_id)
-    return _apply_operator_environment(settings, platform_id)
-
-
-def _apply_operator_environment(settings: Settings, platform_id: str) -> Settings:
-    if platform_id == "macos":
-        operator_url = os.environ.get(_MACOS_APPIUM_SERVER_URL_ENV)
-        if operator_url and operator_url.strip():
-            settings.harness.macos.appium_server_url = operator_url.strip()
-    return settings
-
-
-def _reject_workspace_owned_preset_settings(data: dict[str, Any]) -> None:
+def _reject_preset_runtime_paths(data: dict[str, Any]) -> None:
     for key in ("workspace", "cases", "output", "runtime_secrets"):
         if key in data:
             raise ConfigurationError(
-                "Platform preset contains workspace-owned configuration.",
+                "Platform preset contains run-specific configuration.",
                 context={"config_key": key},
             )
 
@@ -217,64 +247,6 @@ def _reject_obsolete_settings(data: dict[str, Any]) -> None:
             )
 
 
-def _parse_windows_launch_args(value: str) -> list[str]:
-    try:
-        return _split_windows_command_line(value)
-    except ValueError as exc:
-        raise ConfigurationError(
-            "Windows workspace launch arguments could not be parsed.",
-            context={"config_key": "target.launch_args", "error": str(exc)},
-        ) from exc
-
-
-def _split_windows_command_line(value: str) -> list[str]:
-    args: list[str] = []
-    arg: list[str] = []
-    in_quotes = False
-    token_started = False
-    index = 0
-    length = len(value)
-    while index < length:
-        char = value[index]
-        if char.isspace() and not in_quotes:
-            if token_started:
-                args.append("".join(arg))
-                arg = []
-                token_started = False
-            index += 1
-            continue
-        if char == "\\":
-            slash_start = index
-            while index < length and value[index] == "\\":
-                index += 1
-            slash_count = index - slash_start
-            if index < length and value[index] == '"':
-                arg.extend("\\" * (slash_count // 2))
-                if slash_count % 2:
-                    arg.append('"')
-                else:
-                    in_quotes = not in_quotes
-                token_started = True
-                index += 1
-                continue
-            arg.extend("\\" * slash_count)
-            token_started = True
-            continue
-        if char == '"':
-            in_quotes = not in_quotes
-            token_started = True
-            index += 1
-            continue
-        arg.append(char)
-        token_started = True
-        index += 1
-    if in_quotes:
-        raise ValueError("No closing quotation")
-    if token_started:
-        args.append("".join(arg))
-    return args
-
-
 def validate_provider_settings(settings: Settings) -> None:
     _validate_model_provider_settings(settings)
 
@@ -285,31 +257,38 @@ def validate_runtime_settings(settings: Settings) -> None:
 
 
 def validate_strict_core_settings(settings: Settings, requires_ai_assertion: bool = False) -> None:
+    _ = requires_ai_assertion
     _validate_harness_settings(settings)
-    if requires_ai_assertion:
-        validate_provider_settings(settings)
 
 
 def _validate_model_provider_settings(settings: Settings) -> None:
-    if settings.agent_runtime.provider is None:
+    provider = settings.agent_runtime.provider
+    if provider is None:
         raise ConfigurationError("Model Provider is not configured. Add a Provider in Control Plane Config.")
-    if settings.agent_runtime.provider not in SUPPORTED_LLM_PROVIDERS:
+    if provider not in PROVIDER_SPECS:
         raise ConfigurationError(
             "Model provider is unsupported.",
-            context={"provider": settings.agent_runtime.provider, "supported": list(SUPPORTED_LLM_PROVIDERS)},
+            context={"provider": provider, "supported": list(SUPPORTED_LLM_PROVIDERS)},
         )
+    try:
+        auth_mode = resolve_provider_auth_mode(provider, settings.agent_runtime.auth_mode)
+    except ValueError:
+        raise ConfigurationError(
+            "Model provider authentication mode is invalid.",
+            context={"provider": provider, "reason": "invalid_candidate"},
+        ) from None
     if not settings.agent_runtime.model.strip():
         raise ConfigurationError(
             "Model deployment name is required.",
-            context={"provider": settings.agent_runtime.provider},
+            context={"provider": provider},
         )
-    if settings.agent_runtime.provider == "azure_openai" and not settings.agent_runtime.base_url.endswith("/openai/v1/"):
+    if provider == "azure_openai" and not settings.agent_runtime.base_url.endswith("/openai/v1/"):
         raise ConfigurationError(
             "Azure OpenAI base URL must use the /openai/v1/ form.",
             context={"base_url": settings.agent_runtime.base_url},
         )
     api_key = settings.agent_runtime.api_key
-    if settings.agent_runtime.provider == "deepseek":
+    if provider == "deepseek":
         from ._user_provider import _deepseek_key
 
         if settings.agent_runtime.base_url != "https://api.deepseek.com/":
@@ -318,7 +297,7 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _deepseek_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("DeepSeek endpoint or API key is invalid.", context={"provider": "deepseek", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "google_gemini":
+    if provider == "google_gemini":
         from ._user_provider import _gemini_key
 
         if settings.agent_runtime.base_url != "https://generativelanguage.googleapis.com/v1beta/":
@@ -327,12 +306,12 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _gemini_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("Google Gemini endpoint or API key is invalid.", context={"provider": "google_gemini", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "openai":
+    if provider == "openai":
         if settings.agent_runtime.base_url != "https://api.openai.com/v1/":
             raise ConfigurationError("OpenAI requires the official API endpoint.", context={"provider": "openai", "reason": "invalid_candidate"})
         if not api_key.strip() or api_key.strip().lower().startswith("replace-with"):
             raise ConfigurationError("OpenAI API key is missing or contains a placeholder.", context={"provider": "openai", "reason": "invalid_candidate"})
-    if settings.agent_runtime.provider == "kimi":
+    if provider == "kimi":
         from ._user_provider import _gemini_key
 
         if settings.agent_runtime.provider_region not in {"cn", "global"}:
@@ -343,10 +322,12 @@ def _validate_model_provider_settings(settings: Settings) -> None:
             _gemini_key(api_key)
         except (ValueError, TypeError):
             raise ConfigurationError("Kimi API key is invalid.", context={"provider": "kimi", "reason": "invalid_candidate"}) from None
-    if settings.agent_runtime.provider == "azure_openai" and not api_key:
-        raise ConfigurationError("Azure OpenAI API key is not configured.")
-    if settings.agent_runtime.provider == "azure_openai" and api_key and api_key.lower().startswith("replace-with"):
-        raise ConfigurationError("Azure OpenAI API key still contains a placeholder value.")
+    if provider == "azure_openai":
+        if auth_mode == "api_key":
+            if not api_key:
+                raise ConfigurationError("Azure OpenAI API key is not configured.")
+            if api_key.lower().startswith("replace-with"):
+                raise ConfigurationError("Azure OpenAI API key still contains a placeholder value.")
 
 
 def _validate_harness_settings(settings: Settings) -> None:
@@ -362,17 +343,20 @@ def _validate_harness_settings(settings: Settings) -> None:
     if settings.harness.platform == "macos":
         _validate_macos_harness_settings(settings)
         return
+    if settings.harness.platform == "ios":
+        _validate_ios_harness_settings(settings)
+        return
     raise ConfigurationError(
         "Unsupported harness platform.",
-        context={"platform": settings.harness.platform, "supported": ["android", "web", "windows", "macos"]},
+        context={"platform": settings.harness.platform, "supported": ["android", "web", "windows", "macos", "ios"]},
     )
 
 
 def _validate_android_harness_settings(settings: Settings) -> None:
-    if settings.harness.android.backend != "uiautomator2":
+    if settings.harness.android.backend != "appium_connect_agent":
         raise ConfigurationError(
             "Unsupported Android harness backend.",
-            context={"backend": settings.harness.android.backend, "supported": ["uiautomator2"]},
+            context={"backend": settings.harness.android.backend, "supported": ["appium_connect_agent"]},
         )
 
 
@@ -445,15 +429,10 @@ def _validate_windows_harness_settings(settings: Settings) -> None:
 
 
 def _validate_macos_harness_settings(settings: Settings) -> None:
-    if settings.harness.macos.backend != "appium_mac2":
+    if settings.harness.macos.backend != "appium_connect_agent":
         raise ConfigurationError(
             "Unsupported macOS harness backend.",
-            context={"backend": settings.harness.macos.backend, "supported": ["appium_mac2"]},
-        )
-    if not settings.harness.macos.appium_server_url:
-        raise ConfigurationError(
-            "macOS Appium server URL is not configured in harness.macos.appium_server_url.",
-            context={"config_key": "harness.macos.appium_server_url"},
+            context={"backend": settings.harness.macos.backend, "supported": ["appium_connect_agent"]},
         )
     app_path = settings.harness.macos.app_path
     bundle_id = settings.harness.macos.bundle_id
@@ -472,5 +451,32 @@ def _validate_macos_harness_settings(settings: Settings) -> None:
     if not _is_macos_app_bundle_or_executable(app_path):
         raise ConfigurationError(
             "Configured macOS app path must point to an application bundle or executable.",
+            context={"config_key": "target.app_path", "path": str(app_path)},
+        )
+
+
+def _validate_ios_harness_settings(settings: Settings) -> None:
+    if settings.harness.ios.backend != "appium_connect_agent":
+        raise ConfigurationError(
+            "Unsupported iOS harness backend.",
+            context={"backend": settings.harness.ios.backend, "supported": ["appium_connect_agent"]},
+        )
+    app_path = settings.harness.ios.app_path
+    bundle_id = settings.harness.ios.bundle_id
+    if app_path is None and bundle_id is None:
+        raise ConfigurationError(
+            "iOS app identity is not configured.",
+            context={"config_keys": ["target.bundle_id", "target.app_path"]},
+        )
+    if app_path is None:
+        return
+    if not app_path.expanduser().exists():
+        raise ConfigurationError(
+            "Configured iOS app path does not exist.",
+            context={"config_key": "target.app_path", "path": str(app_path)},
+        )
+    if not _is_ios_app_bundle_or_ipa(app_path):
+        raise ConfigurationError(
+            "Configured iOS app path must point to an absolute non-symlink .app bundle (with Info.plist) or .ipa archive.",
             context={"config_key": "target.app_path", "path": str(app_path)},
         )

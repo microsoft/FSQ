@@ -207,7 +207,7 @@ def test_kimi_save_round_trip_and_session_use_typed_profile(tmp_path: Path, monk
     session.complete_sync(ModelRequest(input="check"))
 
     assert saved.provider is not None
-    assert saved.provider.model_dump() == {"type": "kimi", "region": "cn", "model": "kimi-k3"}
+    assert saved.provider.model_dump() == {"type": "kimi", "auth_mode": "api_key", "region": "cn", "model": "kimi-k3"}
     assert loaded.provider == saved.provider
     assert loaded.api_key == "candidate-key"
     assert settings.agent_runtime.provider == "kimi"
@@ -310,7 +310,7 @@ def test_kimi_control_plane_discovery_save_and_readback(tmp_path: Path, monkeypa
         calls.append((region, api_key))
         return (KimiModel(id="kimi-k3", name="kimi-k3"),)
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_kimi_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._kimi.list_kimi_models", discover)
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path, static_path=tmp_path / "static"))
 
     status, models = server.handle_post("/api/control-plane/config/kimi/models", {"region": "global", "apiKey": "candidate-key"})
@@ -327,7 +327,7 @@ def test_kimi_control_plane_discovery_save_and_readback(tmp_path: Path, monkeypa
         == current
         == {
             "configured": True,
-            "provider": {"type": "kimi", "region": "global", "modelName": "kimi-k3", "apiKey": "candidate-key"},
+            "provider": {"type": "kimi", "authMode": "api_key", "region": "global", "modelName": "kimi-k3", "apiKey": "candidate-key"},
         }
     )
     assert calls == [("global", "candidate-key"), ("global", "candidate-key")]
@@ -346,7 +346,7 @@ def test_kimi_control_plane_discovery_save_and_readback(tmp_path: Path, monkeypa
 )
 def test_kimi_control_plane_rejects_invalid_discovery_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: dict[str, object]) -> None:
     calls: list[object] = []
-    monkeypatch.setattr("fsq_agent.application.providers._discover_kimi_models", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr("fsq_agent.providers._kimi.list_kimi_models", lambda **kwargs: calls.append(kwargs))
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
 
     status, _error = server.handle_post("/api/control-plane/config/kimi/models", body)
@@ -358,7 +358,7 @@ def test_kimi_control_plane_rejects_invalid_discovery_body(tmp_path: Path, monke
 def test_kimi_cli_non_interactive_requires_and_persists_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(
-        "fsq_agent.application.providers._discover_kimi_models",
+        "fsq_agent.providers._kimi.list_kimi_models",
         lambda **kwargs: (KimiModel(id="kimi-k3", name="kimi-k3"),),
     )
 
@@ -385,14 +385,14 @@ def test_kimi_cli_non_interactive_requires_and_persists_region(tmp_path: Path, m
     assert payload["result"]["region"] == "global"
     saved = load_user_provider_config(tmp_path / ".fsq")
     assert saved.provider is not None
-    assert saved.provider.model_dump() == {"type": "kimi", "region": "global", "model": "kimi-k3"}
+    assert saved.provider.model_dump() == {"type": "kimi", "auth_mode": "api_key", "region": "global", "model": "kimi-k3"}
     assert "cli-secret" not in result.output
 
 
 def test_kimi_cli_human_requires_explicit_region_and_one_model_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(
-        "fsq_agent.application.providers._discover_kimi_models",
+        "fsq_agent.providers._kimi.list_kimi_models",
         lambda **kwargs: (KimiModel(id="kimi-k3", name="kimi-k3"),),
     )
 
@@ -404,7 +404,7 @@ def test_kimi_cli_human_requires_explicit_region_and_one_model_selection(tmp_pat
     assert "cli-secret" not in result.output
     saved = load_user_provider_config(tmp_path / ".fsq")
     assert saved.provider is not None
-    assert saved.provider.model_dump() == {"type": "kimi", "region": "global", "model": "kimi-k3"}
+    assert saved.provider.model_dump() == {"type": "kimi", "auth_mode": "api_key", "region": "global", "model": "kimi-k3"}
 
 
 @pytest.mark.parametrize(

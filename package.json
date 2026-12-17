@@ -8,7 +8,9 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:website": "vite --config vite.website.config.js",
     "build": "vite build && node scripts/distribute-frontend-build.mjs",
+    "build:website": "vite build --config vite.website.config.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
@@ -28,7 +30,7 @@
     "@vitejs/plugin-react": "6.0.5",
     "jsdom": "27.2.0",
     "typescript": "5.9.3",
-    "vite": "8.1.5",
-    "vitest": "4.1.11"
+    "vite": "8.3.4",
+    "vitest": "4.1.12"
   }
 }

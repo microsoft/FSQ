@@ -30,7 +30,7 @@ def test_model_provider_connection(
 ) -> ProviderConnectionTestResult:
     settings = refresh_provider_settings(Settings(), user_config_root)
     validate_provider_settings(settings)
-    session = build_model_provider_session(settings)
+    session = build_model_provider_session(settings, allow_refresh=False)
     started_at = perf_counter()
     try:
         response = session.complete_sync(ModelRequest(input=CONNECTION_TEST_PROMPT, reasoning_effort="low"))
@@ -56,13 +56,13 @@ def _require_output_text(response: ModelResult) -> None:
 
 def _connection_error(exc: Exception) -> ConfigurationError:
     status_code = exc.status_code if isinstance(exc, EngineError) else None
-    if status_code in {401, 403}:
+    if status_code in {401, 403} or (isinstance(exc, EngineError) and exc.category == "authentication"):
         message = "Provider authentication failed. Check the saved credentials."
     elif status_code == 404:
         message = "The saved model or deployment was not found."
     elif status_code == 429:
         message = "The provider rate limit was reached. Try again later."
-    elif isinstance(status_code, int) and status_code >= 500:
+    elif (isinstance(status_code, int) and status_code >= 500) or (isinstance(exc, EngineError) and exc.category == "unavailable"):
         message = "The provider is temporarily unavailable. Try again later."
     elif isinstance(exc, TimeoutError) or (isinstance(exc, EngineError) and exc.category == "timeout"):
         message = "The provider connection test timed out."

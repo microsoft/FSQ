@@ -49,21 +49,22 @@ def test_configuration_error_is_normalized_without_traceback() -> None:
     ("category", "expected_exit"),
     [
         (ApplicationErrorCategory.REQUEST_VALIDATION, 2),
-        (ApplicationErrorCategory.WORKSPACE_CONFIGURATION, 3),
         (ApplicationErrorCategory.CONFIGURATION, 3),
         (ApplicationErrorCategory.UNAVAILABLE, 4),
         (ApplicationErrorCategory.INTERNAL, 5),
     ],
 )
-def test_machine_error_category_maps_to_exit_code(monkeypatch, category, expected_exit) -> None:
+def test_machine_error_category_maps_to_exit_code(monkeypatch, tmp_path, category, expected_exit) -> None:
     code = ApplicationErrorCode.INTERNAL_ERROR
     if category == ApplicationErrorCategory.UNAVAILABLE:
         code = ApplicationErrorCode.PROVIDER_UNAVAILABLE
     monkeypatch.setattr(
-        "fsq_agent.adapters.cli._main.test_case",
-        lambda _request: (_ for _ in ()).throw(ApplicationError(code=code, category=category, message="failure")),
+        "fsq_agent.adapters.cli._main.replay_quick_test_suite",
+        lambda _request, **kwargs: (_ for _ in ()).throw(ApplicationError(code=code, category=category, message="failure")),
     )
-    result = CliRunner().invoke(main, ["--output", "json", "case", "test", "--platform", "web", "case.fsq.yaml"])
+    source = tmp_path / "case.fsq.yaml"
+    source.write_text("schemaVersion: fsq.ai-test/v1\nname: Fixture\nplatform: web\n", encoding="utf-8")
+    result = CliRunner().invoke(main, ["--output", "json", "case", "test", "--platform", "web", str(source)])
     assert result.exit_code == expected_exit
     record = json.loads(result.output)
     assert record["type"] == "error"
@@ -102,9 +103,9 @@ def test_jsonl_command_without_progress_emits_one_terminal_result(monkeypatch, t
             status="ready",
             configured=True,
             provider="azure_openai",
+            auth_mode="api_key",
             model="gpt-5",
-            authenticated=True,
-            message="Ready.",
+            message="Model Provider is configured.",
         ),
     )
     result = CliRunner().invoke(main, ["--output", "jsonl", "providers", "status"])

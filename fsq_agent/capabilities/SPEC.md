@@ -22,7 +22,7 @@ Current `__init__.py` exports via `__all__`:
 - `platform_driver_capability`: Factory that binds a platform/backend/catalog and returns a decorator for catalog-backed driver-backed PlatformTool declarations.
 - `discover_capability_definitions(target: object, *, metadata: dict[str, object] | None = None) -> list[CapabilityDefinition]`: Inspect a decorated class or instance without invoking methods and return serializable capability definitions.
 
-The neutral decorator API accepts canonical name, executor kind (`common` or `driver`), owner, parameter model, description, platform, backend, step kind, optional post-action delay override, sensitivity flag, replay policy, safe metadata, and optional catalog/action name inputs. It does not accept a duplicate alias list for primary authored replay command names and does not accept a per-capability SDK schema strictness flag. Default screenshot and UI snapshot capture is not declared through decorators or catalogs; it is a core runner policy derived from live `driver` executor metadata and step kind. `post_action_delay_seconds=None` means inherit the configured family default; `0` explicitly disables runner-owned post-action delay for that capability; positive values override the configured default. CommonTool declarations use `capability(...)` directly. Android, Web, Windows, and macOS platform driver actions must be declared through catalog-backed `platform_driver_capability` helpers rather than standalone compatibility helper decorators.
+The neutral decorator API accepts canonical name, executor kind (`common` or `driver`), owner, parameter model, description, platform, backend, step kind, optional post-action delay override, sensitivity flag, replay policy, safe metadata, and optional catalog/action name inputs. It does not accept a duplicate alias list for primary authored replay command names and does not accept a per-capability SDK schema strictness flag. Default screenshot capture is not declared through decorators or catalogs; it is a core runner policy derived from live `driver` executor metadata and step kind. `post_action_delay_seconds=None` means inherit the configured default for that capability's executor and step kind (`0.0` for CommonTools and for `observation`/`assertion`/`diagnostic`/`teardown` PlatformTools; `execution.post_action_delay_seconds.platform` for driver `action`/`setup` steps); `0` explicitly disables runner-owned post-action delay for that capability; positive values override the configured default. CommonTool declarations use `capability(...)` directly. Android, Web, Windows, and macOS platform driver actions must be declared through catalog-backed `platform_driver_capability` helpers rather than standalone compatibility helper decorators.
 
 ## Platform Declaration Blocks
 
@@ -34,7 +34,8 @@ Shared declaration rules:
 
 Android declaration block:
 
-- Android uiautomator2 driver methods use catalog-backed `platform_driver_capability` entries with Android replay aliases and parameter models.
+- Android `appium_connect_agent` driver methods use catalog-backed `platform_driver_capability` entries with Android replay aliases and parameter models.
+- Android `double_tap_on` is a driver-backed `action` capability with `AndroidDoubleTapOnParams` and authored replay alias `doubleTapOn`. It resolves through the active platform's catalog, independently of the equivalent iOS alias.
 - Android platform-level non-driver behavior must not introduce a live `harness` executor kind; new recordable platform behavior should be represented as a driver-backed PlatformTool or a CommonTool after SPEC review.
 
 Web declaration block:
@@ -44,9 +45,15 @@ Web declaration block:
 
 macOS declaration block:
 
-- macOS Appium Mac2 driver methods use catalog-backed `platform_driver_capability` entries with macOS desktop replay aliases and parameter models, including lifecycle actions `launchApp`/`killApp`, desktop interactions such as `clickOn`, `doubleClickOn`, `rightClickOn`, `typeText`, `pressKey`, `hoverOn`, and `dragTo`, observations such as `takeScreenshot` and `uiSnapshot`, and assertions such as `assertVisible`, `assertElementsOrder`, and `assertWithAI`.
+- macOS `appium_connect_agent` driver methods use catalog-backed `platform_driver_capability` entries with macOS desktop replay aliases and parameter models, including lifecycle actions `launchApp`/`killApp`, desktop interactions `clickOn`, `doubleClickOn`, `rightClickOn`, `typeText`, `pressKey`, `hoverOn`, `scrollOn`, and `dragTo`, observations `takeScreenshot`, `uiSnapshot`, `inspectElement`, and `inspectWithAI`, and assertions `assertVisible`, `assertNotVisible`, `assert`, `assertElementsOrder`, and `assertWithAI`.
 - macOS reuses the existing neutral decorators, catalog validation, discovery, replay metadata, step-kind metadata, and backend metadata contracts. It must not introduce a macOS-only decorator, direct MCP schema importer, runtime Appium discovery path, default evidence metadata, or live `harness` executor kind in `capabilities`.
 - macOS catalog entries are declaration-time validation inputs only. Registry/bootstrap code chooses whether macOS entries are active based on `harness.platform == "macos"`.
+
+iOS declaration block:
+
+- iOS `appium_connect_agent` driver methods use catalog-backed `platform_driver_capability` entries with iOS mobile replay aliases and parameter models, including lifecycle actions `launchApp`/`stopApp`, mobile touch and gesture actions `tapOn`, `tapAt`, `longPressOn`, `doubleTapOn`, `swipe`, and `scrollTo`, text/key/system actions `inputText`, `clearText`, `pressKey`, `hideKeyboard`, and `handleAlert`, observations `takeScreenshot`, `uiSnapshot`, `inspectElement`, and `inspectWithAI`, and assertions `assertState`, `assertVisible`, `assertNotVisible`, and `assertWithAI`.
+- iOS reuses the existing neutral decorators, catalog validation, discovery, replay metadata, step-kind metadata, and backend metadata contracts without introducing an iOS-only decorator, MCP schema importer, runtime Appium discovery path, default evidence metadata, or live `harness` executor kind.
+- iOS catalog entries are declaration-time validation inputs only. Registry/bootstrap code chooses whether iOS entries are active based on `harness.platform == "ios"`.
 
 ## Internal Structure
 

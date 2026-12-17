@@ -1,38 +1,24 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
-from fsq_agent.application import ApplicationError, DoctorRequest, diagnose_workspace
-from fsq_agent.config import load_workspace_platform_settings
-from fsq_agent.models import PlatformPrerequisiteCheck, PlatformRuntimeCheck, WorkspacePlatformStatus, WorkspaceRegistryEntry, WorkspaceStatus
-
-
-def _platform(platform: str, root: Path, status: str = "available") -> WorkspacePlatformStatus:
-    return WorkspacePlatformStatus(
-        platform=platform,
-        config_path=root / ".fsq" / "config" / f"config.{platform}.yaml",
-        status=status,
-        message="available" if status == "available" else "damaged",
-        action=None if status == "available" else f"Repair config.{platform}.yaml manually.",
-    )
+from fsq_agent.application import ApplicationError, DoctorRequest, diagnose_host, diagnose_platform_settings
+from fsq_agent.models import ConfigurationError, PlatformPrerequisiteCheck, PlatformRuntimeCheck
+from fsq_agent.providers import ProviderReadiness
 
 
 def _settings(platform: str):
-    return SimpleNamespace(harness=SimpleNamespace(platform=platform))
+    return SimpleNamespace(harness=SimpleNamespace(platform=platform, web=SimpleNamespace(browser_executable_path=Path("fixture-browser"))))
 
 
-def _base(monkeypatch: pytest.MonkeyPatch, root: Path, platforms: list[WorkspacePlatformStatus]) -> None:
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", lambda: [WorkspaceRegistryEntry(name="checkout", root_path=root)])
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.inspect_registered_workspace",
-        lambda _name, **_kwargs: WorkspaceStatus(name="checkout", root_path=root, status="partial", message="checked", platforms=platforms),
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.load_workspace_platform_settings", lambda _root, platform: _settings(platform))
+def _base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fsq_agent.application.doctor.load_platform_settings", lambda platform, **_kwargs: _settings(platform))
+    monkeypatch.setattr("fsq_agent.application.doctor._default_host_platforms", lambda: ("android", "web", "macos"))
     monkeypatch.setattr("fsq_agent.application.doctor.validate_strict_core_settings", lambda _settings: None)
     monkeypatch.setattr("fsq_agent.application.doctor.CapabilityDefinitionFactory.platform_definitions", lambda *_args, **_kwargs: [])
     monkeypatch.setattr("fsq_agent.application.doctor.CommonPlatformTools.capability_definitions", list)
@@ -43,29 +29,48 @@ def _base(monkeypatch: pytest.MonkeyPatch, root: Path, platforms: list[Workspace
     )
     monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_target_configuration", lambda *_args: (True, "ready", ""))
     monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_target_availability", lambda *_args: (True, "ready", ""))
-    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites", lambda *_args: ())
-    monkeypatch.setattr("fsq_agent.application.doctor.check_provider_readiness", lambda _settings: (True, "ready", ""))
+    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(
+        "fsq_agent.application.doctor.check_provider_readiness",
+        lambda _settings: ProviderReadiness(
+            ready=True,
+            code="provider_configured",
+            message="ready",
+            action="",
+        ),
+    )
     monkeypatch.setattr("fsq_agent.application.doctor.check_case_suggestion_readiness", lambda _settings: (True, "ready", ""))
 
 
-def test_doctor_reports_configured_platforms_in_canonical_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("macos", tmp_path), _platform("android", tmp_path), _platform("web", tmp_path)])
-
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
-
-    assert result.status == "ready"
+def test_doctor_reports_host_platforms_in_canonical_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch)
+    result = diagnose_host(DoctorRequest())
     assert [item.platform for item in result.platforms] == ["android", "web", "macos"]
-    assert all(item.commands.case_test.status == "ready" for item in result.platforms)
+    assert all(item.checks.runtime.status == "ready" for item in result.platforms)
+    assert result.platforms[0].commands.case_test.status == "pending"
+    assert result.platforms[2].commands.case_create.status == "pending"
+
+
+def test_configured_diagnosis_keeps_original_serialized_shape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch)
+    platform = diagnose_platform_settings(_settings("web"))
+    assert platform.commands.case_create.status == "ready"
+    assert set(platform.model_dump(mode="json")) == {"platform", "target_id", "status", "prerequisites", "checks", "commands"}
 
 
 def test_provider_failure_keeps_case_test_ready_and_ai_commands_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("web", tmp_path)])
+    _base(monkeypatch)
     monkeypatch.setattr(
         "fsq_agent.application.doctor.check_provider_readiness",
-        lambda _settings: (False, "Provider unavailable.", "Configure Provider."),
+        lambda _settings: ProviderReadiness(
+            ready=False,
+            code="provider_invalid_configuration",
+            message="Provider unavailable.",
+            action="Configure Provider.",
+        ),
     )
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="web"))
 
     platform = result.platforms[0]
     assert result.status == "partial"
@@ -76,41 +81,47 @@ def test_provider_failure_keeps_case_test_ready_and_ai_commands_unavailable(tmp_
 
 
 def test_doctor_projects_macos_prerequisites_and_collects_actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("macos", tmp_path)])
+    _base(monkeypatch)
     monkeypatch.setattr(
         "fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites",
-        lambda *_args: (
+        lambda *_args, **_kwargs: (
             PlatformPrerequisiteCheck(identifier="xcode_installation", status="unavailable", message="Full Xcode is unavailable.", action="Install full Xcode from the Mac App Store."),
-            PlatformPrerequisiteCheck(identifier="appium_cli", status="unavailable", message="Appium CLI is unavailable.", action="Install Appium CLI with npm."),
+            PlatformPrerequisiteCheck(
+                identifier="appium_connect_runtime",
+                status="unavailable",
+                message="Managed Appium runtime is uninitialized.",
+                action="Initialize the managed Appium runtime.",
+            ),
         ),
     )
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="macos"))
 
-    assert [item.identifier for item in result.platforms[0].prerequisites] == ["xcode_installation", "appium_cli"]
-    assert result.actions[:2] == ("Install full Xcode from the Mac App Store.", "Install Appium CLI with npm.")
+    assert [item.identifier for item in result.platforms[0].prerequisites] == ["xcode_installation", "appium_connect_runtime"]
+    assert "Install full Xcode from the Mac App Store." in result.actions
+    assert "Initialize the managed Appium runtime." in result.actions
 
 
 def test_doctor_reuses_one_prerequisite_snapshot_for_target_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("macos", tmp_path)])
+    _base(monkeypatch)
     calls = []
-    facts = (PlatformPrerequisiteCheck(identifier="appium_endpoint", status="ready", message="ready"),)
+    facts = (PlatformPrerequisiteCheck(identifier="appium_connect_runtime", status="ready", message="ready"),)
     monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites", lambda *_args: calls.append("prerequisites") or facts)
     monkeypatch.setattr(
         "fsq_agent.application.doctor.PlatformRuntimeService.check_target_availability",
         lambda _self, _settings, supplied: calls.append(supplied) or (True, "ready", ""),
     )
 
-    diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    diagnose_platform_settings(_settings("macos"))
 
     assert calls == ["prerequisites", facts]
 
 
 def test_doctor_isolates_prerequisite_diagnostic_exception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("macos", tmp_path)])
-    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites", lambda *_args: (_ for _ in ()).throw(RuntimeError("secret detail")))
+    _base(monkeypatch)
+    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_prerequisites", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("secret detail")))
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="macos"))
 
     prerequisite = result.platforms[0].prerequisites[0]
     assert prerequisite.identifier == "prerequisite_diagnostics"
@@ -118,73 +129,30 @@ def test_doctor_isolates_prerequisite_diagnostic_exception(tmp_path: Path, monke
     assert "secret detail" not in result.model_dump_json()
 
 
-def test_doctor_loads_persisted_workspace_target_instead_of_preset_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    browser = tmp_path / "Google Chrome" / "chrome"
-    browser.parent.mkdir()
-    browser.write_text("", encoding="utf-8")
-    browser.chmod(0o755)
-    config_dir = tmp_path / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.web.yaml").write_text(
-        "\n".join(
-            (
-                "version: 2",
-                "name: checkout",
-                f"root_path: {tmp_path}",
-                "platform: web",
-                "target:",
-                "  browser_channel: chrome",
-                f"  browser_executable_path: {browser}",
-                "env: {}",
-            )
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", lambda: [WorkspaceRegistryEntry(name="checkout", root_path=tmp_path)])
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.inspect_registered_workspace",
-        lambda _name, **_kwargs: WorkspaceStatus(name="checkout", root_path=tmp_path, status="available", message="checked", platforms=[_platform("web", tmp_path)]),
-    )
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.load_workspace_platform_settings",
-        lambda root, platform: load_workspace_platform_settings(root, platform, tmp_path / "user-config"),
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check", lambda _self, platform: PlatformRuntimeCheck(platform=platform, status="ready", ready=True, message="ready"))
-    monkeypatch.setattr(
-        "fsq_agent.application.doctor.PlatformRuntimeService.check_target_configuration", lambda _self, settings: (settings.harness.web.browser_executable_path == browser, "checked", "repair")
-    )
-    monkeypatch.setattr("fsq_agent.application.doctor.PlatformRuntimeService.check_target_availability", lambda *_args: (True, "ready", ""))
-    monkeypatch.setattr("fsq_agent.application.doctor.validate_strict_core_settings", lambda _settings: None)
-    monkeypatch.setattr("fsq_agent.application.doctor.CapabilityDefinitionFactory.platform_definitions", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr("fsq_agent.application.doctor.CommonPlatformTools.capability_definitions", list)
-    monkeypatch.setattr("fsq_agent.application.doctor.check_provider_readiness", lambda _settings: (False, "unconfigured", "configure"))
-    monkeypatch.setattr("fsq_agent.application.doctor.check_case_suggestion_readiness", lambda _settings: (False, "unconfigured", "configure"))
-    monkeypatch.setattr("fsq_agent.application.doctor.check_dynamic_agent_readiness", lambda _settings: (False, "unconfigured", "configure"))
-
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
-
-    assert result.platforms[0].checks.target_configuration.status == "ready"
-    assert result.platforms[0].commands.case_test.status == "ready"
-
-
 def test_damaged_platform_does_not_abort_other_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("android", tmp_path, "unavailable"), _platform("web", tmp_path)])
+    _base(monkeypatch)
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    def load(platform, **kwargs):
+        if platform == "android":
+            raise ConfigurationError("private malformed configuration")
+        return _settings(platform)
 
+    monkeypatch.setattr("fsq_agent.application.doctor.load_platform_settings", load)
+    result = diagnose_host(DoctorRequest())
     assert result.status == "partial"
-    assert result.platforms[0].status == "unavailable"
-    assert result.platforms[1].status == "ready"
+    assert result.platforms[0].checks.configuration.status == "error"
+    assert result.platforms[1].checks.runtime.status == "ready"
+    assert "private malformed configuration" not in result.model_dump_json()
 
 
 def test_component_exception_is_safe_and_other_checks_continue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("web", tmp_path)])
+    _base(monkeypatch)
 
     def fail(_settings):
         raise RuntimeError("secret backend detail")
 
     monkeypatch.setattr("fsq_agent.application.doctor.check_provider_readiness", fail)
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="web"))
     payload = result.model_dump_json()
 
     assert result.platforms[0].checks.provider.status == "error"
@@ -193,93 +161,135 @@ def test_component_exception_is_safe_and_other_checks_continue(tmp_path: Path, m
 
 
 def test_target_configuration_failure_is_error_not_external_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("web", tmp_path)])
+    _base(monkeypatch)
     monkeypatch.setattr(
         "fsq_agent.application.doctor.PlatformRuntimeService.check_target_configuration",
         lambda *_args: (False, "Target configuration is invalid.", "Repair Target configuration."),
     )
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="web"))
 
     detail = result.platforms[0].checks.target_configuration
     assert detail.status == "error"
     assert detail.code == "doctor.target_configuration_invalid"
 
 
-def test_doctor_rejects_unregistered_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", list)
+def test_doctor_ignores_legacy_project_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / ".fsq/config/config.android.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text("malformed: [", encoding="utf-8")
+    result = diagnose_host(DoctorRequest(platform="android"))
+    assert "workspace" not in result.model_dump()
+    assert result.platforms[0].checks.configuration.status == "ready"
+    assert result.platforms[0].checks.target_configuration.status == "pending"
+    assert config.read_text(encoding="utf-8") == "malformed: ["
 
+
+def test_doctor_rejects_sandbox_wsb_with_non_windows_platform() -> None:
     with pytest.raises(ApplicationError) as error:
-        diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+        diagnose_host(DoctorRequest(platform="web", sandbox="wsb"))
 
-    assert error.value.code.value == "workspace.not_initialized"
-
-
-def test_doctor_normalizes_unreadable_registry_as_workspace_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail_registry():
-        raise ValueError("unsafe registry detail")
-
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", fail_registry)
-
-    with pytest.raises(ApplicationError) as error:
-        diagnose_workspace(DoctorRequest(current_directory=tmp_path))
-
-    assert error.value.category.value == "workspace_configuration"
-    assert "unsafe registry detail" not in error.value.message
+    assert error.value.category.value == "request_validation"
 
 
 def test_doctor_result_collections_are_immutable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _base(monkeypatch, tmp_path, [_platform("web", tmp_path)])
+    _base(monkeypatch)
 
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path))
+    result = diagnose_host(DoctorRequest(platform="web"))
 
     assert isinstance(result.platforms, tuple)
     assert isinstance(result.actions, tuple)
 
 
-@pytest.mark.parametrize("defect", ["missing_app", "wrong_name", "wrong_root", "malformed_yaml"])
-def test_doctor_distinguishes_missing_target_from_untrusted_config(tmp_path: Path, monkeypatch, defect: str) -> None:
-    from fsq_agent.config import inspect_registered_workspace
-    from fsq_agent.environments import PlatformRuntimeService
+def test_doctor_warns_when_multiple_distinct_fsq_executables_exist_on_windows_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
 
-    config_dir = tmp_path / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    config_path = config_dir / "config.macos.yaml"
-    document = {
-        "version": 2,
-        "name": "checkout",
-        "root_path": str(tmp_path),
-        "platform": "macos",
-        "target": {"app_path": str(tmp_path / "Deleted.app"), "bundle_id": "com.example.app"},
-        "env": {},
-    }
-    if defect == "wrong_name":
-        document["name"] = "other-workspace"
-    if defect == "wrong_root":
-        document["root_path"] = str(tmp_path / "elsewhere")
-    config_path.write_text("[broken:" if defect == "malformed_yaml" else yaml.safe_dump(document), encoding="utf-8")
-    original = config_path.read_bytes()
-    registry = [WorkspaceRegistryEntry(name="checkout", root_path=tmp_path)]
-    monkeypatch.setattr("fsq_agent.application.doctor.list_workspace_registry", lambda: registry)
-    monkeypatch.setattr("fsq_agent.config._workspace.list_workspace_registry", lambda *_args: registry)
-    monkeypatch.setattr("fsq_agent.config._loader.refresh_provider_settings", lambda settings, *_args: settings)
-    monkeypatch.setattr("fsq_agent.application.doctor.check_provider_readiness", lambda *_args: (False, "unconfigured", "configure"))
-    monkeypatch.setattr("fsq_agent.application.doctor.check_case_suggestion_readiness", lambda *_args: (False, "unconfigured", "configure"))
-    monkeypatch.setattr("fsq_agent.environments._service.platform.system", lambda: "Darwin")
-    monkeypatch.setattr("fsq_agent.environments.providers._macos._active_developer_directory", lambda: None)
-    monkeypatch.setattr("fsq_agent.environments.providers._macos._full_xcode_path", lambda: None)
-    monkeypatch.setattr("fsq_agent.environments.providers._macos.shutil.which", lambda _name: None)
-    monkeypatch.setattr("fsq_agent.environments.providers._macos._endpoint_available", lambda _url: False)
-    monkeypatch.setattr(PlatformRuntimeService, "check", lambda _self, platform: PlatformRuntimeCheck(platform=platform, ready=True, status="ready", message="ready"))
+    uv_bin = tmp_path / "uv-bin"
+    pip_scripts = tmp_path / "python-scripts"
+    uv_bin.mkdir()
+    pip_scripts.mkdir()
+    uv_fsq = uv_bin / "fsq.exe"
+    pip_fsq = pip_scripts / "fsq.EXE"
+    uv_fsq.write_text("uv", encoding="utf-8")
+    pip_fsq.write_text("pip", encoding="utf-8")
 
-    assert inspect_registered_workspace("checkout").platforms[0].status == "unavailable"
-    result = diagnose_workspace(DoctorRequest(current_directory=tmp_path)).platforms[0]
-    if defect == "missing_app":
-        assert result.checks.configuration.status == "ready"
-        assert len(result.prerequisites) == 7
-        assert next(item for item in result.prerequisites if item.identifier == "application_path").status == "unavailable"
-    else:
-        assert result.checks.configuration.status == "error"
-        assert result.prerequisites == ()
-    assert result.commands.case_test.status == "unavailable"
-    assert config_path.read_bytes() == original
+    path_env = f'"{uv_bin}";{pip_scripts};{uv_bin}'
+    warnings = _detect_fsq_path_shadowing_warnings(path_env=path_env, pathext_env=".COM;.EXE;.BAT;.CMD", is_windows=True)
+
+    assert len(warnings) == 1
+    assert f"active={uv_fsq}" in warnings[0]
+    assert f"shadowed={pip_fsq}" in warnings[0]
+    assert "uv tool install fsq-agent" in warnings[0]
+    assert warnings[0].count(str(uv_fsq)) == 1
+
+
+def test_doctor_deduplicates_repeated_path_entries_and_samefile_aliases(tmp_path: Path) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
+
+    uv_bin = tmp_path / "uv-bin"
+    uv_bin.mkdir()
+    uv_fsq = uv_bin / "fsq.exe"
+    uv_fsq.write_text("uv", encoding="utf-8")
+
+    # Repeated entries, case variations, quoted segments, and dot segments resolve to one file.
+    path_env = f'{uv_bin};"{uv_bin}";{uv_bin / "."};{str(uv_bin).upper()}'
+    assert _detect_fsq_path_shadowing_warnings(path_env=path_env, pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+    # Non-PATHEXT sibling file is ignored on Windows.
+    (uv_bin / "fsq.txt").write_text("not executable", encoding="utf-8")
+    assert _detect_fsq_path_shadowing_warnings(path_env=str(uv_bin), pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+    # Hardlink alias in another PATH directory resolves to the same file and must not warn.
+    alias_dir = tmp_path / "alias-bin"
+    alias_dir.mkdir()
+    alias_fsq = alias_dir / "fsq.exe"
+    os.link(uv_fsq, alias_fsq)
+    assert _detect_fsq_path_shadowing_warnings(path_env=f"{uv_bin};{alias_dir}", pathext_env=".EXE;.CMD", is_windows=True) == ()
+
+
+def test_doctor_preserves_posix_empty_path_component_as_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.application.doctor import _detect_fsq_path_shadowing_warnings
+
+    cwd_dir = tmp_path / "cwd"
+    other_dir = tmp_path / "usr-local-bin"
+    cwd_dir.mkdir()
+    other_dir.mkdir()
+    cwd_fsq = cwd_dir / "fsq"
+    other_fsq = other_dir / "fsq"
+    cwd_fsq.write_text("#!/bin/sh\n", encoding="utf-8")
+    other_fsq.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setattr("fsq_agent.application.doctor.os.access", lambda _path, _mode: True)
+    other_rel = Path("..") / "usr-local-bin"
+
+    warnings = _detect_fsq_path_shadowing_warnings(path_env=f":{other_rel}", is_windows=False)
+
+    assert len(warnings) == 1
+    assert "active=fsq;" in warnings[0]
+    assert f"shadowed={other_rel / 'fsq'}" in warnings[0]
+
+
+def test_diagnose_host_surfaces_path_shadowing_warning_without_altering_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _base(monkeypatch)
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_exe = first_dir / "fsq.exe"
+    second_exe = second_dir / "fsq.cmd"
+    first_exe.write_text("first", encoding="utf-8")
+    second_exe.write_text("second", encoding="utf-8")
+
+    monkeypatch.setenv("PATH", f"{first_dir};{second_dir}")
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.setattr("fsq_agent.application.doctor._is_windows_host", lambda: True)
+
+    result = diagnose_host(DoctorRequest(platform="web"))
+
+    assert result.status == "ready"
+    assert len(result.warnings) == 1
+    assert str(first_exe) in result.warnings[0]
+    assert str(second_exe) in result.warnings[0]

@@ -6,19 +6,25 @@ from typing import Protocol, runtime_checkable
 from fsq_agent.core.interfaces._harness import DriverObservationInterface
 from fsq_agent.models import (
     MacOSAssertElementsOrderParams,
+    MacOSAssertNotVisibleParams,
+    MacOSAssertStateParams,
     MacOSAssertVisibleParams,
     MacOSAssertWithAIParams,
     MacOSClickOnParams,
     MacOSDoubleClickOnParams,
     MacOSDragToParams,
     MacOSHoverOnParams,
+    MacOSInspectElementParams,
+    MacOSInspectWithAIParams,
     MacOSKillAppParams,
     MacOSLaunchAppParams,
     MacOSPressKeyParams,
     MacOSRightClickOnParams,
+    MacOSScrollOnParams,
     MacOSTakeScreenshotParams,
     MacOSTypeTextParams,
     MacOSUiSnapshotParams,
+    SampleColorParams,
 )
 
 
@@ -42,16 +48,29 @@ class MacOSDriverInterface(DriverObservationInterface, Protocol):
 
     def hover_on(self, params: MacOSHoverOnParams) -> dict[str, object]: ...
 
+    def scroll_on(self, params: MacOSScrollOnParams) -> dict[str, object]: ...
+
     def drag_to(self, params: MacOSDragToParams) -> dict[str, object]: ...
 
-    def take_screenshot(self, params: MacOSTakeScreenshotParams) -> bytes: ...
+    def take_screenshot(self, params: MacOSTakeScreenshotParams) -> bytes | dict[str, object]: ...
 
     def ui_snapshot(self, params: MacOSUiSnapshotParams) -> dict[str, object]: ...
 
+    def inspect_element(self, params: MacOSInspectElementParams) -> dict[str, object]: ...
+
+    def inspect_with_ai(self, params: MacOSInspectWithAIParams) -> dict[str, object]: ...
+
+    def sample_color(self, params: SampleColorParams) -> dict[str, object]: ...
+
     def assert_visible(self, params: MacOSAssertVisibleParams) -> dict[str, object]: ...
+
+    def assert_not_visible(self, params: MacOSAssertNotVisibleParams) -> dict[str, object]: ...
+
+    def assert_state(self, params: MacOSAssertStateParams) -> dict[str, object]: ...
 
     def assert_elements_order(self, params: MacOSAssertElementsOrderParams) -> dict[str, object]: ...
 
     def assert_with_ai(self, params: MacOSAssertWithAIParams) -> dict[str, object]: ...
-
     def screenshot(self, params: object | None = None) -> bytes: ...
+
+    def capture_visual_screenshot(self, params: object | None = None) -> bytes: ...

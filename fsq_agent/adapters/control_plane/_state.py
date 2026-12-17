@@ -6,8 +6,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import Condition
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from fsq_agent.adapters.cli._windows_sandbox import SandboxRecoveredCandidate
 
 TaskStatus = Literal["preparing", "running", "finalizing", "success", "failed", "inconclusive", "cancelled", "error"]
 _TERMINAL_STATUSES = {"success", "failed", "inconclusive", "cancelled", "error"}
@@ -33,17 +36,18 @@ def _now() -> str:
 @dataclass
 class TaskRecord:
     request_id: str
-    workspace_name: str
     platform: str
-    target_id: str
+    target_id: str | None
     mode: str
     source: dict[str, Any]
+    application: str | None = None
+    error: dict[str, Any] | None = None
     status: TaskStatus = "preparing"
     started_at: str = field(default_factory=_now)
     completed_at: str | None = None
     run_id: str | None = None
     run_dir: Any | None = None
-    cases_dir: Any | None = None
+    sandbox_recording: SandboxRecoveredCandidate | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     active_step: dict[str, Any] | None = None
     result: dict[str, Any] | None = None
@@ -64,14 +68,13 @@ class ControlPlaneState:
         self._current_request_id: str | None = None
         self._tasks: dict[str, TaskRecord] = {}
 
-    def reserve(self, *, workspace_name: str, platform: str, target_id: str, mode: str, source: dict[str, Any]) -> str:
+    def reserve(self, *, platform: str, target_id: str | None, mode: str, source: dict[str, Any]) -> str:
         with self._condition:
             if self._current_request_id is not None:
                 raise BusyError("Another Control Plane task is active.")
             request_id = str(uuid4())
             self._tasks[request_id] = TaskRecord(
                 request_id=request_id,
-                workspace_name=workspace_name,
                 platform=platform,
                 target_id=target_id,
                 mode=mode,
@@ -80,6 +83,13 @@ class ControlPlaneState:
             self._current_request_id = request_id
             self._notify()
             return request_id
+
+    def bind_preparation(self, request_id: str, *, target_id: str, application: str) -> None:
+        with self._condition:
+            task = self._require(request_id)
+            task.target_id = target_id
+            task.application = application
+            self._notify()
 
     def update_source(self, request_id: str, values: dict[str, Any]) -> None:
         with self._condition:
@@ -95,26 +105,19 @@ class ControlPlaneState:
             steps = task.source.get("caseSteps")
             if not isinstance(steps, list):
                 return
-            for step in steps:
+            for index, step in enumerate(steps):
                 if isinstance(step, dict) and (step.get("stepId") == step_id or step.get("sourceStepId") == step_id or (source_index is not None and step.get("index") == source_index)):
+                    updated = {**step, **result}
                     execution_id = result.get("stepExecutionId")
                     if execution_id:
                         attempts = [item for item in step.get("attempts", []) if item.get("stepExecutionId") != execution_id]
                         attempts.append(dict(result))
-                        step["attempts"] = attempts
-                    step.update(result)
+                        updated["attempts"] = attempts
+                    updated_steps = list(steps)
+                    updated_steps[index] = updated
+                    task.source["caseSteps"] = updated_steps
                     self._notify()
                     return
-
-    def abandon_preparation(self, request_id: str) -> None:
-        with self._condition:
-            task = self._require(request_id)
-            if task.status != "preparing":
-                return
-            del self._tasks[request_id]
-            if self._current_request_id == request_id:
-                self._current_request_id = None
-            self._notify()
 
     def transition(self, request_id: str, status: TaskStatus, *, summary: str | None = None) -> None:
         with self._condition:
@@ -139,11 +142,9 @@ class ControlPlaneState:
                 task.run_dir = run_dir
             self._notify()
 
-    def bind_cases_dir(self, request_id: str, cases_dir: Any) -> None:
+    def bind_sandbox_recording(self, request_id: str, recording: SandboxRecoveredCandidate) -> None:
         with self._condition:
-            task = self._require(request_id)
-            task.cases_dir = cases_dir
-            self._notify()
+            self._require(request_id).sandbox_recording = recording
 
     def add_event(self, request_id: str, event: dict[str, Any]) -> None:
         with self._condition:
@@ -186,13 +187,31 @@ class ControlPlaneState:
             task.evidence_available = True
             self._notify()
 
-    def finish(self, request_id: str, *, status: TaskStatus, summary: str, result: dict[str, Any] | None = None, report_available: bool = False) -> None:
+    def finish(self, request_id: str, *, status: TaskStatus, summary: str, result: dict[str, Any] | None = None, report_available: bool = False, error: dict[str, Any] | None = None) -> None:
         with self._condition:
             task = self._require(request_id)
             if task.status in _TERMINAL_STATUSES:
                 return
             task.result = result
+            task.error = dict(error) if error else None
             task.report_available = report_available
+            for kind in ("screenshot", "ui_snapshot"):
+                artifact = getattr(task, kind)
+                if artifact and artifact.pop("liveMedia", None) is not None:
+                    artifact.pop("stagedPath")
+                    try:
+                        persisted = artifact["path"].is_file()
+                    except OSError:
+                        persisted = False
+                    if persisted:
+                        # A request during the handoff may have found neither copy readable.
+                        field = f"{kind}_revision"
+                        revision = getattr(task, field) + 1
+                        setattr(task, field, revision)
+                        artifact["revision"] = revision
+                    else:
+                        setattr(task, kind, None)
+            task.evidence_available = bool(task.screenshot or task.ui_snapshot)
             self._mark_unfinished_strict_steps_incomplete(task)
             task.status = status
             task.summary = summary
@@ -227,14 +246,17 @@ class ControlPlaneState:
     def bootstrap(self) -> dict[str, Any]:
         with self._condition:
             active = self._tasks.get(self._current_request_id or "")
+            platforms = [
+                {"id": "android", "label": "Android"},
+                {"id": "ios", "label": "iOS"},
+                {"id": "web", "label": "Web"},
+                {"id": "windows", "label": "Windows"},
+                {"id": "macos", "label": "macOS"},
+            ]
             return {
                 "apiVersion": "1.0",
-                "platforms": [
-                    {"id": "android", "label": "Android"},
-                    {"id": "web", "label": "Web"},
-                    {"id": "windows", "label": "Windows"},
-                    {"id": "macos", "label": "macOS"},
-                ],
+                "platforms": platforms,
+                "quickTestPlatforms": platforms,
                 "busy": active is not None,
                 "activeTask": self._summary(active) if active else None,
             }
@@ -259,9 +281,18 @@ class ControlPlaneState:
         with self._condition:
             return self._require(request_id).run_dir
 
-    def cases_directory(self, request_id: str):
+    def sandbox_recording(self, request_id: str) -> SandboxRecoveredCandidate | None:
         with self._condition:
-            return self._require(request_id).cases_dir
+            return self._require(request_id).sandbox_recording
+
+    def find_request_id_by_run_id(self, run_id: str) -> str | None:
+        if not isinstance(run_id, str) or not run_id.strip():
+            return None
+        with self._condition:
+            for task in reversed(list(self._tasks.values())):
+                if task.run_id == run_id:
+                    return task.request_id
+        return None
 
     def _snapshot(self, task: TaskRecord, *, after_sequence: int = 0) -> dict[str, Any]:
         events_after = 0 if task.status in _TERMINAL_STATUSES else after_sequence
@@ -274,6 +305,7 @@ class ControlPlaneState:
             "events": [dict(event) for event in task.events if event["sequence"] > events_after],
             "activeStep": dict(task.active_step) if task.active_step else None,
             "result": dict(task.result) if task.result else None,
+            "error": dict(task.error) if task.error else None,
             "suggestedCaseName": (task.result or {}).get("suggestedCaseName"),
             "recordingDraft": (task.result or {}).get("recordingDraft"),
             "summary": task.summary,
@@ -287,8 +319,9 @@ class ControlPlaneState:
     def _summary(self, task: TaskRecord) -> dict[str, Any]:
         return {
             "requestId": task.request_id,
+            "workflow": "quick-test",
+            "application": task.application,
             "runId": task.run_id,
-            "workspaceName": task.workspace_name,
             "platform": task.platform,
             "targetId": task.target_id,
             "mode": task.mode,
@@ -301,10 +334,11 @@ class ControlPlaneState:
         steps = task.source.get("caseSteps")
         if not isinstance(steps, list):
             return
-        for step in steps:
-            if isinstance(step, dict) and not step.get("status"):
-                step["status"] = "incomplete"
-                step["message"] = "No authoritative final result is available for this action."
+        if any(isinstance(step, dict) and not step.get("status") for step in steps):
+            task.source["caseSteps"] = [
+                {**step, "status": "incomplete", "message": "No authoritative final result is available for this action."} if isinstance(step, dict) and not step.get("status") else step
+                for step in steps
+            ]
 
     def _require(self, request_id: str) -> TaskRecord:
         task = self._tasks.get(request_id)

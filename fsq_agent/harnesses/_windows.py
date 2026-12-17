@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import ClassVar
 
@@ -10,8 +11,12 @@ from fsq_agent.core.evidence import ArtifactStore
 from fsq_agent.core.interfaces import AIAssertionEvaluatorProtocol, WindowsDriverInterface
 from fsq_agent.drivers._capabilities import _capability_matches, _discover_driver_capability_definitions, _schema_from_capability_definition, _with_driver_metadata
 from fsq_agent.harnesses._common_tools import CommonPlatformTools
+from fsq_agent.harnesses._host_visual import _capture_host_visual, _HostVisualAssertionCapture, _HostVisualAssertionInvocation
 from fsq_agent.harnesses._resources import OwnedResources
+from fsq_agent.harnesses._visual import _available_scoped_visual_tools, _resolve_scoped_visual_policy
 from fsq_agent.models import (
+    AndroidVisualAssertionPolicy,
+    AssertionBudget,
     CapabilityDefinition,
     ExecutableStep,
     FailureCategory,
@@ -21,12 +26,13 @@ from fsq_agent.models import (
     HarnessFunctionSchema,
     RuntimeSecretSettings,
     StepPhase,
+    WindowsAssertWithAIParams,
     WindowsUiSnapshotParams,
 )
 
 
 class WindowsHarness:
-    _RUNNER_STATUSES: ClassVar[set[str]] = {"passed", "failed", "skipped", "cancelled"}
+    _RUNNER_STATUSES: ClassVar[set[str]] = {"passed", "failed", "skipped", "cancelled", "incomplete"}
     _FAILURE_CATEGORIES: ClassVar[set[str]] = {
         "configuration_error",
         "context_error",
@@ -47,15 +53,31 @@ class WindowsHarness:
         artifact_store: ArtifactStore | None = None,
         ai_assertion_evaluator: AIAssertionEvaluatorProtocol | None = None,
         runtime_secret_settings: RuntimeSecretSettings | None = None,
+        visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None,
+        visual_assertion_budget: AssertionBudget | None = None,
+        visual_assertion_provider_available: bool | None = None,
+        visual_ai_eligible: bool | None = None,
     ) -> None:
         self.driver = driver
         self.artifact_store = artifact_store
         self.ai_assertion_evaluator = ai_assertion_evaluator
+        self.visual_ai_eligible = visual_ai_eligible
+        self._visual_assertion_policy_resolver = visual_assertion_policy_resolver
+        self._visual_assertion_budget = visual_assertion_budget or AssertionBudget()
+        self._visual_assertion_provider_available = visual_assertion_provider_available
+        self._visual_assertion_capture: _HostVisualAssertionCapture | None = None
         self._owned_resources = OwnedResources(driver, ai_assertion_evaluator)
         self.common_tools = CommonPlatformTools(
             platform="windows",
         )
+        configure_snapshot_redaction = getattr(driver, "configure_snapshot_redaction", None)
+        if callable(configure_snapshot_redaction) and runtime_secret_settings is not None:
+            configure_snapshot_redaction(tuple(runtime_secret_settings.private_values().values()))
         self._configure_driver_ai_assertion_tool()
+
+    @property
+    def available_scoped_visual_tools(self) -> tuple[str, ...]:
+        return _available_scoped_visual_tools(self.artifact_store, self.ai_assertion_evaluator, self._visual_assertion_policy_resolver, self._visual_assertion_provider_available)
 
     def capture_scope(self, callback):
         return self.artifact_store.capture_scope(callback) if self.artifact_store is not None else nullcontext()
@@ -76,8 +98,6 @@ class WindowsHarness:
 
     def action_space(self) -> list[HarnessFunctionSchema]:
         definitions = self._capability_definitions()
-        if self.ai_assertion_evaluator is None:
-            definitions = [definition for definition in definitions if definition.name != "assert_with_ai"]
         return [*self.common_tools.common_action_space(), *[self._schema_from_capability(definition) for definition in definitions]]
 
     def before_action(self, step: ExecutableStep, context: HarnessContext) -> None:
@@ -99,6 +119,24 @@ class WindowsHarness:
             if isinstance(params, HarnessActionResult):
                 return params
             driver_method_name = str(capability.metadata.get("driver_method") or capability.name)
+            if capability.name == "assert_with_ai" and "prepared_artifacts" not in step.metadata:
+                capture_context = context.model_copy(
+                    update={
+                        "metadata": {
+                            **context.metadata,
+                            "capture_invocation": {
+                                "run_id": step.metadata.get("run_id") or (self.artifact_store.run_dir.name if self.artifact_store else "unallocated"),
+                                "step_execution_id": step.step_execution_id or step.step_id,
+                                "action_name": capability.name,
+                                "params": step.params,
+                            },
+                        }
+                    }
+                )
+                prepared = self.capture_artifact("screenshot", "assert-with-ai", capture_context, step.step_id, "invoke")
+                step = step.model_copy(
+                    update={"metadata": {**step.metadata, "prepared_artifacts": [prepared.model_dump(mode="json")], "run_id": capture_context.metadata["capture_invocation"]["run_id"]}}
+                )
             driver_method = getattr(self.driver, driver_method_name)
             self._prepare_driver_ai_assertion_tool_invocation(step, context)
             try:
@@ -119,7 +157,7 @@ class WindowsHarness:
         context: HarnessContext,
         action_result: HarnessActionResult | None,
     ) -> None:
-        return None
+        self._visual_assertion_capture = None
 
     def capture_artifact(
         self,
@@ -129,26 +167,99 @@ class WindowsHarness:
         step_id: str,
         phase: StepPhase,
     ) -> HarnessArtifactRef:
+        invocation = context.metadata.get("capture_invocation", {})
+        capability = self._capability_for(invocation.get("action_name", "")) if isinstance(invocation, dict) else None
+        if kind == "screenshot" and capability is not None and capability.name == "assert_with_ai":
+            self._visual_assertion_capture = None
+            check = context.cancellation_check
+            if check is not None:
+                check()
+            run_id = invocation.get("run_id") or (self.artifact_store.run_dir.name if self.artifact_store else "unallocated")
+            execution_id = invocation.get("step_execution_id") or step_id
+            capture_context = context.model_copy(
+                update={"metadata": {**context.metadata, "capture_invocation": {**invocation, "run_id": run_id, "step_id": step_id, "step_execution_id": execution_id}}}
+            )
+            current = _HostVisualAssertionInvocation(
+                run_id=run_id,
+                step_id=step_id,
+                step_execution_id=execution_id,
+                capture_sequence=self.artifact_store.allocate_capture_sequence() if self.artifact_store is not None else 1,
+                params=WindowsAssertWithAIParams.model_validate(invocation["params"]),
+                context=capture_context,
+            )
+            policy = self._frame_policy(current.context, current.capture_sequence)
+            artifact = _capture_host_visual(
+                self.driver.screenshot,
+                self.artifact_store,
+                current,
+                policy,
+                callable(getattr(self.ai_assertion_evaluator, "evaluate", None)),
+                phase,
+                inactive_reason="windows_app_not_launched" if self._app_not_started(current.context) else None,
+            )
+            self._visual_assertion_capture = _HostVisualAssertionCapture(current, policy, artifact)
+            return artifact
         if self.artifact_store is None:
             raise RuntimeError("Artifact capture requires an ArtifactStore.")
+        if kind in {"screenshot", "ui_snapshot"} and self._app_not_started(context):
+            return self._to_harness_artifact_ref(
+                self.artifact_store.write_json(
+                    kind="json",
+                    step_id=step_id,
+                    phase=phase,
+                    name=f"{reason}-{kind}-unavailable",
+                    payload={
+                        "status": "unavailable",
+                        "reason": "windows_app_not_launched",
+                        "message": "Windows target application is not started yet.",
+                        "requested_artifact_kind": kind,
+                    },
+                )
+            )
         if kind == "screenshot":
+            try:
+                data = self._capture_screenshot(phase)
+            except Exception:
+                if self._target_window_closed():
+                    return self._write_unavailable_artifact(
+                        kind=kind,
+                        reason=reason,
+                        step_id=step_id,
+                        phase=phase,
+                        unavailable_reason="windows_target_window_closed",
+                        message="Windows target application window is no longer active.",
+                    )
+                raise
             return self._to_harness_artifact_ref(
                 self.artifact_store.write_bytes(
                     kind="screenshot",
                     step_id=step_id,
                     phase=phase,
                     name=reason,
-                    data=self._capture_screenshot(phase),
+                    data=data,
                 )
             )
         if kind == "ui_snapshot":
+            try:
+                payload = self._capture_ui_snapshot(phase)
+            except Exception:
+                if self._target_window_closed():
+                    return self._write_unavailable_artifact(
+                        kind=kind,
+                        reason=reason,
+                        step_id=step_id,
+                        phase=phase,
+                        unavailable_reason="windows_target_window_closed",
+                        message="Windows target application window is no longer active.",
+                    )
+                raise
             return self._to_harness_artifact_ref(
                 self.artifact_store.write_json(
                     kind="ui_snapshot",
                     step_id=step_id,
                     phase=phase,
                     name=reason,
-                    payload=self._capture_ui_snapshot(phase),
+                    payload=payload,
                 )
             )
         raise RuntimeError(f"Unsupported Windows artifact kind: {kind}")
@@ -169,7 +280,7 @@ class WindowsHarness:
     def _to_harness_artifact_ref(self, ref: object) -> HarnessArtifactRef:
         if isinstance(ref, HarnessArtifactRef):
             return ref
-        data = ref.model_dump()  # type: ignore[attr-defined]
+        data = ref if isinstance(ref, dict) else ref.model_dump()  # type: ignore[attr-defined]
         return HarnessArtifactRef(
             artifact_id=data["artifact_id"],
             kind=data["kind"],
@@ -212,7 +323,39 @@ class WindowsHarness:
                 ai_assertion_evaluator=self.ai_assertion_evaluator,
             )
 
+    def _frame_policy(self, context: HarnessContext, sequence: int) -> AndroidVisualAssertionPolicy:
+        return _resolve_scoped_visual_policy(context, sequence, self._visual_assertion_policy_resolver, self._visual_assertion_budget, self._visual_assertion_provider_available)
+
     def _prepare_driver_ai_assertion_tool_invocation(self, step: ExecutableStep, context: HarnessContext) -> None:
+        binding, self._visual_assertion_capture = self._visual_assertion_capture, None
+        policy = None
+        capability = self._capability_for(step.action_name)
+        if capability is not None and capability.name == "inspect_with_ai":
+            sequence = self.artifact_store.allocate_capture_sequence() if self.artifact_store is not None else 1
+            identity = {
+                "run_id": step.metadata.get("run_id") or (self.artifact_store.run_dir.name if self.artifact_store else "unallocated"),
+                "step_id": step.step_id,
+                "step_execution_id": step.step_execution_id or step.step_id,
+                "action_name": capability.name,
+                "params": step.params,
+                "capture_sequence": sequence,
+            }
+            context = context.model_copy(update={"metadata": {**context.metadata, "capture_invocation": identity}})
+            policy = self._frame_policy(context, sequence)
+        elif capability is not None and capability.name == "assert_with_ai" and binding is not None:
+            current = binding.invocation
+            refs = step.metadata.get("prepared_artifacts", [])
+            screenshot = next((ref for ref in refs if ref.get("kind") == "screenshot"), None)
+            if (
+                current.run_id == step.metadata.get("run_id")
+                and current.step_id == step.step_id
+                and current.step_execution_id == (step.step_execution_id or step.step_id)
+                and current.params == WindowsAssertWithAIParams.model_validate(step.params)
+                and screenshot is not None
+                and screenshot.get("artifact_id") == binding.artifact.artifact_id
+                and screenshot.get("metadata", {}).get("capture") == binding.artifact.metadata.get("capture")
+            ):
+                policy = binding.policy
         prepare = getattr(self.driver, "prepare_ai_assertion_tool_invocation", None)
         if callable(prepare):
             prepare(
@@ -221,10 +364,12 @@ class WindowsHarness:
                 action_name=step.action_name,
                 metadata=step.metadata,
                 capture_artifact=self.capture_artifact,
+                visual_assertion_policy=policy,
             )
 
     def _clear_driver_ai_assertion_tool_invocation(self) -> None:
         clear = getattr(self.driver, "clear_ai_assertion_tool_invocation", None)
+        self._visual_assertion_capture = None
         if callable(clear):
             clear()
 
@@ -257,9 +402,9 @@ class WindowsHarness:
 
     def _validation_errors(self, error: ValidationError) -> list[dict[str, object]]:
         try:
-            return error.errors(include_url=False, include_context=False)
+            return error.errors(include_url=False, include_context=False, include_input=False)
         except TypeError:
-            return error.errors()
+            return [{key: value for key, value in item.items() if key != "input"} for item in error.errors()]
 
     def _result_from_driver_output(self, action_name: str, output: object) -> HarnessActionResult:
         if not isinstance(output, dict) or "status" not in output:
@@ -295,6 +440,49 @@ class WindowsHarness:
 
     def _dict_value(self, value: object) -> dict[str, object]:
         return value if isinstance(value, dict) else {}
+
+    def _app_not_started(self, context: HarnessContext) -> bool:
+        if getattr(self.driver, "app_path", None) is not None and getattr(self.driver, "_launched", None) is not None:
+            return not bool(getattr(self.driver, "_launched", True))
+        if context.metadata.get("app_launched") is False:
+            return True
+        return context.metadata.get("app_path_configured") is False and context.metadata.get("window_title_re_configured") is False
+
+    def _target_window_closed(self) -> bool:
+        checker = getattr(self.driver, "has_active_target_window", None)
+        if not callable(checker):
+            return False
+        try:
+            return not bool(checker())
+        except (LookupError, RuntimeError, OSError):
+            return False
+
+    def _write_unavailable_artifact(
+        self,
+        *,
+        kind: str,
+        reason: str,
+        step_id: str,
+        phase: StepPhase,
+        unavailable_reason: str,
+        message: str,
+    ) -> HarnessArtifactRef:
+        if self.artifact_store is None:
+            raise RuntimeError("Artifact capture requires an ArtifactStore.")
+        return self._to_harness_artifact_ref(
+            self.artifact_store.write_json(
+                kind="json",
+                step_id=step_id,
+                phase=phase,
+                name=f"{reason}-{kind}-unavailable",
+                payload={
+                    "status": "unavailable",
+                    "reason": unavailable_reason,
+                    "message": message,
+                    "requested_artifact_kind": kind,
+                },
+            )
+        )
 
     def _metadata_str(self, metadata: dict[str, object], key: str) -> str | None:
         value = metadata.get(key)

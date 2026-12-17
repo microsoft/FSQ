@@ -6,7 +6,7 @@ import { useProviderConfig } from './useProviderConfig';
 const unconfigured: ConfigResponse = { configured: false, provider: null };
 const azure: ConfigResponse = {
   configured: true,
-  provider: { type: 'azure_openai', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
+  provider: { type: 'azure_openai', authMode: 'api_key', baseUrl: 'https://example.test/openai/v1/', modelName: 'gpt-5.4', apiKey: 'saved-key' },
 };
 const waiting: GitHubDeviceFlowResponse = {
   authRequestId: 'auth-1', verificationUri: 'https://github.com/login/device', userCode: 'ABCD-EFGH',
@@ -18,12 +18,14 @@ const ready: GitHubDeviceFlowResponse = {
 };
 const githubConfig: ConfigResponse = {
   configured: true,
-  provider: { type: 'github_copilot', modelName: 'gpt-5.5', authenticated: true },
+  provider: { type: 'github_copilot', authMode: 'device_flow', modelName: 'gpt-5.5' },
 };
 
 function client(overrides: Partial<ControlPlaneClient> = {}) {
   return {
     config: vi.fn().mockResolvedValue(unconfigured),
+    githubModels: vi.fn().mockResolvedValue({ modelName: 'gpt-5.5', models: [{ id: 'gpt-5', name: 'GPT 5' }, { id: 'gpt-5.5', name: 'GPT 5.5' }] }),
+    updateGithubModel: vi.fn().mockResolvedValue(githubConfig),
     saveAzureConfig: vi.fn().mockResolvedValue(azure),
     startGithubDeviceFlow: vi.fn().mockResolvedValue(waiting),
     githubDeviceFlow: vi.fn().mockResolvedValue(waiting),
@@ -35,7 +37,7 @@ function client(overrides: Partial<ControlPlaneClient> = {}) {
   } as unknown as ControlPlaneClient;
 }
 
-const openaiConfig: ConfigResponse = { configured: true, provider: { type: 'openai', modelName: 'gpt-5', apiKey: 'saved-openai-key' } };
+const openaiConfig: ConfigResponse = { configured: true, provider: { type: 'openai', authMode: 'api_key', modelName: 'gpt-5', apiKey: 'saved-openai-key' } };
 
 it('invalidates DeepSeek discovery without touching OpenAI or Gemini discovery', async () => {
   let finish!: (value: { models: { id: string; name: string }[] }) => void;

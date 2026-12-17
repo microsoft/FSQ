@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -53,6 +55,7 @@ def test_python_dependencies_are_lock_free_public_and_exactly_versioned() -> Non
     ignored_paths = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert "uv.lock" in ignored_paths
     assert "tool" not in project or "uv" not in project["tool"]
+    assert "tool" not in project or "hatch" not in project["tool"] or "metadata" not in project["tool"]["hatch"]
     assert "packagefeedproxy.microsoft.io" not in pyproject_text
     assert all(EXACT_REQUIREMENT.fullmatch(requirement) for requirement in project["build-system"]["requires"])
     assert all(EXACT_REQUIREMENT.fullmatch(requirement) for requirement in project["project"]["dependencies"])
@@ -77,11 +80,15 @@ def test_default_distribution_contract() -> None:
     metadata = project["project"]
 
     assert metadata["name"] == "fsq-agent"
+    assert metadata["version"] == "0.5.3"
     version = Version(metadata["version"])
     assert version.local is None
     dependencies = metadata["dependencies"]
-    for name in ("uiautomator2", "playwright", "pywinauto", "pillow", "Appium-Python-Client"):
+    assert "appium-connect-agent==0.1.8" in dependencies
+    for name in ("appium-connect-agent", "playwright", "pywinauto", "pillow"):
         assert any(dependency.startswith(f"{name}==") for dependency in dependencies)
+    for retired in ("uiautomator2", "Appium-Python-Client", "selenium"):
+        assert not any(dependency.startswith(retired) for dependency in dependencies)
     assert set(metadata["optional-dependencies"]) == {"dev"}
     assert metadata["scripts"] == {
         "fsq": "fsq_agent.adapters.cli:main",
@@ -90,9 +97,9 @@ def test_default_distribution_contract() -> None:
     assert metadata["license"] == "MIT"
     assert metadata["authors"] == [{"name": "Microsoft Corporation"}]
     assert metadata["urls"] == {
-        "Documentation": "https://github.com/microsoft/FSQ#readme",
-        "Issues": "https://github.com/microsoft/FSQ/issues",
-        "Repository": "https://github.com/microsoft/FSQ",
+        "Documentation": "https://github.com/FSQ-lab/FSQ#readme",
+        "Issues": "https://github.com/FSQ-lab/FSQ/issues",
+        "Repository": "https://github.com/FSQ-lab/FSQ",
     }
     classifiers = set(metadata["classifiers"])
     assert "Operating System :: OS Independent" in classifiers
@@ -142,6 +149,12 @@ def test_release_workflow_is_manual_safe_and_uses_oidc_trusted_publishing() -> N
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"contents": "read", "id-token": "write"}
     assert any(step.get("uses", "").startswith("actions/download-artifact@") for step in publish["steps"])
+    guard_step = _workflow_step(workflow, "publish", "Verify PyPI-compatible dependency metadata")
+    assert guard_step["shell"] == "python"
+    assert "Requires-Dist" in guard_step["run"]
+    assert "PyPI publication blocked: wheel metadata contains a direct URL dependency" in guard_step["run"]
+    step_names = [step.get("name") for step in publish["steps"]]
+    assert step_names.index("Download verified distributions") < step_names.index("Verify PyPI-compatible dependency metadata") < step_names.index("Publish with PyPI Trusted Publishing")
     assert publish["steps"][-1]["run"] == "uv publish --trusted-publishing always dist/*"
     install_smoke = workflow["jobs"]["install-smoke"]
     assert install_smoke["needs"] == "verify"
@@ -200,6 +213,9 @@ def test_workflow_embedded_python_is_syntactically_valid() -> None:
     compile(_delimited_python(verify_script, "<<'PY'", "PY"), "release.yml:verify:installed-wheel", "exec")
     matrix_script = _workflow_step(release, "install-smoke", "Install wheel and verify console scripts")["run"]
     compile(_delimited_python(matrix_script, "$resourceSmoke = @'", "'@"), "release.yml:install-smoke:resources", "exec")
+    publish_guard = _workflow_step(release, "publish", "Verify PyPI-compatible dependency metadata")
+    assert publish_guard["shell"] == "python"
+    compile(publish_guard["run"], "release.yml:publish:Verify PyPI-compatible dependency metadata", "exec")
 
 
 def test_release_install_smoke_checks_every_native_command_exit() -> None:
@@ -213,7 +229,9 @@ def test_release_install_smoke_checks_every_native_command_exit() -> None:
         "& $python -m pip install $wheels[0].FullName",
         '& $python -c "import fsq_agent"',
         "& $fsq --help",
+        "& $fsq --version",
         "& $fsqAgent --help",
+        "& $fsqAgent --version",
         "$resourceSmoke | & $python -",
     ):
         command_index = lines.index(command)
@@ -250,20 +268,197 @@ def test_sdist_uses_tracked_package_runtime_resources() -> None:
     includes = set(sdist["include"])
 
     assert "/fsq_agent" in includes
-    assert not {"/config.android.yaml", "/config.web.yaml", "/config.windows.yaml", "/config.macos.yaml", "/knowledge/skills"} & includes
+    assert not {"/config.android.yaml", "/config.web.yaml", "/config.windows.yaml", "/config.macos.yaml", "/config.ios.yaml", "/knowledge/skills"} & includes
     for path in (
         ROOT / "fsq_agent/config/config.android.yaml",
         ROOT / "fsq_agent/config/config.web.yaml",
         ROOT / "fsq_agent/config/config.windows.yaml",
         ROOT / "fsq_agent/config/config.macos.yaml",
+        ROOT / "fsq_agent/config/config.ios.yaml",
         ROOT / "fsq_agent/config/config.example.yaml",
         ROOT / "fsq_agent/resources/skills/android-harness.md",
         ROOT / "fsq_agent/resources/skills/web-harness.md",
         ROOT / "fsq_agent/resources/skills/windows-harness.md",
         ROOT / "fsq_agent/resources/skills/macos-harness.md",
+        ROOT / "fsq_agent/resources/skills/ios-harness.md",
         ROOT / "fsq_agent/resources/skills/automation-basics.md",
+        ROOT / "fsq_agent/resources/skills/fsq/SKILL.md",
+        ROOT / "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
     ):
         assert path.is_file()
+
+
+def test_canonical_skill_resources_are_checked_out_with_lf() -> None:
+    resources = (
+        "fsq_agent/resources/skills/fsq/SKILL.md",
+        "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
+    )
+    result = subprocess.run(  # noqa: S603 - Fixed Git query against repository-owned paths.
+        ["git", "check-attr", "-z", "text", "eol", "--", *resources],  # noqa: S607 - Git is provided by CI.
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
+    )
+    fields = result.stdout.decode("utf-8").split("\0")
+    assert fields.pop() == ""
+    attributes = {(path, attribute): value for path, attribute, value in zip(fields[::3], fields[1::3], fields[2::3], strict=True)}
+
+    for resource in resources:
+        assert attributes[(resource, "text")] == "set"
+        assert attributes[(resource, "eol")] == "lf"
+
+
+def _markdown_section(document: str, heading: str) -> str:
+    start = re.search(rf"(?m)^{re.escape(heading)}$", document)
+    assert start is not None, heading
+    level = len(heading.split(" ", 1)[0])
+    rest = document[start.end() :]
+    end = re.search(rf"(?m)^#{{1,{level}}} ", rest)
+    return rest[: end.start()] if end else rest
+
+
+def test_readmes_share_current_media_and_resolvable_local_destinations() -> None:
+    current_video = "https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f"
+    current_youtube = "https://youtu.be/f1sobvVHNg0"
+    expected_images = {f"docs/media/quick-test-{name}.png" for name in ("task", "execution", "result")}
+    for name in ("README.md", "README.zh-CN.md"):
+        path = ROOT / name
+        readme = path.read_text(encoding="utf-8")
+        assert current_video in readme
+        assert current_youtube in readme
+        demo_heading = "## See a complete test" if name == "README.md" else "## 看一次完整测试"
+        demo = _markdown_section(readme, demo_heading)
+        assert demo.splitlines().count(current_video) == 1
+        assert re.search(rf"(?<!!)\[[^\]\n]+\]\({re.escape(current_youtube)}\)", demo)
+        assert "![" not in demo
+        assert "<img" not in demo.lower()
+        assert "aa9d0a12-2f93-4894-8349-52a013424939" not in readme
+        assert "QqCahxGDdS0" not in readme
+        images = re.findall(r"!\[([^\]]+)\]\((docs/media/[^)]+)\)", readme)
+        assert {target for _, target in images} == expected_images
+        for alt, target in images:
+            assert alt.strip()
+            assert (ROOT / target).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert "docs/media/quick-test.en.srt" in readme
+        assert "docs/media/quick-test-demo-provenance.md" in readme
+        assert "https://fsq-lab.github.io/FSQ/" in readme
+        assert "Web" in readme
+        assert "Android" in readme
+        assert readme.index("FSQ Lab") < readme.index("##")
+
+        # Check actual linked files and heading fragments, not just expected strings.
+        targets = re.findall(r'\]\(([^)\s]+)\)|(?:href|src|srcset)="([^"]+)"', readme)
+        assert targets
+        for markdown_target, html_target in targets:
+            target = markdown_target or html_target
+            if target.startswith(("https://", "http://")):
+                continue
+            local, _, fragment = target.partition("#")
+            destination = path.parent / local if local else path
+            assert destination.is_file(), target
+            if fragment:
+                headings = re.findall(r"(?m)^#{1,6} (.+)$", destination.read_text(encoding="utf-8"))
+                anchors = {re.sub(r"[^\w\s-]", "", heading).lower().replace(" ", "-") for heading in headings}
+                assert fragment in anchors, target
+
+    srt = (ROOT / "docs/media/quick-test.en.srt").read_text(encoding="utf-8")
+    assert re.search(r"\d{2}:\d{2}:\d{2},\d{3} --> ", srt)
+    expected_vtt = "WEBVTT\n\n" + re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt)
+    assert (ROOT / "docs/media/quick-test.en.vtt").read_text(encoding="utf-8") == expected_vtt
+
+
+def test_bilingual_readmes_present_two_complete_quick_start_paths() -> None:
+    contracts = (
+        ("README.md", "## Quick start", "getting-started.md"),
+        ("README.zh-CN.md", "## 快速开始", "getting-started.zh-CN.md"),
+    )
+    for name, heading, guide_name in contracts:
+        readme = (ROOT / name).read_text(encoding="utf-8")
+        quick_start = _markdown_section(readme, heading)
+        # Equal entry paths are links, not a prescribed heading/detail layout.
+        for title, anchor in (("Coding Agent", "coding-agent"), ("FSQ UI", "fsq-ui")):
+            assert title in quick_start
+            assert re.search(rf"\[[^\]]+\]\(docs/{re.escape(guide_name)}#{anchor}\)", quick_start)
+        assert "python -m pip install --upgrade fsq-agent" in quick_start
+        assert "fsq ui" in quick_start
+        assert all(marker in quick_start for marker in ("fsq case create", "Create / Run", "Settings", "Provider", "Web"))
+        assert re.search(r"model|模型", quick_start, re.IGNORECASE)
+        assert re.search(r"reload|重新加载", quick_start, re.IGNORECASE)
+        assert re.search(r"never[^\n]*chat|不要[^\n]*聊天", quick_start, re.IGNORECASE)
+
+        guide = (ROOT / "docs" / guide_name).read_text(encoding="utf-8")
+        first_goal_heading = "## Complete first test" if name == "README.md" else "## 完整首次测试"
+        for document in (quick_start, _markdown_section(guide, first_goal_heading)):
+            goals = re.findall(r"```text\n(.*?)\n```", document, re.DOTALL)
+            assert len(goals) == 1
+            goal = " ".join(goals[0].split())
+            assert goal.index("FSQ-lab/FSQ") < goal.index("About") < goal.index("Describe a goal.") < goal.index("Test the real app.")
+            assert "[describe the outcome]" not in goal
+            assert "[描述期望结果]" not in goal
+            markers = (
+                (
+                    "search",
+                    "selected browser",
+                    "website link",
+                    "captured page evidence",
+                    "Only browse public pages",
+                    "Do not sign in",
+                    "change repository content",
+                    "submit forms",
+                    "Stop and report a blocker",
+                )
+                if name == "README.md"
+                else ("搜索", "已选择的浏览器", "官网链接", "页面证据", "只浏览公开页面", "不登录", "不修改仓库内容", "不提交表单", "停止并报告阻碍")
+            )
+            assert all(marker in goal for marker in markers)
+
+
+def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> None:
+    contracts = (
+        (
+            "getting-started.md",
+            "## Review results before choosing advanced workflows",
+            "## Provider-free Web troubleshooting fallback",
+            "No project registration or platform initialization is needed",
+            "does not retry missing or uncertain outcomes",
+            "not the primary experience or a prerequisite",
+        ),
+        (
+            "getting-started.zh-CN.md",
+            "## 检查结果\uff0c再选择进阶操作",
+            "## 无需 Provider 的 Web 故障排查后备流程",
+            "无需注册项目或初始化平台",
+            "执行结果未知时不重提",
+            "不是主要体验\uff0c也不是用户 Goal 的前置步骤",
+        ),
+    )
+    for name, review_heading, fallback_heading, no_project_setup, no_retry, fallback_boundary in contracts:
+        guide = (ROOT / "docs" / name).read_text(encoding="utf-8")
+        first_use = guide[: guide.index(review_heading)]
+        assert "~/.fsq/quick-test/" in first_use
+        assert no_project_setup in first_use
+        assert "<project-root>/fsq_workspace" not in first_use
+        agent = _markdown_section(guide, "## Coding Agent")
+        assert agent.index("fsq init --agent skill") < agent.index(".agents/skills/fsq/")
+        assert agent.index("fsq doctor") < agent.index("JSONL")
+        assert no_retry in agent
+        assert all(marker in agent for marker in ("fsq case create", "save_case: false", "Settings", "Provider"))
+        ui = _markdown_section(guide, "## FSQ UI")
+        assert all(marker in ui for marker in ("python -m pip install --upgrade fsq-agent", "fsq ui", "Create / Run", "Settings", "Open report"))
+        advanced = _markdown_section(guide, review_heading)
+        assert all(marker in advanced for marker in ("fsq case test", "fsq case format --check", "**Cases**", "**Runs**"))
+        fallback = " ".join(_markdown_section(guide, fallback_heading).split())
+        assert "assets/getting-started.web.fsq.yaml" in fallback
+        assert fallback_boundary in fallback
+        assert "fsq quick-test" not in guide
+
+
+def test_changelog_keeps_released_skill_behavior_historical() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    release_015 = changelog[changelog.index("## [0.1.5]") : changelog.index("## [0.1.0]")]
+
+    assert ("Package-owned, host-neutral FSQ Agent Skill onboarding for a provider-free Web Strict self-check and exact Run handoff to the local Control Plane.") in release_015
+    assert "platform-neutral guided AI testing workflow" not in release_015
 
 
 def test_ci_verifies_all_runtime_package_resources() -> None:
@@ -274,11 +469,13 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
         "fsq_agent/config/config.web.yaml",
         "fsq_agent/config/config.windows.yaml",
         "fsq_agent/config/config.macos.yaml",
+        "fsq_agent/config/config.ios.yaml",
         "fsq_agent/config/config.example.yaml",
         "fsq_agent/resources/skills/android-harness.md",
         "fsq_agent/resources/skills/web-harness.md",
         "fsq_agent/resources/skills/windows-harness.md",
         "fsq_agent/resources/skills/macos-harness.md",
+        "fsq_agent/resources/skills/ios-harness.md",
         "fsq_agent/resources/skills/automation-basics.md",
         "fsq_agent/agent/templates/agent_instructions.j2",
         "fsq_agent/agent/templates/task_input.j2",
@@ -304,49 +501,65 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
     assert "uv run --no-sync python -m pytest" in workflow
 
 
-def test_readme_uses_current_installation_and_cli_contract() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-
-    assert "pip install fsq-agent" in readme
-    assert "README.zh-CN.md" in readme
-    assert "docs/getting-started.zh-CN.md" in readme
-    assert "https://github.com/user-attachments/assets/aa9d0a12-2f93-4894-8349-52a013424939" in readme
-    assert "https://youtu.be/QqCahxGDdS0" in readme
-    hero = readme.split('<p align="center">\n  <img src="docs/assets/fsq-workflow.svg"', 1)[0]
-    assert "Autoplay demo page" not in hero
-    assert "English captions" not in hero
-    assert "docs/demo.html" not in readme
-    assert "Bilibili" not in readme
-    for command in ("fsq init", "fsq doctor", "fsq providers", "fsq case create", "fsq case test", "fsq runs", "fsq ui"):
-        assert command in readme
-    for obsolete in (
-        "fsq-agent run",
-        "run --strict",
-        "fsq-agent control-plane",
-        "fsq-agent report",
-        "fsq-agent playground",
-        "init --name",
-        "fsq-agent[web]",
-        "fsq-agent[android]",
-        "fsq-agent[windows]",
-        "fsq-agent[macos]",
+@pytest.mark.parametrize(
+    ("name", "quick_heading", "advanced_heading", "feedback_heading", "safety_patterns"),
+    [
+        (
+            "README.md",
+            "## Quick start",
+            "## Go further when you need to",
+            "## Help shape FSQ",
+            (
+                r"supported[^\n]*Provider",
+                r"explicit[^\n]*model",
+                r"(?:API keys|credentials)[^\n]*Settings",
+                r"never[^\n]*chat",
+                r"Evidence[^\n]*local",
+                r"private app data",
+                r"Review[^\n]*sharing",
+                r"alpha",
+            ),
+        ),
+        (
+            "README.zh-CN.md",
+            "## 快速开始",
+            "## 需要时再进阶",
+            "## 一起完善 FSQ",
+            (
+                r"受支持[^\n]*Provider",
+                r"明确[^\n]*模型",
+                r"(?:API key|凭据)[^\n]*(?:Settings|设置)",
+                r"不要[^\n]*聊天",
+                r"证据[^\n]*本地",
+                r"私有应用数据",
+                r"分享[^\n]*审查",
+                r"Alpha",
+            ),
+        ),
+    ],
+    ids=("english", "chinese"),
+)
+def test_readme_uses_current_installation_and_cli_contract(name: str, quick_heading: str, advanced_heading: str, feedback_heading: str, safety_patterns: tuple[str, ...]) -> None:
+    readme = (ROOT / name).read_text(encoding="utf-8")
+    assert "Python 3.11+" in _markdown_section(readme, quick_heading)
+    # Source wrapping is presentation, not a safety contract.
+    safety_text = re.sub(r"(?<!\n)\n(?!\n)", " ", readme)
+    for pattern in safety_patterns:
+        assert re.search(pattern, safety_text, re.IGNORECASE), (name, pattern)
+    advanced = " ".join(_markdown_section(readme, advanced_heading).split())
+    assert all(marker in advanced for marker in ("fsq case create", "fsq case test", "**Cases**", "**Runs**", "#managed-windows-sandbox"))
+    assert readme.index(quick_heading) < readme.index(advanced_heading) < readme.index(feedback_heading)
+    assert "https://github.com/FSQ-lab/FSQ/issues/new/choose" in _markdown_section(readme, feedback_heading)
+    for link in (
+        "README.md" if "zh-CN" in name else "README.zh-CN.md",
+        "docs/getting-started.zh-CN.md" if "zh-CN" in name else "docs/getting-started.md",
+        "docs/platform-prerequisites.md",
+        "docs/support-and-stability.md",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        "LICENSE",
     ):
-        assert obsolete not in readme
-
-
-def test_chinese_readme_uses_current_installation_and_cli_contract() -> None:
-    readme = (ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
-
-    assert "pip install fsq-agent" in readme
-    assert "Workspace Root Strategy" in readme
-    assert "https://github.com/user-attachments/assets/aa9d0a12-2f93-4894-8349-52a013424939" in readme
-    assert "https://youtu.be/QqCahxGDdS0" in readme
-    hero = readme.split('<p align="center">\n  <img src="docs/assets/fsq-workflow.svg"', 1)[0]
-    assert "自动播放演示页" not in readme
-    assert "中文字幕" not in hero
-    assert "Bilibili" not in readme
-    for command in ("fsq init", "fsq doctor", "fsq providers", "fsq case create", "fsq case test", "fsq runs", "fsq ui"):
-        assert command in readme
+        assert re.search(rf"(?:\]\(|href=\"){re.escape(link)}(?:\)|\")", readme)
     for obsolete in (
         "fsq-agent run",
         "run --strict",
@@ -354,6 +567,9 @@ def test_chinese_readme_uses_current_installation_and_cli_contract() -> None:
         "fsq-agent report",
         "fsq-agent playground",
         "init --name",
+        "init --platform",
+        "fsq quick-test",
+        "FSQ Case Manager",
         "fsq-agent[web]",
         "fsq-agent[android]",
         "fsq-agent[windows]",

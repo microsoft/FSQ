@@ -6,25 +6,241 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 
 from fsq_agent._capability_bootstrap import build_capability_registry
-from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter
+from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter, is_fsq_case_file
+from fsq_agent.config import load_windows_application_catalogue
 from fsq_agent.models import ConfigurationError, RunEvent, Task, TaskResult
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from fsq_agent.config import Settings
+    from fsq_agent.models import FsqCase
 
 RecordingStatus = Literal["recorded", "skipped", "failed"]
 _DEFAULT_PUBLICATION = object()
+ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE = "recording.absolute_coordinates_unsupported"
+ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
+    "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; the Explore Run result and evidence are preserved without publishing a Case."
+)
+_ADDRESS_BAR_AUTOMATION_IDS = frozenset({"view_1017"})
+_TAB_MEMORY_USAGE_SUFFIX = " - Memory usage"
+_MAX_MERGED_WAIT_MS = 5000
+_ESCAPE_KEY_VALUES = frozenset({"{esc}", "{escape}", "esc", "escape"})
+_CLICK_RETRY_ALIASES = frozenset({"clickOn", "rightClickOn"})
+
+
+def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
+    sanitized = dict(locator)
+    control_type = sanitized.get("control_type")
+    if control_type == "Edit":
+        automation_id = sanitized.get("automation_id")
+        title = sanitized.get("title")
+        if (
+            isinstance(automation_id, str)
+            and automation_id.strip()
+            and isinstance(title, str)
+            and (title.startswith(("http://", "https://")) or (automation_id in _ADDRESS_BAR_AUTOMATION_IDS and ("http://" in title or "https://" in title)))
+        ):
+            sanitized.pop("title", None)
+    elif control_type == "TabItem":
+        title_re = sanitized.get("title_re")
+        if isinstance(title_re, str) and _TAB_MEMORY_USAGE_SUFFIX in title_re:
+            prefix = title_re.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
+            if prefix:
+                sanitized["title_re"] = prefix
+        title = sanitized.get("title")
+        if isinstance(title, str) and _TAB_MEMORY_USAGE_SUFFIX in title:
+            prefix = title.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
+            if prefix:
+                sanitized.pop("title", None)
+                if "title_re" not in sanitized:
+                    sanitized["title_re"] = f"^{re.escape(prefix)}"
+    return sanitized
+
+
+def _sanitize_recorded_value(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_recorded_value(item) for item in value]
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "locator" and isinstance(item, dict):
+                result[key] = _sanitize_locator_dict(item)
+            else:
+                result[key] = _sanitize_recorded_value(item)
+        return result
+    return value
+
+
+def _sanitize_recorded_commands(commands: list[Any]) -> list[Any]:
+    return [_sanitize_recorded_value(command) for command in commands]
+
+
+def _command_alias_and_params(command: Any) -> tuple[str | None, dict[str, Any] | None]:
+    if not isinstance(command, dict) or len(command) != 1:
+        return None, None
+    alias, params = next(iter(command.items()))
+    if not isinstance(alias, str):
+        return None, None
+    return alias, params if isinstance(params, dict) else None
+
+
+def _is_wait_ms_command(command: Any) -> bool:
+    alias, params = _command_alias_and_params(command)
+    return alias == "waitMs" and params is not None and isinstance(params.get("duration_ms"), int) and not isinstance(params.get("duration_ms"), bool)
+
+
+def _is_escape_press_command(command: Any) -> bool:
+    alias, params = _command_alias_and_params(command)
+    if alias != "pressKey" or params is None:
+        return False
+    key = params.get("key")
+    return isinstance(key, str) and key.strip().lower() in _ESCAPE_KEY_VALUES
+
+
+def _normalized_click_locator(params: dict[str, Any] | None) -> dict[str, Any] | None:
+    if params is None:
+        return None
+    locator = params.get("locator")
+    if not isinstance(locator, dict) or not locator:
+        return None
+    return {key: value for key, value in locator.items() if value is not None}
+
+
+def _prune_recorded_detours_indexed(commands: list[Any]) -> tuple[list[Any], list[int], list[str]]:
+    """Deterministically prune conservative, zero-risk Explore detours before Case serialization."""
+    notes: list[str] = []
+
+    # Rule 3: Prune single-step pressKey({ESC}) recovery of a cancelled hoverOn or identical-locator click retry.
+    after_esc: list[tuple[int, Any]] = []
+    idx = 0
+    total = len(commands)
+    while idx < total:
+        cmd = commands[idx]
+        alias, params = _command_alias_and_params(cmd)
+        if alias == "hoverOn" and idx + 1 < total and _is_escape_press_command(commands[idx + 1]):
+            esc_key = commands[idx + 1]["pressKey"]["key"]
+            notes.append(f"Pruned cancelled hoverOn + pressKey({esc_key}) detour.")
+            idx += 2
+            continue
+        if alias in _CLICK_RETRY_ALIASES and idx + 2 < total and _is_escape_press_command(commands[idx + 1]):
+            next_alias, next_params = _command_alias_and_params(commands[idx + 2])
+            loc_a = _normalized_click_locator(params)
+            loc_b = _normalized_click_locator(next_params)
+            if next_alias == alias and loc_a is not None and loc_a == loc_b:
+                esc_key = commands[idx + 1]["pressKey"]["key"]
+                notes.append(f"Pruned cancelled {alias} + pressKey({esc_key}) retry detour.")
+                idx += 2
+                continue
+        after_esc.append((idx, cmd))
+        idx += 1
+
+    # Rule 2: Collapse consecutive waitMs commands into a single bounded waitMs (<= 5000ms).
+    after_merge: list[tuple[int, Any]] = []
+    idx = 0
+    while idx < len(after_esc):
+        orig_idx, cmd = after_esc[idx]
+        if _is_wait_ms_command(cmd):
+            run_end = idx + 1
+            while run_end < len(after_esc) and _is_wait_ms_command(after_esc[run_end][1]):
+                run_end += 1
+            if run_end - idx > 1:
+                run_cmds = [item[1] for item in after_esc[idx:run_end]]
+                merged_ms = min(sum(item["waitMs"]["duration_ms"] for item in run_cmds), _MAX_MERGED_WAIT_MS)
+                merged_params: dict[str, Any] = {"duration_ms": merged_ms}
+                first_reason = next(
+                    (reason for item in run_cmds if isinstance((reason := item["waitMs"].get("reason")), str) and reason.strip()),
+                    None,
+                )
+                if first_reason is not None:
+                    merged_params["reason"] = first_reason
+                after_merge.append((orig_idx, {"waitMs": merged_params}))
+                notes.append(f"Merged {len(run_cmds)} consecutive waitMs commands into {merged_ms}ms.")
+                idx = run_end
+                continue
+        after_merge.append((orig_idx, cmd))
+        idx += 1
+
+    # Rule 1: Drop trailing pure waitMs commands when at least one non-waitMs command precedes them.
+    if any(not _is_wait_ms_command(cmd) for _, cmd in after_merge):
+        dropped_trailing = 0
+        while after_merge and _is_wait_ms_command(after_merge[-1][1]):
+            after_merge.pop()
+            dropped_trailing += 1
+        if dropped_trailing:
+            notes.append(f"Pruned {dropped_trailing} trailing waitMs command(s).")
+
+    return [cmd for _, cmd in after_merge], [orig_idx for orig_idx, _ in after_merge], notes
+
+
+def _prune_recorded_detours(commands: list[Any]) -> tuple[list[Any], list[str]]:
+    pruned, _kept_indices, notes = _prune_recorded_detours_indexed(commands)
+    return pruned, notes
+
+
+def _has_xy_coordinate_mapping(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("x"), (int, float))
+        and not isinstance(value.get("x"), bool)
+        and isinstance(value.get("y"), (int, float))
+        and not isinstance(value.get("y"), bool)
+    )
+
+
+def _has_pixel_rect_mapping(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    rect = value.get("rect") if value.get("kind") == "image_rect" and isinstance(value.get("rect"), dict) else value
+    if not isinstance(rect, dict):
+        return False
+    return all(isinstance(rect.get(key), (int, float)) and not isinstance(rect.get(key), bool) for key in ("left", "top", "right", "bottom"))
+
+
+def _find_absolute_coordinate_fields(params: Any, *, prefix: str = "") -> list[str]:
+    """Detect absolute screen/display coordinates or pixel regions in Case command parameters across all platforms."""
+    if not isinstance(params, dict):
+        return []
+    hits: list[str] = []
+    for key, value in params.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if value is None:
+            continue
+        if (
+            (key == "reference_screen_size" and isinstance(value, dict))
+            or (key in {"point", "start", "end"} and _has_xy_coordinate_mapping(value))
+            or (key == "region" and _has_pixel_rect_mapping(value))
+        ):
+            hits.append(path)
+        elif isinstance(value, dict):
+            hits.extend(_find_absolute_coordinate_fields(value, prefix=path))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    hits.extend(_find_absolute_coordinate_fields(item, prefix=f"{path}[{index}]"))
+    return hits
+
+
+def _find_absolute_coordinate_commands(commands: list[Any]) -> list[dict[str, Any]]:
+    violations: list[dict[str, Any]] = []
+    for index, command in enumerate(commands):
+        if not isinstance(command, dict) or not command:
+            continue
+        alias, params = next(iter(command.items()))
+        fields = _find_absolute_coordinate_fields(params)
+        if fields:
+            violations.append({"command_index": index, "alias": str(alias), "fields": fields})
+    return violations
 
 
 @dataclass
@@ -124,6 +340,7 @@ class RecordingService:
         allow_failure: bool = False,
         publication_directory: Path | None = None,
         case_name: str | None = None,
+        windows_preset_id: str | None = None,
     ) -> RecordingResult:
         recording = _record_dynamic_run_as_strict_case(
             run_dir=run_dir,
@@ -133,6 +350,7 @@ class RecordingService:
             allow_failure=allow_failure,
             publication_directory=publication_directory,
             case_name=case_name,
+            windows_preset_id=windows_preset_id,
         )
         if recording.recorded_case_path and recording.recorded_case_path.is_file():
             from .runs import RunLifecycleService
@@ -161,6 +379,7 @@ def _record_dynamic_run_as_strict_case(
     allow_failure: bool = False,
     publication_directory: Path | object | None = _DEFAULT_PUBLICATION,
     case_name: str | None = None,
+    windows_preset_id: str | None = None,
 ) -> _StrictCaseRecording:
     run_dir.mkdir(parents=True, exist_ok=True)
     recording_path = run_dir / "recording.json"
@@ -195,7 +414,45 @@ def _record_dynamic_run_as_strict_case(
     else:
         commands = collector.collect(events)
         command_mapping = []
-    incomplete = any(item.get("reason") == "sensitive_parameters_redacted" for item in collector.skipped_tool_calls)
+    commands = _sanitize_recorded_commands(commands)
+    if command_mapping and len(command_mapping) == len(commands):
+        commands, kept_indices, pruning_notes = _prune_recorded_detours_indexed(commands)
+        command_mapping = [{**command_mapping[orig_idx], "command_index": new_idx} for new_idx, orig_idx in enumerate(kept_indices)]
+    else:
+        commands, pruning_notes = _prune_recorded_detours(commands)
+    if pruning_notes:
+        collector.warnings.extend(pruning_notes)
+    coordinate_violations = _find_absolute_coordinate_commands(commands)
+
+    if coordinate_violations:
+        summary_items = ", ".join(f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})" for item in coordinate_violations[:5])
+        reason_message = f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}."
+        warnings = [*collector.warnings, ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE, reason_message]
+        effective_publication_directory = settings.cases.dir if publication_directory is _DEFAULT_PUBLICATION else publication_directory
+        recording = _StrictCaseRecording(
+            status="failed",
+            recording_path=recording_path,
+            recorded_case_path=None,
+            command_count=0,
+            warnings=warnings,
+            skipped_tool_calls=collector.skipped_tool_calls,
+            errors=[ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE, reason_message],
+            validation_status="failed",
+            draft=True,
+            publication_outcome="failed" if effective_publication_directory is not None else "not_requested",
+            publication_status="failed" if effective_publication_directory is not None else "not_requested",
+            publication_errors=[reason_message] if effective_publication_directory is not None else [],
+            provenance={
+                "source_run_id": result.report.run_id,
+                "source_task_id": task.id,
+                "source_status": result.status,
+                "coordinate_violations": coordinate_violations,
+            },
+        )
+        _write_recording(recording)
+        return recording
+
+    incomplete = bool(collector.unverified_assertions) or any(item.get("reason") == "sensitive_parameters_redacted" for item in collector.skipped_tool_calls)
     draft = draft or incomplete
     if not commands:
         recording = _StrictCaseRecording(
@@ -206,14 +463,14 @@ def _record_dynamic_run_as_strict_case(
             warnings=collector.warnings,
             draft=draft,
             publication_status="failed" if publication_directory is not None and incomplete else "not_requested",
-            publication_errors=["Incomplete redacted recording cannot be published."] if publication_directory is not None and incomplete else [],
+            publication_errors=["Incomplete draft recording cannot be published."] if publication_directory is not None and incomplete else [],
         )
         _write_recording(recording)
         return recording
 
     required_secret_names = sorted(collector.required_runtime_secret_names)
     warnings = list(collector.warnings)
-    metadata_doc = _metadata_doc(task, result, settings, required_secret_names, warnings, draft)
+    metadata_doc = _metadata_doc(task, result, settings, required_secret_names, warnings, draft, windows_preset_id=windows_preset_id)
     if case_name is not None:
         metadata_doc["name"] = _valid_case_name(case_name)
 
@@ -233,6 +490,7 @@ def _record_dynamic_run_as_strict_case(
             "source_task_id": task.id,
             "source_status": result.status,
             "command_mapping": command_mapping,
+            "unverified_assertions": collector.unverified_assertions,
         },
     )
     try:
@@ -264,7 +522,7 @@ def _record_dynamic_run_as_strict_case(
             recording.warnings.append("case.publication_conflict" if recording.publication_outcome == "conflict" else "case.publication_failed")
     elif effective_publication_directory is not None and incomplete:
         recording.publication_status = "failed"
-        recording.publication_errors.append("Incomplete redacted recording cannot be published.")
+        recording.publication_errors.append("Incomplete draft recording cannot be published.")
     _write_recording(recording)
     return recording
 
@@ -308,6 +566,7 @@ class _RecordingCollector:
         self.required_runtime_secret_names: set[str] = set()
         self.warnings: list[str] = []
         self.skipped_tool_calls: list[dict[str, Any]] = []
+        self.unverified_assertions: list[dict[str, Any]] = []
 
     def collect(self, events: list[RunEvent]) -> list[dict[str, Any]]:
         commands: list[dict[str, Any]] = []
@@ -367,7 +626,10 @@ class _RecordingCollector:
         if not isinstance(fsq_action_name, str) or not fsq_action_name:
             self._skip(start.tool_name, "platform tool did not include fsq_command replay alias")
             return
-        if event.type != "tool_call_completed" or payload.get("status") not in {"passed", "success", None}:
+        result_summary = payload.get("result")
+        assertion = _ai_assertion_metadata(result_summary.get("metadata") if isinstance(result_summary, dict) else None)
+        unresolved = payload.get("status") == "incomplete" and assertion.get("outcome") == "inconclusive"
+        if event.type != "tool_call_completed" or (payload.get("status") not in {"passed", "success", None} and not unresolved):
             self._skip(start.tool_name, f"platform action status was {payload.get('status') or event.type}")
             return
         safe_replay_params = payload.get("safe_replay_params")
@@ -376,7 +638,16 @@ class _RecordingCollector:
             self._skip(start.tool_name, "platform tool arguments were not a JSON object")
             return
         self._collect_runtime_secret_names(args)
+        if unresolved:
+            if not isinstance(safe_replay_params, dict):
+                self._skip(start.tool_name, "unverified assertion has no safe authored replay parameters")
+                return
+            self._retain_unverified(assertion, payload.get("step_execution_id") or event.tool_call_id)
         commands.append({fsq_action_name: args})
+
+    def _retain_unverified(self, assertion: dict[str, Any], step_id: str | None) -> None:
+        self.unverified_assertions.append({"step_execution_id": step_id, "disposition": "unverified", "ai_assertion": assertion})
+        self.warnings.append(f"Visual assertion remains unverified ({assertion.get('error_code') or 'assertion_unverified'}); replay requires a fresh evaluation.")
 
     def _collect_runtime_secret_names(self, value: Any) -> None:
         if isinstance(value, dict):
@@ -461,6 +732,20 @@ def _event_arguments(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _validated_windows_preset_id(windows_preset_id: str | None) -> str | None:
+    if windows_preset_id is None:
+        return None
+    preset_id = windows_preset_id.strip()
+    if not preset_id or "/" in preset_id or "\\" in preset_id or ":" in preset_id:
+        return None
+    try:
+        catalogue = load_windows_application_catalogue()
+    except ConfigurationError:
+        return None
+    valid_ids = {entry.id for entry in catalogue}
+    return preset_id if preset_id in valid_ids else None
+
+
 def _metadata_doc(
     task: Task,
     result: TaskResult,
@@ -468,11 +753,23 @@ def _metadata_doc(
     required_secret_names: list[str],
     warnings: list[str],
     draft: bool,
+    *,
+    windows_preset_id: str | None = None,
 ) -> dict[str, Any]:
     from .runs import RunLifecycleService
 
     secrets = tuple(settings.runtime_secrets.private_values().values())
-    app_id = settings.harness.android.app_id if settings.harness.platform == "android" else None
+    app_id = (
+        settings.harness.android.app_id
+        if settings.harness.platform == "android"
+        else settings.harness.ios.bundle_id
+        if settings.harness.platform == "ios"
+        else (None if settings.harness.macos.bundle_id == "auto" else settings.harness.macos.bundle_id)
+        if settings.harness.platform == "macos"
+        else _validated_windows_preset_id(windows_preset_id)
+        if settings.harness.platform == "windows"
+        else None
+    )
     reference = task.planning_reference_text or ""
     goal = " ".join((reference if reference.strip() else task.name).split())
     identity = [settings.harness.platform, goal] if task.planning_reference_kind == "goal" else [settings.harness.platform, task.name, task.description]
@@ -532,20 +829,58 @@ def _atomic_bytes(path: Path, content: bytes, *, create_only: bool = False) -> N
             temporary.unlink(missing_ok=True)
 
 
-def publish_recorded_case(*, candidate_path: Path, destination_directory: Path, platform: str, case_name: str) -> tuple[Path | None, str]:
+def publish_recorded_case(
+    *,
+    candidate_path: Path,
+    destination_directory: Path,
+    platform: str,
+    case_name: str,
+    publication_bytes: bytes | None = None,
+    expected_candidate_sha256: str | None = None,
+) -> tuple[Path | None, str]:
+    """Publish a recording, or a verified host-safe derivative of a recovered recording."""
+    recovered = publication_bytes is not None
+    if recovered != (expected_candidate_sha256 is not None):
+        raise ConfigurationError("Recovered publication requires both a candidate digest and publication bytes.")
+    if recovered and (
+        platform != "windows"
+        or candidate_path.name != f"recorded{FSQ_CASE_SUFFIX}"
+        or candidate_path.parent.parent.parts[-3:] != (".fsq", "runs", "windows")
+        or candidate_path.resolve() != candidate_path.absolute()
+        or candidate_path.is_symlink()
+    ):
+        raise ConfigurationError("Recovered recording is not a contained Windows Run candidate.")
     name = _valid_case_name(case_name)
     root = destination_directory.resolve()
     destination = root / f"{name}{FSQ_CASE_SUFFIX}"
     if destination.is_symlink() or destination.resolve().parent != root:
         raise ConfigurationError("Case publication must remain in its directory.")
     candidate_bytes = candidate_path.read_bytes()
-    case = FsqCaseLoader().load_case(candidate_path)
-    if candidate_path.read_bytes() != candidate_bytes:
-        raise ConfigurationError("Recording source changed during publication.")
+    candidate_digest = hashlib.sha256(candidate_bytes).hexdigest()
+    if recovered and candidate_digest != expected_candidate_sha256:
+        raise ConfigurationError("Recovered recording digest does not match the candidate.")
+    if not is_fsq_case_file(candidate_path):
+        raise ConfigurationError(f"FSQ case files must use the {FSQ_CASE_SUFFIX} suffix.")
+    try:
+        case = FsqCaseLoader().load_text(candidate_bytes.decode("utf-8"), candidate_path)
+    except UnicodeError as exc:
+        raise ConfigurationError("Recording is not valid UTF-8.") from exc
     if case.config.platform != platform:
         raise ConfigurationError("Case platform mismatch.")
+    mapping = _publication_mapping(candidate_path, case, recovered=recovered)
+    if publication_bytes is not None:
+        case = _recovered_publication_case(candidate_path, case, publication_bytes)
+    coordinate_violations = _find_absolute_coordinate_commands(list(case.commands))
+    if coordinate_violations:
+        summary_items = ", ".join(f"step {item['command_index'] + 1} ({item['alias']}: {', '.join(item['fields'])})" for item in coordinate_violations[:5])
+        raise ConfigurationError(
+            f"{ABSOLUTE_COORDINATE_RECORDING_MESSAGE} Detected: {summary_items}.",
+            context={"code": ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE},
+        )
     case = case.model_copy(update={"config": case.config.model_copy(update={"name": name})})
     content = FsqCaseSerializer(build_capability_registry(platform=platform).snapshot()).serialize(case)
+    if candidate_path.read_bytes() != candidate_bytes:
+        raise ConfigurationError("Recording source changed during publication.")
     outcome = "created"
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -560,30 +895,96 @@ def publish_recorded_case(*, candidate_path: Path, destination_directory: Path, 
                 if destination.read_bytes() != content:
                     return None, "conflict"
                 outcome = "unchanged"
-        _append_publication_lineage(candidate_path, candidate_bytes, destination, content)
+        if mapping is not None:
+            _append_publication_lineage(candidate_path, candidate_digest, destination, content, mapping)
     except OSError:
         return None, "failed"
     return destination, outcome
 
 
-def _append_publication_lineage(candidate_path, candidate_bytes, destination, content):
-    from .runs import RunLifecycleService
+def _publication_mapping(candidate_path: Path, case: FsqCase, *, recovered: bool) -> list[dict[str, Any]] | None:
+    from .runs import RunLifecycleService, load_run_metadata
 
     root = candidate_path.parent.resolve()
     recording_path = root / "recording.json"
-    if not recording_path.is_file():
-        return
-    if candidate_path.is_symlink() or recording_path.is_symlink() or candidate_path.read_bytes() != candidate_bytes:
+    if not recovered and not recording_path.is_file():
+        return None
+    if candidate_path.is_symlink() or recording_path.is_symlink():
         raise ConfigurationError("Recording source changed during publication.")
-    recording = json.loads(recording_path.read_text(encoding="utf-8"))
-    if not recording.get("source_run_id") and not recording.get("command_mapping"):
-        return
+    try:
+        recording = json.loads(recording_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigurationError("Recording manifest is unavailable or invalid.") from exc
+    if not isinstance(recording, dict):
+        raise ConfigurationError("Recording manifest is invalid.")
+    if not recovered and not recording.get("source_run_id") and not recording.get("command_mapping"):
+        return None
     mapping = recording.get("command_mapping")
-    case = FsqCaseLoader().load_text(candidate_bytes.decode("utf-8"), candidate_path)
     if recording.get("source_run_id") != root.name or not isinstance(mapping, list):
         raise ConfigurationError("Recording source identity is invalid.")
-    if mapping and [item.get("command_index") for item in mapping] != list(range(len(case.commands))):
+    if (recovered or mapping) and (
+        len(mapping) != len(case.commands) or any(not isinstance(item, dict) or type(item.get("command_index")) is not int or item["command_index"] != index for index, item in enumerate(mapping))
+    ):
         raise ConfigurationError("Recording command mapping is invalid.")
+    if recovered:
+        if any(
+            not all(isinstance(item.get(key), str) and 0 < len(item[key]) <= 2000 for key in ("source_step_id", "step_execution_id"))
+            or not isinstance(item.get("invocation_path"), list)
+            or not item["invocation_path"]
+            or any(not isinstance(part, str) or len(part) > 2000 for part in item["invocation_path"])
+            for item in mapping
+        ):
+            raise ConfigurationError("Recovered recording is missing valid command-to-execution links.")
+        facts = (recording.get("status"), recording.get("source_status"), recording.get("validation_status"), recording.get("draft"))
+        if facts[:3] != ("recorded", "success", "passed") or facts[3] is not False:
+            raise ConfigurationError("Recovered recording is not a validated passing candidate.")
+        if (root / "run.json").is_symlink() or (root / "execution-result.json").is_symlink():
+            raise ConfigurationError("Recovered Run execution facts must remain inside the Run.")
+        try:
+            metadata = load_run_metadata(root)
+            frozen = RunLifecycleService.load_result(root)
+        except (OSError, ValueError) as exc:
+            raise ConfigurationError("Recovered Run execution facts are unavailable or invalid.") from exc
+        expected = (root.name, case.config.platform, "explore", "success")
+        if (
+            (metadata.run_id, metadata.platform, metadata.mode, metadata.status) != expected
+            or (frozen.run_id, frozen.platform, frozen.mode, frozen.outcome) != expected
+            or metadata.source.kind != "goal"
+            or metadata.execution_result != "execution-result.json"
+            or metadata.artifacts.candidate_case != candidate_path.name
+        ):
+            raise ConfigurationError("Recovered recording is not bound to a passing Explore Run.")
+        steps = {step_id: step for step in frozen.steps if isinstance((step_id := step.get("step_execution_id") or step.get("step_id")), str)}
+        for item in mapping:
+            step = steps.get(item["step_execution_id"])
+            if step is None or step.get("source_step_id") != item["source_step_id"] or step.get("invocation_path") != item["invocation_path"]:
+                raise ConfigurationError("Recovered recording command links do not match the frozen execution.")
+        mapping = [{key: item[key] for key in ("command_index", "source_step_id", "step_execution_id", "invocation_path")} for item in mapping]
+    if (root / "saved-cases").is_symlink() or (root / "lineage.jsonl").is_symlink():
+        raise ConfigurationError("Saved Case provenance must remain inside its Run.")
+    return mapping
+
+
+def _recovered_publication_case(candidate_path: Path, candidate: FsqCase, content: bytes) -> FsqCase:
+    try:
+        published = FsqCaseLoader().load_text(content.decode("utf-8"), candidate_path)
+    except UnicodeError as exc:
+        raise ConfigurationError("Recovered publication is not valid UTF-8.") from exc
+    config = candidate.config
+    app_id = config.app_id
+    if app_id and (PureWindowsPath(app_id).drive or "\\" in app_id or "/" in app_id):
+        config = config.model_copy(update={"app_id": None})
+    expected = yaml.safe_dump({"config": config.model_dump(mode="json"), "commands": candidate.commands}, sort_keys=True)
+    actual = yaml.safe_dump({"config": published.config.model_dump(mode="json"), "commands": published.commands}, sort_keys=True)
+    if expected != actual:
+        raise ConfigurationError("Recovered publication may only remove a Sandbox application path; it cannot change the Case commands or other metadata.")
+    return published
+
+
+def _append_publication_lineage(candidate_path: Path, candidate_digest: str, destination: Path, content: bytes, mapping: list[dict[str, Any]]) -> None:
+    from .runs import RunLifecycleService
+
+    root = candidate_path.parent.resolve()
     digest = hashlib.sha256(content).hexdigest()
     snapshot_dir = root / "saved-cases"
     if snapshot_dir.is_symlink():
@@ -602,7 +1003,7 @@ def _append_publication_lineage(candidate_path, candidate_bytes, destination, co
         {
             "kind": "recording",
             "originating_run_id": root.name,
-            "candidate_digest": hashlib.sha256(candidate_bytes).hexdigest(),
+            "candidate_digest": candidate_digest,
             "candidate_path": candidate_path.name,
             "case_digest": digest,
             "saved_case_path": destination.name,
@@ -614,14 +1015,24 @@ def _append_publication_lineage(candidate_path, candidate_bytes, destination, co
     )
 
 
+def _ai_assertion_metadata(metadata: Any) -> dict[str, Any]:
+    harness_metadata = metadata.get("harness_metadata") if isinstance(metadata, dict) else None
+    assertion = harness_metadata.get("ai_assertion") if isinstance(harness_metadata, dict) else None
+    return assertion if isinstance(assertion, dict) else {}
+
+
 def _commands_from_evidence(bundle, collector):
     commands = []
     mapping = []
     for result in bundle.steps:
         invoke = next((phase for phase in result.phase_reports if phase.phase == "invoke"), None)
-        if result.status != "passed" or invoke is None:
+        if invoke is None:
             continue
         metadata = invoke.metadata
+        assertion = _ai_assertion_metadata(metadata)
+        unresolved = result.status == "incomplete" and assertion.get("outcome") == "inconclusive"
+        if result.status != "passed" and not unresolved:
+            continue
         replay = metadata.get("replay")
         if not isinstance(replay, dict) or replay.get("kind") != "fsq_command" or metadata.get("step_kind") in {"observation", "diagnostic"}:
             continue
@@ -636,6 +1047,8 @@ def _commands_from_evidence(bundle, collector):
         if not isinstance(alias, str) or not alias:
             continue
         collector._collect_runtime_secret_names(params)
+        if unresolved:
+            collector._retain_unverified(assertion, result.step_execution_id or result.step_id)
         commands.append({alias: params})
         mapping.append(
             {"command_index": len(commands) - 1, "source_step_id": result.source_step_id, "step_execution_id": result.step_execution_id or result.step_id, "invocation_path": result.invocation_path}

@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 from ._contracts import (
     AgentEngine,
@@ -33,7 +33,7 @@ from ._contracts import (
 def create_model_provider(
     *,
     base_url: str,
-    api_key: str,
+    api_key: str | Callable[[], Awaitable[str]],
     headers: Mapping[str, str] | None = None,
     model_name_is_deployment: bool = False,
     responses_profile: ResponsesCompatibilityProfile = "openai",

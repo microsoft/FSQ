@@ -6,27 +6,45 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-DetailStatus = Literal["ready", "unavailable", "error", "not_applicable"]
-SummaryStatus = Literal["ready", "partial", "unavailable"]
+DetailStatus = Literal["ready", "unavailable", "error", "not_applicable", "pending"]
+SummaryStatus = Literal["ready", "partial", "unavailable", "pending"]
+SandboxBackend = Literal["wsb"]
+SANDBOX_BACKEND_PLATFORMS: dict[SandboxBackend, Literal["windows"]] = {"wsb": "windows"}
+
+
+class PlatformDiagnosticContext(BaseModel):
+    """Explicit unresolved dependencies for shared, target-independent diagnosis."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    platform: Literal["android", "web", "windows", "macos", "ios"]
+    application_pending: bool = False
+    require_explicit_selection: bool = False
+    sandbox: SandboxBackend | None = None
+    target_id: str | None = Field(
+        default=None,
+        strict=True,
+        min_length=1,
+        max_length=256,
+        pattern=r"^[A-Za-z0-9_.:@-]+$",
+        description="Requested Android or iOS selection scope, not proof of device availability.",
+    )
+
+    @model_validator(mode="after")
+    def _mobile_scope_only(self):
+        if self.target_id is not None and self.platform not in {"android", "ios"}:
+            raise ValueError("target_id is supported only for Android and iOS.")
+        if self.sandbox is not None:
+            expected_platform = SANDBOX_BACKEND_PLATFORMS[self.sandbox]
+            if self.platform != expected_platform:
+                raise ValueError(f"--sandbox {self.sandbox} is supported only with --platform {expected_platform}.")
+        return self
 
 
 class DoctorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    current_directory: Path
-
-
-class RegisteredPlatformDoctorRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    workspace_name: str = Field(min_length=1, max_length=200)
-    platform: Literal["android", "web", "windows", "macos"]
+    sandbox: SandboxBackend | None = None
+    platform: Literal["android", "web", "windows", "macos", "ios"] | None = None
     user_config_root: Path | None = None
-    target_id: str | None = Field(default=None, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_.:@-]+$")
-
-    @model_validator(mode="after")
-    def _android_target_only(self):
-        if self.target_id is not None and self.platform != "android":
-            raise ValueError("target_id is Android-only.")
-        return self
 
 
 class DoctorStatusDetail(BaseModel):
@@ -68,24 +86,20 @@ class DoctorCommands(BaseModel):
 
 class DoctorPlatformResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    platform: Literal["android", "web", "windows", "macos"]
+    platform: Literal["android", "web", "windows", "macos", "ios"]
     target_id: str | None = None
     status: SummaryStatus
     prerequisites: tuple[DoctorPrerequisite, ...] = ()
     checks: DoctorChecks
     commands: DoctorCommands
-
-
-class DoctorWorkspaceSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    name: str
-    root: Path
-    status: Literal["ready"] = "ready"
+    identification: DoctorStatusDetail | None = Field(default=None, exclude_if=lambda value: value is None)
+    preparation: DoctorStatusDetail | None = Field(default=None, exclude_if=lambda value: value is None)
+    checked_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DoctorResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     status: SummaryStatus
-    workspace: DoctorWorkspaceSummary
     platforms: tuple[DoctorPlatformResult, ...]
     actions: tuple[str, ...]
+    warnings: tuple[str, ...] = ()

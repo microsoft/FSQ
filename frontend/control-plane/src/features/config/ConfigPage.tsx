@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ControlPlaneClient } from '../../api/controlPlaneClient';
-import type { AzureConfigPayload, ConfigResponse, DeepSeekConfigPayload, GoogleGeminiConfigPayload, KimiConfigPayload, OpenAIConfigPayload } from '../../api/types';
+import type { AzureConfigPayload, ConfigResponse, DeepSeekConfigPayload, GoogleGeminiConfigPayload, KimiConfigPayload, KimiRegion, OpenAIConfigPayload } from '../../api/types';
+import { ApiKeyConfigForm, type ApiKeyDraftPayload } from './components/ApiKeyConfigForm';
 import { AzureConfigForm } from './components/AzureConfigForm';
-import { DeepSeekConfigForm } from './components/DeepSeekConfigForm';
-import { OpenAIConfigForm } from './components/OpenAIConfigForm';
-import { GoogleGeminiConfigForm } from './components/GoogleGeminiConfigForm';
-import { KimiConfigForm, type KimiDraftPayload } from './components/KimiConfigForm';
 import { ConnectionResultDialog } from './components/ConnectionResultDialog';
 import { ProviderDialog } from './components/ProviderDialog';
+import { DialogFrame } from './components/DialogFrame';
 import { useProviderConfig } from './hooks/useProviderConfig';
 
 interface ConfigPageProps {
@@ -15,6 +13,12 @@ interface ConfigPageProps {
   onDirtyChange?: (dirty: boolean) => void;
   onSavePendingChange?: (pending: boolean) => void;
   onSaveUncertainChange?: (uncertain: boolean) => void;
+}
+
+interface KimiDraftPayload {
+  region: KimiRegion | '';
+  modelName: string;
+  apiKey: string;
 }
 
 type ConfigDraft =
@@ -30,7 +34,10 @@ function persistedDraft(config: ConfigResponse | null): ConfigDraft | null {
   if (!config?.configured) return null;
   const provider = config.provider;
   if (provider.type === 'openai') return { type: 'openai', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
-  if (provider.type === 'azure_openai') return { type: 'azure_openai', payload: { baseUrl: provider.baseUrl, modelName: provider.modelName, apiKey: provider.apiKey } };
+  if (provider.type === 'azure_openai') {
+    if (provider.authMode === 'credential') return null;
+    return { type: 'azure_openai', payload: { baseUrl: provider.baseUrl, modelName: provider.modelName, apiKey: provider.apiKey } };
+  }
   if (provider.type === 'deepseek') return { type: 'deepseek', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
   if (provider.type === 'google_gemini') return { type: 'google_gemini', payload: { modelName: provider.modelName, apiKey: provider.apiKey } };
   if (provider.type === 'kimi') return { type: 'kimi', payload: { region: provider.region, modelName: provider.modelName, apiKey: provider.apiKey } };
@@ -62,15 +69,20 @@ function copyDraft(draft: ConfigDraft | null): ConfigDraft | null {
 export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveUncertainChange }: ConfigPageProps) {
   const provider = useProviderConfig(client);
   const connectionOpener = useRef<HTMLElement | null>(null);
+  const githubModelOpener = useRef<HTMLButtonElement | null>(null);
   const [draft, setDraft] = useState<ConfigDraft | null>(null);
   const appliedConfig = useRef<ConfigResponse | null>(null);
   const [providerDialogOpen, setProviderDialogOpen] = useState(false);
+  const [providerDialogInitialStep, setProviderDialogInitialStep] = useState<'choice' | 'github'>('choice');
+  const [githubModelDialogOpen, setGithubModelDialogOpen] = useState(false);
+  const [githubModelSelection, setGithubModelSelection] = useState('');
   const loadedProvider = provider.config.data?.configured ? provider.config.data.provider : null;
   const loadedDraft = useMemo(() => persistedDraft(provider.config.data), [provider.config.data]);
   const dirty = draft !== null && (loadedDraft?.type === draft.type ? !sameDraft(draft, loadedDraft) : draftHasValue(draft));
-  const replacementDraft = draft !== null && loadedProvider !== null && loadedProvider.type !== draft.type;
+  const replacementDraft = draft !== null && loadedProvider !== null && loadedDraft?.type !== draft.type;
   const recoveryBlocked = provider.saveRecovery === 'loading' || provider.saveRecovery === 'unavailable';
-  const saveUncertain = provider.saveRecovery !== 'none';
+  const recoveryNotice = provider.saveRecovery !== 'none';
+  const saveUncertain = recoveryBlocked;
   const deviceBusy = provider.deviceFlowPending !== null;
 
   useEffect(() => {
@@ -79,7 +91,7 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
     if (provider.saveRecovery !== 'none') return;
     setDraft(copyDraft(loadedDraft));
   }, [loadedDraft, provider.config.data, provider.saveRecovery]);
-  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
+  useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
   useEffect(() => { onSavePendingChange?.(provider.savePending); return () => onSavePendingChange?.(false); }, [provider.savePending, onSavePendingChange]);
   useEffect(() => { onSaveUncertainChange?.(saveUncertain); return () => onSaveUncertainChange?.(false); }, [saveUncertain, onSaveUncertainChange]);
   useEffect(() => {
@@ -107,7 +119,27 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
     if (recoveryBlocked || !confirmDiscard()) return;
     discardDraft();
     void provider.clearDeviceFlow();
+    setProviderDialogInitialStep('choice');
     setProviderDialogOpen(true);
+  };
+  const signInAgain = () => {
+    if (recoveryBlocked || provider.savePending || deviceBusy || provider.testPending) return;
+    setGithubModelDialogOpen(false);
+    provider.clearGithubModels();
+    setProviderDialogInitialStep('github');
+    setProviderDialogOpen(true);
+    void provider.startGithub();
+  };
+  const reloadGithubModels = () => {
+    setGithubModelSelection('');
+    void provider.loadGithubModels().then((models) => {
+      if (models?.models.some((model) => model.id === models.modelName)) setGithubModelSelection(models.modelName);
+    });
+  };
+  const changeGithubModel = () => {
+    if (recoveryBlocked || provider.savePending || deviceBusy || provider.testPending) return;
+    setGithubModelDialogOpen(true);
+    reloadGithubModels();
   };
   const cancelDraft = () => {
     if (confirmDiscard()) discardDraft();
@@ -193,8 +225,8 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
     setProviderDialogOpen(false);
   };
 
-  if (provider.config.state === 'loading' && !provider.config.data && !saveUncertain) return <div className="config-page"><p className="config-loading" role="status">Loading Provider configuration...</p></div>;
-  if (provider.config.error && !provider.config.data && !saveUncertain) {
+  if (provider.config.state === 'loading' && !provider.config.data && !recoveryNotice) return <div className="config-page"><p className="config-loading" role="status">Loading Provider configuration...</p></div>;
+  if (provider.config.error && !provider.config.data && !recoveryNotice) {
     const unavailable = provider.config.error.code === 'config_unavailable';
     return <div className="config-page"><section className="config-state" aria-labelledby="config-error-title">
       <p className="config-eyebrow">{unavailable ? 'Local access required' : 'Configuration unavailable'}</p>
@@ -206,65 +238,104 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
 
   const configured = provider.config.data?.configured === true;
   const discoveryLoading = provider.openaiModels.state === 'loading' || provider.deepseekModels.state === 'loading' || provider.geminiModels.state === 'loading' || provider.kimiModels.state === 'loading';
-  const canTest = configured && !dirty && !replacementDraft && !provider.savePending && !deviceBusy && !provider.testPending && !recoveryBlocked && !discoveryLoading;
+  const githubDiscoveryLoading = provider.githubModels.state === 'loading';
+  const isAzureCredential = loadedProvider?.type === 'azure_openai' && loadedProvider.authMode === 'credential';
+  const isGithubGhCli = loadedProvider?.type === 'github_copilot' && loadedProvider.authMode === 'gh_cli';
+  const canTest = configured && !dirty && !replacementDraft && !provider.savePending && !deviceBusy && !provider.testPending && !recoveryBlocked && !discoveryLoading && !githubDiscoveryLoading;
+
+  const renderApiKeyForm = (activeDraft: Exclude<ConfigDraft, { type: 'azure_openai' }>) => {
+    const models = activeDraft.type === 'openai' ? provider.openaiModels
+      : activeDraft.type === 'deepseek' ? provider.deepseekModels
+        : activeDraft.type === 'google_gemini' ? provider.geminiModels
+          : provider.kimiModels;
+    const handleChange = (next: ApiKeyDraftPayload) => {
+      if (activeDraft.type === 'kimi') {
+        const nextKimi: KimiDraftPayload = { region: next.region ?? '', modelName: next.modelName, apiKey: next.apiKey };
+        if (nextKimi.region !== activeDraft.payload.region || nextKimi.apiKey !== activeDraft.payload.apiKey) provider.clearKimiModels();
+        setDraft({ type: 'kimi', payload: nextKimi });
+        return;
+      }
+      const nextSimple = { modelName: next.modelName, apiKey: next.apiKey };
+      if (nextSimple.apiKey !== activeDraft.payload.apiKey) {
+        if (activeDraft.type === 'openai') provider.clearOpenAIModels();
+        else if (activeDraft.type === 'deepseek') provider.clearDeepSeekModels();
+        else provider.clearGeminiModels();
+      }
+      setDraft({ type: activeDraft.type, payload: nextSimple } as ConfigDraft);
+    };
+    const handleLoadModels = () => {
+      if (activeDraft.type === 'openai') void loadOpenAIModels();
+      else if (activeDraft.type === 'deepseek') void loadDeepSeekModels();
+      else if (activeDraft.type === 'google_gemini') void loadGeminiModels();
+      else void loadKimiModels();
+    };
+    const handleSave = () => {
+      if (activeDraft.type === 'openai') void provider.saveOpenAI(activeDraft.payload);
+      else if (activeDraft.type === 'deepseek') void provider.saveDeepSeek(activeDraft.payload);
+      else if (activeDraft.type === 'google_gemini') void provider.saveGemini(activeDraft.payload);
+      else if (activeDraft.payload.region) void provider.saveKimi({ ...activeDraft.payload, region: activeDraft.payload.region } satisfies KimiConfigPayload);
+    };
+    return <ApiKeyConfigForm
+      key={activeDraft.type}
+      providerType={activeDraft.type}
+      draft={activeDraft.payload}
+      configured={loadedProvider?.type === activeDraft.type}
+      dirty={dirty}
+      models={models}
+      blocked={recoveryBlocked}
+      savePending={provider.savePending}
+      saveError={provider.saveError}
+      testPending={provider.testPending}
+      canTest={canTest}
+      onChange={handleChange}
+      onLoadModels={handleLoadModels}
+      onSave={handleSave}
+      onCancel={cancelDraft}
+      onChangeProvider={openProviderDialog}
+      onTest={testConnection}
+    />;
+  };
+
   return <div className="config-page">
-    {saveUncertain && <div className="config-recovery" role="status">
+    {recoveryNotice && <div className="config-recovery" role="status">
       <strong>The save result could not be confirmed.</strong>
       <p>{provider.saveRecovery === 'loading' ? 'Reading current configuration...' : provider.saveRecovery === 'unavailable' ? 'Current configuration is unavailable. Changes remain blocked.' : 'Current configuration reloaded. The earlier request may still complete. Remaining changes are unsaved.'}</p>
       <button className="button" type="button" disabled={provider.savePending || provider.saveRecovery === 'loading'} onClick={() => void provider.reconcileConfig()}>Reload configuration</button>
     </div>}
     {provider.config.error && <div className="config-error" role="alert"><strong>{provider.config.error.message}</strong><span>{provider.config.error.action}</span></div>}
-    {draft?.type === 'kimi' ? <KimiConfigForm draft={draft.payload} configured={loadedProvider?.type === 'kimi'} dirty={dirty}
-      models={provider.kimiModels} blocked={recoveryBlocked} savePending={provider.savePending} saveError={provider.saveError}
-      testPending={provider.testPending} canTest={canTest}
-      onChange={payload => {
-        if (payload.region !== draft.payload.region || payload.apiKey !== draft.payload.apiKey) provider.clearKimiModels();
-        setDraft({ type: 'kimi', payload });
-      }}
-      onLoadModels={() => void loadKimiModels()}
-      onSave={() => {
-        if (!draft.payload.region) return;
-        void provider.saveKimi({ ...draft.payload, region: draft.payload.region } satisfies KimiConfigPayload);
-      }}
-      onCancel={cancelDraft} onChangeProvider={openProviderDialog} onTest={testConnection}
-    /> : draft?.type === 'google_gemini' ? <GoogleGeminiConfigForm draft={draft.payload} configured={loadedProvider?.type === 'google_gemini'} dirty={dirty}
-      models={provider.geminiModels} blocked={recoveryBlocked} savePending={provider.savePending} saveError={provider.saveError}
-      testPending={provider.testPending} canTest={canTest}
-      onChange={payload => {
-        if (payload.apiKey !== draft.payload.apiKey) provider.clearGeminiModels();
-        setDraft({ type: 'google_gemini', payload });
-      }}
-      onLoadModels={() => void loadGeminiModels()} onSave={() => void provider.saveGemini(draft.payload)}
-      onCancel={cancelDraft} onChangeProvider={openProviderDialog} onTest={testConnection}
-    /> : draft?.type === 'deepseek' ? <DeepSeekConfigForm draft={draft.payload} configured={loadedProvider?.type === 'deepseek'} dirty={dirty}
-      models={provider.deepseekModels} blocked={recoveryBlocked} savePending={provider.savePending} saveError={provider.saveError}
-      testPending={provider.testPending} canTest={canTest}
-      onChange={payload => {
-        if (payload.apiKey !== draft.payload.apiKey) provider.clearDeepSeekModels();
-        setDraft({ type: 'deepseek', payload });
-      }}
-      onLoadModels={() => void loadDeepSeekModels()} onSave={() => void provider.saveDeepSeek(draft.payload)}
-      onCancel={cancelDraft} onChangeProvider={openProviderDialog} onTest={testConnection}
-    /> : draft?.type === 'openai' ? <OpenAIConfigForm draft={draft.payload} configured={loadedProvider?.type === 'openai'} dirty={dirty}
-      models={provider.openaiModels} blocked={recoveryBlocked} savePending={provider.savePending} saveError={provider.saveError}
-      testPending={provider.testPending} canTest={canTest}
-      onChange={payload => {
-        if (payload.apiKey !== draft.payload.apiKey) provider.clearOpenAIModels();
-        setDraft({ type: 'openai', payload });
-      }}
-      onLoadModels={() => void loadOpenAIModels()} onSave={() => void provider.saveOpenAI(draft.payload)}
-      onCancel={cancelDraft} onChangeProvider={openProviderDialog} onTest={testConnection}
-    /> : draft?.type === 'azure_openai' ? <AzureConfigForm
-      draft={draft.payload} configured={loadedProvider?.type === 'azure_openai'} dirty={dirty} savePending={provider.savePending} blocked={recoveryBlocked}
+    {draft && draft.type !== 'azure_openai' ? renderApiKeyForm(draft) : draft?.type === 'azure_openai' ? <AzureConfigForm
+      draft={draft.payload} configured={loadedDraft?.type === 'azure_openai'} dirty={dirty} savePending={provider.savePending} blocked={recoveryBlocked}
       saveError={provider.saveError} testPending={provider.testPending} canTest={canTest} onChange={payload => setDraft({ type: 'azure_openai', payload })}
       onSave={() => void provider.saveAzure(draft.payload)} onCancel={cancelDraft} onChangeProvider={openProviderDialog}
       onTest={testConnection}
-    /> : loadedProvider?.type === 'github_copilot' ? <section className="config-provider" aria-labelledby="github-provider-title">
+    /> : isAzureCredential ? <section className="config-provider" aria-labelledby="azure-credential-provider-title">
       <div className="config-section-heading">
-        <div><p className="config-eyebrow">Active provider</p><h1 id="github-provider-title">GitHub Copilot GPT authenticated</h1></div>
-        <button className="button" type="button" disabled={recoveryBlocked || provider.savePending} onClick={openProviderDialog}>Change provider</button>
+        <div><p className="config-eyebrow">Active provider</p><h1 id="azure-credential-provider-title">Azure OpenAI</h1></div>
+        <button className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || discoveryLoading || provider.testPending} onClick={openProviderDialog}>Change provider</button>
       </div>
-      <dl className="provider-details"><div><dt>Provider</dt><dd>GitHub Copilot GPT</dd></div><div><dt>Model</dt><dd className="mono">{loadedProvider.modelName}</dd></div><div><dt>Status</dt><dd><span className="config-status-dot" />Authenticated</dd></div></dl>
+      <dl className="provider-details">
+        <div><dt>Provider</dt><dd>Azure OpenAI</dd></div>
+        <div><dt>Authentication</dt><dd>Azure Credential (DefaultAzureCredential)</dd></div>
+        <div><dt>Base URL</dt><dd className="mono">{loadedProvider.baseUrl}</dd></div>
+        <div><dt>Model</dt><dd className="mono">{loadedProvider.modelName}</dd></div>
+      </dl>
+      <p className="field-help">Azure Credential mode is read-only in Settings. Configure or update it from the CLI with <code className="mono">fsq providers configure azure_openai --credential</code>.</p>
+      <div className="config-test-actions"><div><strong>Connection check</strong><span>Send a fixed minimal request using only the saved configuration.</span></div><button className="button" type="button" disabled={!canTest} onClick={testConnection}>{provider.testPending ? 'Testing...' : 'Test connection'}</button></div>
+    </section> : loadedProvider?.type === 'github_copilot' ? <section className="config-provider" aria-labelledby="github-provider-title">
+      <div className="config-section-heading">
+        <div><p className="config-eyebrow">Active provider</p><h1 id="github-provider-title">GitHub Copilot GPT</h1></div>
+        <button className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || githubDiscoveryLoading || provider.testPending} onClick={openProviderDialog}>Change provider</button>
+      </div>
+      <dl className="provider-details">
+        <div><dt>Provider</dt><dd>GitHub Copilot GPT</dd></div>
+        <div><dt>Authentication</dt><dd>{isGithubGhCli ? 'GitHub CLI (gh)' : 'GitHub OAuth (Device Flow)'}</dd></div>
+        <div><dt>Model</dt><dd className="mono">{loadedProvider.modelName}</dd></div>
+      </dl>
+      {isGithubGhCli && <p className="field-help">GitHub CLI (gh) authentication is managed in your terminal. Run <code className="mono">gh auth login</code> or <code className="mono">gh auth switch</code> to sign in or change accounts.</p>}
+      <div className="config-dialog-actions">
+        <button ref={githubModelOpener} className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || githubDiscoveryLoading || provider.testPending} onClick={changeGithubModel}>Change model</button>
+        {!isGithubGhCli && <button className="button" type="button" disabled={recoveryBlocked || provider.savePending || deviceBusy || githubDiscoveryLoading || provider.testPending} onClick={signInAgain}>Sign in again / Change account</button>}
+      </div>
       <div className="config-test-actions"><div><strong>Connection check</strong><span>Send a fixed minimal request using only the saved configuration.</span></div><button className="button" type="button" disabled={!canTest} onClick={testConnection}>{provider.testPending ? 'Testing...' : 'Test connection'}</button></div>
     </section> : <section className="config-state" aria-labelledby="empty-config-title">
       <p className="config-eyebrow">Model provider</p><h1 id="empty-config-title">No Provider configured</h1>
@@ -281,7 +352,31 @@ export function ConfigPage({ client, onDirtyChange, onSavePendingChange, onSaveU
       onStartGithub={provider.startGithub} onRetryModels={provider.retryGithubModels}
       onSaveModel={provider.saveGithubModel} onCancelAuthentication={cancelAuthentication}
       onClose={() => void closeProviderDialog()}
+      initialStep={providerDialogInitialStep}
+      replacement={loadedProvider?.type === 'github_copilot'}
     />}
+    {githubModelDialogOpen && <DialogFrame title="Change GitHub Copilot model" returnFocus={githubModelOpener.current} closeDisabled={provider.savePending || recoveryBlocked} onClose={() => {
+      if (provider.savePending || recoveryBlocked) return;
+      provider.clearGithubModels();
+      setGithubModelDialogOpen(false);
+    }}>
+      {provider.githubModels.state === 'loading' && <p role="status">Loading models using the saved GitHub account…</p>}
+      {provider.githubModels.state === 'ready' && (provider.githubModels.data.models.length ? <form onSubmit={(event) => {
+        event.preventDefault();
+        void provider.saveSavedGithubModel(githubModelSelection).then((saved) => {
+          if (saved) setGithubModelDialogOpen(false);
+        });
+      }}>
+        <div className="config-field"><label htmlFor="saved-github-model">Model</label><select id="saved-github-model" required value={githubModelSelection} onChange={(event) => setGithubModelSelection(event.target.value)}>
+          <option value="">Select a model</option>
+          {provider.githubModels.data.models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}
+        </select><small>Models available to the saved GitHub account.</small></div>
+        {provider.saveError && <div className="config-error" role="alert"><strong>{provider.saveError.message}</strong><span>{provider.saveError.action}</span></div>}
+        <div className="config-dialog-actions"><button className="button" type="button" disabled={provider.savePending} onClick={() => { provider.clearGithubModels(); setGithubModelDialogOpen(false); }}>Cancel</button><button className="button button--primary" type="submit" disabled={provider.savePending || !githubModelSelection || githubModelSelection === provider.githubModels.data.modelName}>{provider.savePending ? 'Saving…' : 'Save'}</button></div>
+      </form> : <><div className="config-error" role="status"><strong>No eligible models are available.</strong><span>The saved Provider is unchanged.</span></div><button className="button" type="button" onClick={reloadGithubModels}>Retry models</button></>)}
+      {provider.githubModels.state === 'error' && <><div className="config-error" role="alert"><strong>{provider.githubModels.error.message}</strong><span>{provider.githubModels.error.action}</span></div><button className="button" type="button" onClick={reloadGithubModels}>Retry models</button></>}
+      {provider.githubModels.state === 'sign_in_required' && <><div className="config-error" role="alert"><strong>{provider.githubModels.error.message}</strong><span>{provider.githubModels.error.action}</span></div>{isGithubGhCli ? <button className="button" type="button" onClick={reloadGithubModels}>Retry models</button> : <button className="button button--primary" type="button" onClick={signInAgain}>Sign in with GitHub</button>}</>}
+    </DialogFrame>}
     {provider.connectionResult && <ConnectionResultDialog result={provider.connectionResult} onClose={provider.dismissConnectionResult} returnFocus={connectionOpener.current} />}
   </div>;
 }

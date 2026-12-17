@@ -43,15 +43,15 @@ Before writing or updating any `SPEC.md`, apply this filter:
 ```text
 explicit /spec-driven <confirmed-design-document-path | direct-project-change-request>
   -> resolve and clarify the input
-  -> read current SPEC and implementation evidence
+  -> read relevant module SPEC.md and relevant root SPEC.md sections + implementation evidence
   -> determine whether a SPEC delta is required
   -> if required: update root/module SPEC.md and get user confirmation
   -> if none: record existing-SPEC and defect evidence
+  -> classify audit path: Fast-Path vs Standard independent audit
   -> implement against confirmed SPEC.md
-  -> run verification
-  -> run the first complete spec-implementation-audit
-  -> batch-fix complete finding set
-  -> from round 2, audit only the previous round's finding repairs
+  -> run local Ruff + affected-scope focused tests until green (mandatory pre-audit gate)
+  -> if Fast-Path: main Agent inspects diff against SPEC/scope and completes
+  -> if Standard: freeze pending-review snapshot -> run independent bidirectional audit (exception-only report) -> batch-fix findings -> repair-only re-verify + re-audit
   -> final report
 ```
 
@@ -65,7 +65,7 @@ If the input resolves to a design document path, require the document to exist a
 docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md
 ```
 
-If the input is not a design document path, treat the complete prompt argument as the direct project change request. Read enough current implementation, tests, and local documentation to remove material ambiguity. Ask focused questions when two materially different implementations remain possible, but do not require a separate design document.
+If the input is not a design document path, treat the complete prompt argument as the direct project change request. Read enough current implementation, tests, and local documentation to remove material ambiguity. Resolve ordinary technical choices through evidence and Tech Lead coordination; ask focused user questions only for unresolved product, scope, risk, or authorization decisions. Do not require a separate design document or infer missing SPEC confirmation.
 
 A design document or direct request is input to the SPEC-delta decision, not final project implementation authority. Project code must be implemented against current confirmed `SPEC.md` files.
 
@@ -73,7 +73,7 @@ When translating a design document into SPEC updates, copy only the resulting cu
 
 ## SPEC Delta Decision
 
-Before modifying non-SPEC project files, read the root and relevant module specs plus enough implementation and verification evidence to classify the request.
+Before modifying non-SPEC project files, read the relevant module `SPEC.md` files and the relevant sections of root `SPEC.md` plus enough implementation and verification evidence to classify the request.
 
 A no-SPEC-delta path is allowed only when all of these are true:
 
@@ -85,6 +85,24 @@ A no-SPEC-delta path is allowed only when all of these are true:
 Record the no-SPEC-delta decision before implementation with precise SPEC references, defect evidence, and the boundaries expected to remain unchanged. A user label such as `bugfix` or `no-spec-delta` is not proof and does not control this decision.
 
 If any condition is unproven, current SPEC is missing or wrong, or the requested behavior conflicts with SPEC, a SPEC delta is required. Update the relevant current-fact specs and get user confirmation before modifying non-SPEC project files. Never add artificial SPEC text solely to manufacture a delta.
+
+## Fast-Path Lightweight Channel
+
+A change qualifies for **Fast-Path** only when it requires no SPEC delta (or updates only non-contract release/documentation metadata) and falls strictly within one or more of these bounded categories:
+
+- Pure version bumps or package/release metadata preparation.
+- User/developer documentation, `CHANGELOG`, or release notes updates.
+- Pure test repairs, test isolation adjustments, or cross-platform skip/marker fixes that do not weaken contract assertions.
+- Pure formatting or lint remediation preserving runtime behavior and public exports.
+- Localized `no-SPEC-delta` bug fixes that do NOT touch public interfaces, security or privacy boundaries, session/process/device lifecycle, runtime dependencies, or publication/release permissions.
+
+If any part of the diff touches an excluded boundary or requires a behavioral SPEC delta, Fast-Path is disallowed; use the Standard independent audit lifecycle.
+
+When Fast-Path applies:
+
+1. Complete implementation within the declared scope.
+2. Pass the local pre-review verification gate (pinned Ruff lint/format checks where Python is touched, plus focused tests for affected modules and direct consumers, or equivalent frontend/build checks).
+3. Exempt the independent `Reviewer` subagent: the main Agent (or Tech Lead) directly inspects the exact `git diff` against the recorded SPEC basis and task scope, confirms no excluded boundary was crossed, and proceeds to the final report.
 
 ## Python Architecture Integration
 
@@ -157,7 +175,7 @@ Frontend rules do not create a new user entry point and must not be fetched from
 
 ### New module or feature
 
-1. Read root `SPEC.md` and relevant module `SPEC.md` files.
+1. Read relevant module `SPEC.md` files and relevant sections of root `SPEC.md`.
 2. Read the resolved design document or direct project change request.
 3. Decide which module owns the feature, or whether a new module is needed.
 4. For Python work, choose the Python architecture level and write the rationale into SPEC.
@@ -170,7 +188,7 @@ Frontend rules do not create a new user entry point and must not be fetched from
 
 ### Existing functionality change
 
-1. Read root `SPEC.md` and current module specs for every touched module.
+1. Read current module specs for every touched module and relevant sections of root `SPEC.md`.
 2. Read the resolved design document or direct project change request.
 3. Determine impact: public interface, module contract, internal-only, or cross-module dependency change.
 4. Apply the SPEC delta decision rules.
@@ -214,76 +232,68 @@ Do not add `Testing Contract` or `Design Decisions` as default sections for new 
 
 After required project SPEC confirmation or a recorded no-SPEC-delta decision:
 
-1. Re-read confirmed root/module specs.
+1. Re-read confirmed module specs and relevant root `SPEC.md` sections.
 2. Implement only what the confirmed specs require.
 3. If implementation reveals a missing or wrong SPEC decision, stop and update SPEC first.
 4. Keep edits scoped to affected modules and tests.
 5. For behavior changes, write or update tests before production code unless the user explicitly accepts a generated-code or throwaway exception.
 6. For frontend work, follow the confirmed framework/language contract and the staged frontend implementation rules; do not mix a partial migration into an existing exception.
-7. Run the repository's available verification commands and the applicable frontend verification checklist.
+7. Pass local Ruff validation and affected-scope focused tests before freezing a snapshot or dispatching Reviewer. Do not launch an independent audit while local checks are still running or failing.
 
 ## Agent Team Orchestration
 
 When the workspace agent team is available, Tech Lead is the coordinator for this workflow and uses the shared protocol in root `AGENTS.md`.
 
-1. Give PM the resolved request and authoritative references to clarify scope, non-goals, acceptance criteria, and Ready blockers.
-2. Use Designer only when the change affects user flow, interaction, visual state, accessibility, or user-facing failure handling.
+1. Tech Lead scopes and coordinates the task under the root team protocol; use PM only for unresolved goals, acceptance criteria, or product tradeoffs, not for every substantive change.
+2. Use Designer only for actual interaction or design choices, not merely because existing UI, CLI, accessibility, or failure behavior is touched.
 3. Tech Lead owns the SPEC-delta decision and all user confirmation gates. Read-only team output is advisory until persisted in an authorized authoritative file.
 4. After SPEC confirmation or a recorded no-SPEC-delta decision, give Developer one bounded implementation task at a time with exclusive file ownership and required verification.
-5. After implementation verification, Tech Lead creates and identifies the complete audit artifacts required below. Give Reviewer a fresh, independent task package that directs it to `.github/skills/spec-implementation-audit/SKILL.md`, the relevant SPEC files, and the complete artifact identities.
-6. Return implementation-fixable findings to the original Developer, then use Reviewer for the required repair-only audit. Tech Lead owns integration validation and the final Done decision.
+5. Before pending-review freeze, require local Ruff lint/format checks and affected-scope focused tests to be completely green. If the change qualifies for Fast-Path above, Tech Lead verifies the diff and targeted checks directly without spawning Reviewer.
+6. For Standard changes, Tech Lead freezes the snapshot (base commit or exact scoped `git diff` plus any in-scope untracked files) after local checks are green, and gives Reviewer a lean, independent task package pointing to `.github/skills/spec-implementation-audit/SKILL.md`, the affected module `SPEC.md` files and relevant root `SPEC.md` sections, authorized task scope, assigned review lane, and passed local verification results. Do not run local tests in parallel with dispatching Reviewer, and do not require Reviewer to read unrelated root `SPEC.md` sections or perform manual byte-size/entry-count/double-hash diff ceremony.
+7. Join audit results, resolve any authority/scope decisions, and return one implementation repair batch to the original Developer. After repairs pass local Ruff and affected focused tests, run repair-only Reviewer follow-up on the repair delta. Tech Lead owns integration validation and the final Done decision.
 
 If custom-agent invocation is unavailable, state that limitation and follow the same role separation directly. Do not pretend delegation occurred, and do not weaken the independent audit requirement.
 
 ## Project Audit Lifecycle
 
-After project implementation verification, `spec-driven` starts a complete project audit with `audit_mode=full`. This first pass independently establishes the full applicable-item inventory from the current SPEC inputs and complete current diff, then inspects every item before returning. Finding the first blocker must not end the pass, and implementation repair must not begin while the audit is still in progress.
+Local verification is a strict prerequisite gate, never a parallel background track alongside Reviewer dispatch:
 
-From round 2 onward, use `audit_mode=repair-only`: audit only the repairs for the previous round's findings. Carry unresolved findings forward, retain unaffected passing verdicts with unchanged evidence, and do not rebuild the complete inventory or search for unrelated new issues. The audit skill owns the detailed scope and verdict rules.
+1. Run pinned Ruff lint and format checks (when Python files are touched) and focused tests for affected modules and direct consumers (plus affected frontend typecheck/test/build checks when frontend files are touched).
+2. Do not freeze the audit snapshot or start `Reviewer` until local Ruff and affected-scope focused tests are green.
+3. If the task qualifies for Fast-Path, main Agent/Tech Lead performs direct diff verification against the recorded SPEC basis and scope without spawning an independent Reviewer.
+4. Otherwise, freeze the snapshot and run `audit_mode=full` with one independent combined Reviewer by default. Split into `forward` and `reverse` Reviewers only when substantial separate context addresses a concrete SPEC/acceptance-criterion risk that justifies the cost.
 
-### Audit Artifact And Identity Gate
+The first Standard audit independently checks both SPEC-to-code completeness/correctness and code-to-SPEC grounding/scope across the affected module `SPEC.md` files, relevant root `SPEC.md` sections, and exact diff, emitting an exception-only report (findings, unverified/out-of-scope items, and concise coverage declaration rather than exhaustive per-item pass tables). Finding the first blocker must not end the pass early.
 
-For the first worktree audit, create the complete tracked diff as a file directly through Git, such as `git diff HEAD --no-ext-diff --binary --output=<artifact>`. For a repair-only pass, create the complete repair delta through Git between the previous audited snapshot and the current snapshot, including new or deleted repair files. Never use terminal-captured stdout or a tool's overflow wrapper as the audit artifact.
+From round 2 onward, use `audit_mode=repair-only`: after the repair batch passes local Ruff and affected focused tests, audit only the previous round's finding repairs and reverse grounding of behaviors introduced by the repair delta. Carry unresolved and repair-introduced findings forward without rebuilding full inventories or re-auditing unchanged files.
 
-Before starting the reviewer:
+### Local Verification Gate
 
-1. Record the artifact's absolute path, SHA-256, byte size, and `diff --git` entry count.
-2. Record Git's complete changed-path inventory for the declared audit scope and verify its count and paths agree with the artifact.
-3. Verify that no in-scope untracked project file is omitted. Include each such file as a separate complete artifact with its path and SHA-256, or stop as `audit-blocked`.
-4. Give the reviewer the artifact identities and require it to validate them before auditing. A missing, truncated, wrapped, mismatched, or unreadable artifact is `audit-blocked`; do not substitute a live diff or an implementation summary.
-5. For repair-only passes, include the previous independent report and snapshot, map the repair delta to its finding IDs, and verify that code and SPEC evidence outside the repair scope is unchanged. Do not require the reviewer to re-audit unchanged content.
+Local verification targets diff impact: pinned Ruff lint/format validation plus focused pytest checks for changed modules, directly affected consumers, and relevant boundary/negative cases (and corresponding frontend/package checks when touched). GitHub Actions CI owns the complete pytest suite and cross-platform matrix; do not routinely run the full pytest suite locally.
 
-Treat the verified artifact identities as the audit snapshot. Do not intentionally edit in-scope project files while the audit is running. After a passing audit and immediately before claiming completion, regenerate the worktree artifacts with the same commands and compare their SHA-256 values and path inventory with the audited snapshot and inherited evidence. A mismatch blocks completion: re-verify and re-audit changed repairs, or ask for a scope decision if the changes are unrelated. Do not automatically restart a full audit. For an audited commit range, record the exact immutable base and head object ids instead of a worktree artifact hash.
+Agents may expand local checks only with a concrete evidence gap and a recorded reason the expansion closes it. Reuse verifiable raw results when inputs, environment, and coverage still match. Use check modes (`ruff check`, `ruff format --check`), not autofix or snapshot-update modes, once ready to freeze for review. Collect exact commands, exit status, and tested scope so Reviewer can consume the green verification summary and raw evidence without rerunning checks.
 
-Each audit result must declare its mode and contain precise SPEC references, concrete diff evidence, verdicts, repair ownership, complete coverage for that mode's scope, and the full finding status for that scope. A repair-only report accounts for every previous-round finding, including unresolved findings carried from earlier rounds. The only allowed early return is `audit-blocked` when required authority inputs, tools, or artifacts are unavailable. `audit-blocked` is not a passing verdict and does not consume a repair round.
+### Lean Snapshot And Reviewer Input
 
-After the complete result returns:
+Keep Reviewer inputs minimal and high-signal:
 
-1. Group all open findings by implementation repair, authority/human decision, or verification environment.
-2. Resolve authority/human decisions and verification-environment blockers before starting an implementation repair batch when they can change or prevent that repair.
-3. Repair all in-scope implementation-fixable blocking findings in one batch. Do not trigger another audit after only a partial repair.
-4. Complete the affected verification for the entire repair batch.
-5. Start an independent repair-only audit of the previous findings using their repair delta and relevant SPEC evidence. Do not reopen unrelated passing items or expand the pass into a new full audit.
-6. Repeat repair-only audit, complete repair, and verification rounds until no unresolved blocking findings remain, subject to the repair limit below.
+1. Identify the snapshot by base commit / commit range or exact scoped `git diff` (for example `git diff <base> -- <allowed-paths>`) plus explicit paths of any in-scope untracked project files. Account for pre-existing user work without overwriting or silently absorbing unrelated changes.
+2. Pass only the affected module `SPEC.md` files and the relevant sections of root `SPEC.md` (such as touched architecture edges or applicable Development Rules), confirmed SPEC delta evidence (or recorded `no-SPEC-delta` basis), authorized task scope, and the already-green local verification commands/results.
+3. Do not force Reviewer to read the entire root `SPEC.md` end-to-end when only specific sections apply, and do not generate temporary diff files solely to manually cross-check byte sizes, `diff --git` entry counts, or pre/post double SHA-256 regeneration ceremonies.
+4. Do not edit in-scope files while Reviewer is running. When no independent parallel work remains after dispatching Reviewer (or messaging an existing Reviewer for `repair-only`), end the turn and let the completion event resume execution—do not poll with `wait` or `proc://`. If a returned report exceeds inline preview limits, read it once via `:raw` rather than bare column-truncated `read`. Before claiming completion, confirm via `git status` / `git diff` that the worktree or commit HEAD still matches the reviewed state and passed local checks.
 
-The implementation agent may explain its repair but may not declare audit findings resolved. Only the independent reviewer determines whether each repair satisfies the previous finding. Supply the previous independent report as the follow-up scope, not a persuasive implementation summary.
+After the audit result returns:
 
-Run at most two automatic repair rounds; switching to repair-only mode does not reset this count. If the audit after the second repair round still has blocking findings, or one complete repair and re-audit round makes no substantive progress, pause automatic repair and present the complete current finding status, current evidence, attempted repair rounds, reviewer rationale, and concrete human decision options. The findings remain blocking until an allowed decision and any required project SPEC confirmation are complete.
+1. Group open findings by implementation repair, authority/human decision, or verification environment.
+2. Resolve authority/human decisions before starting an implementation repair batch when they can change or prevent that repair.
+3. Repair all in-scope implementation-fixable blocking findings in one batch, re-run local Ruff and affected focused tests until green, and then run `audit_mode=repair-only` on the repair delta.
+4. Repeat until no unresolved blocking findings remain, up to at most two automatic repair rounds. If blocking findings remain after two repair rounds or a round makes no substantive progress, pause and present the open findings, evidence, and concrete human decision options.
+
+The implementation agent may explain its repair but may not declare audit findings resolved; in Standard mode only the independent Reviewer closes findings.
 
 ## Consolidated Project Implementation Audit
 
-For a project change, `spec-implementation-audit` owns the applicable-item inventory, verdict semantics, evidence, and coverage for each audit mode. SPEC/code synchronization is a category in that audit, not a separate scan. Include these checks in the full first pass; in repair-only passes apply only those needed to resolve the previous findings:
-
-- [ ] Root `SPEC.md` module table matches actual modules.
-- [ ] Root `SPEC.md` architecture diagram matches actual project dependencies.
-- [ ] Module `SPEC.md` Public Interface matches exported public symbols.
-- [ ] Module `SPEC.md` Dependencies match actual imports from other project modules.
-- [ ] Module `SPEC.md` Internal Structure lists actual module files.
-- [ ] Python Architecture section matches package layout, import direction, framework boundaries, and model boundaries.
-- [ ] Parent and child frontend SPEC ownership matches the workspace and application directories without duplicated contracts.
-- [ ] Frontend Public Interface, Data And State Flow, Internal Structure, and Frontend Architecture match entries, source, state ownership, transport boundaries, framework, and language.
-- [ ] Frontend manifest, lock file, Vite configuration, generated-output policy, and required browser evidence match the confirmed specs.
-- [ ] SPEC text contains current facts only; design process, historical narrative, target-state wording, future roadmap, and detailed test matrices are absent or moved elsewhere.
+For a project change, `spec-implementation-audit` owns both coverage inventories, risk/domain checks, SPEC/code synchronization, verdict semantics, evidence assessment, and coverage for each audit mode and review lane. Apply its complete change-scope checks in the first pass and its repair/affected-boundary checks in later passes; do not add a separate synchronization scan or duplicate checklist here.
 
 Before claiming project completion, read and run:
 
@@ -291,10 +301,10 @@ Before claiming project completion, read and run:
 .github/skills/spec-implementation-audit/SKILL.md
 ```
 
-Audit against the current project authority inputs and actual diff:
+Audit (via independent Reviewer in Standard mode, or main-Agent diff check in Fast-Path) against the applicable project authority inputs and actual diff:
 
 ```text
-root SPEC.md + relevant module SPEC.md files + actual diff
+relevant root SPEC.md sections + affected module SPEC.md files + exact git diff / base commit
 ```
 
 Tests, lint, and summaries are supporting evidence only. They do not replace diff-based SPEC audit.
@@ -305,23 +315,20 @@ If project SPEC itself needs correction, stop project implementation, update and
 
 Do not claim completion while any blocking finding remains. Completion also requires:
 
-- a complete first audit plus complete repair-only coverage of each previous round's findings;
-- a matching post-audit artifact identity check linking the current worktree or immutable commit range to that audit chain;
-- the first pass's complete applicable-item inventory, with unaffected passing evidence unchanged;
-- concrete diff evidence and an initial or repair verdict for every item;
-- no unresolved implementation-fixable blocking finding in the carried-forward finding set;
-- required verification run or unavailable verification reported as blocking;
+- local Ruff validation and affected-scope focused tests passed before review/completion;
+- for Fast-Path: qualifying boundary check, direct diff verification against SPEC/scope, and zero excluded-surface changes;
+- for Standard mode: complete bidirectional independent audit (`full` first pass plus `repair-only` coverage of any prior findings) with concise scope declaration and zero unresolved blocking findings;
+- worktree/commit state unchanged since the green local gate and final review;
 - any accepted `needs-human-decision` recorded explicitly.
 
-These gates do not require a new full audit after repairs. Unrelated changes cannot inherit coverage and require a scope decision.
+Pending required CI, external review, or release approval remains blocking for merge/release, without preventing prompt PR creation or milestone reporting when authorized.
 
 ## Required Final Report
 
 End with:
 
-- Input type: confirmed design document or direct project change request.
-- Project specs updated and confirmed, or the no-SPEC-delta decision with precise SPEC and defect evidence.
+- Input type (`confirmed design document` or `direct project change request`) and audit channel (`Fast-Path` or `Standard`).
+- Project specs updated and confirmed, or the `no-SPEC-delta` decision with precise SPEC and defect evidence.
 - Files implemented.
-- Verification commands run and results.
-- Audited SPEC inputs, full and repair-only audit identities or exact commit ranges, post-audit identity result, and cumulative finding status. Distinguish the full first pass from later repair-only passes.
-- Complete current finding status, repair rounds performed, and any accepted human decisions.
+- Local verification commands run and results (Ruff + affected-scope focused tests).
+- Audit coverage summary (Fast-Path diff check or Standard Reviewer lane/mode, SPEC sections/files checked, base commit or diff scope) and exception-only finding status (open/resolved findings, unverified or out-of-scope items, repair rounds performed, and any accepted human decisions).

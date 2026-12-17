@@ -16,6 +16,10 @@ Instances satisfy `WebDriverInterface`; the concrete backend class is private ou
 
 `close()` is the runtime-owner disposal operation. In launch mode it releases the owned browser/Playwright session; in attach mode it closes the FSQ-owned page and disconnects Playwright without closing the borrowed browser context, unrelated pages, or operator-owned browser process. It shuts down the owned executor, is safe to repeat after successful disposal, and does not initialize an unopened browser. This is not the recordable `close_browser` capability and produces no Case command or evidence of an authored action.
 
+`inspect_with_ai` (`inspectWithAI`) is a read-only observation capability reusing `visual_assertion_policy_resolver(context, capture_sequence)` and `AndroidVisualAssertionPolicy`. `mode="extract"` validates single-frame PNG and `AssertionBudget`, writes the authorized page PNG once to `ArtifactStore`, and returns the extracted summary without UI actions; `mode="locate"` fails closed with `pointer_mapping_unavailable` without guessed CSS/viewport coordinate mapping.
+
+`assert_with_ai` (`assertWithAI`) evaluates scoped `image_rect` or reasoned full-page visual assertions under the unified tri-state (`passed | failed | inconclusive`) contract, reusing the single privacy-approved prepare screenshot artifact when supplied by `WebHarness` (capturing once only on standalone invocation) and returning `inconclusive` (`provider_unavailable` / `privacy_blocked` / `capture_failed`) when offline or unauthorized.
+
 ## Internal Structure
 
 - `_playwright.py`: Private Playwright lifecycle, semantic locator compilation, action execution, default ARIA snapshot normalization, text fallback, and safe failure normalization.
@@ -33,7 +37,7 @@ Instances satisfy `WebDriverInterface`; the concrete backend class is private ou
 
 ## Error Handling
 
-Page-dependent operations fail clearly when the browser is not started. Semantic target resolution distinguishes missing targets, ambiguous parent or final matches, out-of-range indexes, hidden targets, detached targets, assertion failures, timeouts, and backend interaction failures. Diagnostics contain bounded backend messages, normalized locator parameters, and useful match counts without exposing snapshot refs, full DOM content, unbounded body text, credentials, or arbitrary page state.
+Page-dependent operations fail clearly when the browser is not started. Semantic target resolution distinguishes missing targets, ambiguous parent or final matches, out-of-range indexes, hidden targets, detached targets, unavailable or non-positive-area bounding boxes for anchored interactions (`target_resolution_error`), assertion failures, timeouts, and backend interaction failures. Diagnostics contain bounded backend messages, normalized locator parameters, and useful match counts without exposing snapshot refs, full DOM content, unbounded body text, credentials, or arbitrary page state.
 
 ## Current Invariants
 
@@ -42,8 +46,10 @@ Page-dependent operations fail clearly when the browser is not started. Semantic
 - `attach` defaults to `false`, preserving the existing configured-channel browser launch, context creation, viewport policy, and owned-resource cleanup.
 - With `attach=true`, `start_browser` connects through Playwright CDP to `attach_endpoint`, which defaults to `http://127.0.0.1:9222`, reuses the first available browser context, and creates one FSQ-owned page. It does not launch a browser process or create and own another context.
 - Attach mode retains existing Workspace executable validation for compatibility while ignoring channel, executable, headless, and viewport settings for browser connection. Base-URL resolution continues to apply.
+- `navigate_to` accepts HTTP(S) absolute URLs, package-authored inline `data:text/html,` absolute URLs, and application-relative URLs resolved against the configured base URL. Other absolute URL schemes remain unsupported.
 - Attach-mode disposal closes only the FSQ-owned page and disconnects Playwright. It never closes the borrowed context, unrelated pages, or operator-owned browser process.
 - Element interactions compile model-validated `WebLocator` values directly to Playwright role locators. An optional `within` scope is resolved first and must identify exactly one visible semantic container; the target then resolves by role and optional name, and an optional zero-based index is range-checked and applied to the final result set.
+- `click_on` and `hover_on` accept an optional normalized `anchor: RelativeAnchor` (`x, y` in `0.0..1.0`). When `anchor` is `None`, existing Playwright `click`/`dblclick`/`hover` behavior is unchanged without querying `bounding_box()` or passing `position`. When `anchor` is supplied, the driver queries `locator.bounding_box()` after semantic resolution, fails closed with `target_resolution_error` if the box is `None` or has non-positive area (`width <= 0` or `height <= 0`), and passes element-relative `position={"x": min(max(0.0, width * anchor.x), max(0.0, width - 1e-3)), "y": min(max(0.0, height * anchor.y), max(0.0, height - 1e-3))}` to `locator.click`, `locator.dblclick`, or `locator.hover`.
 - Complete accessible names use whole-string case-sensitive Playwright matching. A name ending in literal `...` is matched as an escaped, anchored, case-sensitive prefix after removing the suffix.
 - The driver stores no snapshot reference map, element handle, or observation state needed by a later action. A validated locator executes in a fresh browser session without a preceding `ui_snapshot` call.
 - `select_option` resolves exact visible labels in authored order. One label supports single selection; multiple labels require a multiple-select target.

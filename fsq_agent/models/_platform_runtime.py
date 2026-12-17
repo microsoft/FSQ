@@ -46,7 +46,7 @@ def web_executable_matches_channel(channel: WebBrowserChannel, executable: Path)
 class PlatformRuntimeCheck(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    platform: Literal["android", "web", "windows", "macos"]
+    platform: Literal["android", "web", "windows", "macos", "ios"]
     status: Literal["ready", "missing", "unsupported"]
     ready: bool
     message: str
@@ -65,7 +65,7 @@ class PlatformPrerequisiteCheck(BaseModel):
     identifier: str
     code: str | None = None
     target_id: str | None = Field(default=None, min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_.:@-]+$")
-    status: Literal["ready", "unavailable", "error", "not_applicable"]
+    status: Literal["ready", "unavailable", "error", "not_applicable", "pending"]
     message: str
     action: str | None = None
     commands: tuple[Annotated[str, Field(min_length=1, max_length=2000)], ...] = Field(default=(), max_length=5)
@@ -73,5 +73,5 @@ class PlatformPrerequisiteCheck(BaseModel):
     @model_validator(mode="after")
     def _selection_identity_only(self) -> "PlatformPrerequisiteCheck":
         if self.target_id is not None and self.identifier != "device_selection":
-            raise ValueError("target_id belongs only to Android device selection.")
+            raise ValueError("target_id belongs only to mobile device selection.")
         return self

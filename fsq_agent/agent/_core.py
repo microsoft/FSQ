@@ -9,15 +9,76 @@ from pathlib import Path
 from typing import Any
 
 from fsq_agent.agent._events import RunEventEmitter
+from fsq_agent.agent._pre_plan import verification_goal_for_task
 from fsq_agent.agent._runtime import CodingAgentRuntime, CodingAgentRuntimeFactory
 from fsq_agent.agent._verifier import Verifier
 from fsq_agent.config import Settings
 from fsq_agent.core.interfaces import EvidenceJournalSink
-from fsq_agent.knowledge import PrivateKnowledgeLoader
-from fsq_agent.models import DynamicAgentOutcome, KnowledgeBundle, PlanningError, RunEvent, RunEventSink, RunExecutionContext, Task
+from fsq_agent.knowledge import MAX_KNOWLEDGE_FILE_BYTES, PrivateKnowledgeLoader, read_bounded_knowledge_text
+from fsq_agent.models import (
+    ConfigurationError,
+    DynamicAgentOutcome,
+    FsqAgentError,
+    GoalPrePlan,
+    KnowledgeBundle,
+    PlanningError,
+    ReportGenerationError,
+    RunEvent,
+    RunEventSink,
+    RunExecutionContext,
+    Task,
+    ToolExecutionError,
+    VerificationError,
+)
 from fsq_agent.observation import ExecutionLogger
 from fsq_agent.providers import refresh_model_provider_session
 from fsq_agent.skills import SkillLoader
+
+_FAILURE_ERROR_CODES = {
+    FsqAgentError: "fsq_agent_error",
+    ConfigurationError: "configuration_error",
+    PlanningError: "planning_error",
+    ToolExecutionError: "tool_execution_error",
+    VerificationError: "verification_error",
+    ReportGenerationError: "report_generation_error",
+}
+_FAILURE_REASONS = frozenset({"invalid_candidate", "authentication", "access_denied", "rate_limited", "timeout", "network", "malformed_response", "storage", "internal"})
+
+
+def _failure_event_payload(exc: BaseException) -> dict[str, str | int]:
+    payload: dict[str, str | int] = {"exception_type": type(exc).__name__}
+    if not isinstance(exc, FsqAgentError):
+        return payload
+
+    error_code = _FAILURE_ERROR_CODES.get(type(exc))
+    if error_code is not None:
+        payload["error_code"] = error_code
+    context = exc.context
+    if isinstance(context, dict):
+        reason = context.get("reason")
+        if type(reason) is str and reason in _FAILURE_REASONS:
+            payload["reason"] = reason
+        status_code = context.get("status_code")
+        if type(status_code) is int and 100 <= status_code <= 599:
+            payload["status_code"] = status_code
+        errno = context.get("errno")
+        if type(errno) is int and errno > 0:
+            payload["errno"] = errno
+            return payload
+
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    for _ in range(8):
+        if cause is None or id(cause) in seen:
+            break
+        seen.add(id(cause))
+        if isinstance(cause, OSError):
+            errno = cause.errno
+            if type(errno) is int and errno > 0:
+                payload["errno"] = errno
+                break
+        cause = cause.__cause__
+    return payload
 
 
 class FsqAgent:
@@ -65,7 +126,11 @@ class FsqAgent:
 
     @staticmethod
     def _runtime_secret_values(settings: Settings) -> tuple[str, ...]:
-        return tuple(sorted(set(settings.runtime_secrets.private_values().values()), key=len, reverse=True))
+        values = set(settings.runtime_secrets.private_values().values())
+        if settings.harness.platform == "ios":
+            ios = settings.harness.ios
+            values.update(value for value in (ios.xcode_org_id, ios.xcode_signing_id, ios.updated_wda_bundle_id) if value)
+        return tuple(sorted(values, key=len, reverse=True))
 
     async def run_in_context(
         self,
@@ -104,11 +169,11 @@ class FsqAgent:
             if cancellation_check is not None:
                 cancellation_check()
             events_path = context.run_dir / "events.jsonl" if self.event_logger else None
-            results.extend(await self.runtime.run_verification(task, results, run_id, events_path, emitter.emit))
+            if self.settings.agent_runtime.verification_enabled:
+                results.extend(await self.runtime.run_verification(task, results, run_id, events_path, emitter.emit))
             if cancellation_check is not None:
                 cancellation_check()
             verification = await self.verifier.verify(task, results, events_path=events_path)
-            await emitter.emit(RunEvent(run_id=run_id, task_id=task.id, type="run_completed", title="Execution completed", message=verification.summary, payload={"status": verification.status}))
             return DynamicAgentOutcome(
                 task=task,
                 steps=results,
@@ -122,25 +187,44 @@ class FsqAgent:
             )
         except BaseException as exc:
             with suppress(BaseException):
-                await emitter.emit(
-                    RunEvent(run_id=run_id, task_id=task.id, type="run_failed", title="Execution interrupted", message=type(exc).__name__, payload={"exception_type": type(exc).__name__})
-                )
+                await emitter.emit(RunEvent(run_id=run_id, task_id=task.id, type="run_failed", title="Execution interrupted", message=type(exc).__name__, payload=_failure_event_payload(exc)))
             raise
 
     def _load_pre_plan_knowledge(self) -> KnowledgeBundle:
         items: dict[str, str] = {}
+        warnings: list[str] = []
         knowledge = self.settings.agent_context.knowledge
-        project_path = knowledge.root_dir / "project.md"
-        if project_path.exists():
-            project_knowledge = project_path.read_text(encoding="utf-8")
-            if project_knowledge.strip():
-                items["project.md"] = project_knowledge
+        project_text, project_truncated, project_warning = self._read_contained_pre_plan_file(knowledge.root_dir, "project.md")
+        if project_warning:
+            warnings.append(project_warning)
+        if project_truncated:
+            warnings.append(f"Knowledge file 'project.md' exceeded {MAX_KNOWLEDGE_FILE_BYTES} bytes and was truncated.")
+        if project_text is not None and project_text.strip():
+            items["project.md"] = project_text
 
         pre_plan_dir = knowledge.pre_plan.dir or knowledge.root_dir
-        index_path = pre_plan_dir / "index.md"
-        if index_path.exists():
-            items["index.md"] = index_path.read_text(encoding="utf-8")
-        return KnowledgeBundle(items=items)
+        index_text, index_truncated, index_warning = self._read_contained_pre_plan_file(pre_plan_dir, "index.md")
+        if index_warning:
+            warnings.append(index_warning)
+        if index_truncated:
+            warnings.append(f"Knowledge file 'index.md' exceeded {MAX_KNOWLEDGE_FILE_BYTES} bytes and was truncated.")
+        if index_text is not None:
+            items["index.md"] = index_text
+        return KnowledgeBundle(items=items, warnings=warnings)
+
+    @staticmethod
+    def _read_contained_pre_plan_file(root_dir: Path, filename: str) -> tuple[str | None, bool, str | None]:
+        candidate = root_dir / filename
+        if not candidate.exists() and not candidate.is_symlink():
+            return None, False, None
+        resolved_root = root_dir.resolve()
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_root):
+            return None, False, f"Knowledge file '{filename}' escaped the knowledge directory and was skipped."
+        if not resolved.exists() or not resolved.is_file():
+            return None, False, None
+        text, truncated = read_bounded_knowledge_text(resolved)
+        return text, truncated, None
 
     async def _augment_goal_only_task_with_pre_plan(
         self,
@@ -153,10 +237,22 @@ class FsqAgent:
             return task
 
         reference_type, reference_text = self._planning_reference_for_task(task)
+        if not reference_text.strip():
+            raise PlanningError("Goal pre-plan requires a nonempty request scope.")
         pre_plan = await self._run_pre_plan(reference_type, reference_text, skills, run_id, emitter)
-        generated_key_actions = [f"Key action {index}: {action.action.strip()}" for index, action in enumerate(pre_plan.key_actions, start=1) if action.action.strip()]
+        if not isinstance(pre_plan, GoalPrePlan):
+            raise PlanningError("Goal pre-plan output did not match the expected schema.")
+        generated_key_actions = [
+            f"Key action {index}: {action.action.strip()}" + (f"\nNotes: {action.notes.strip()}" if action.notes.strip() else "")
+            for index, action in enumerate(pre_plan.key_actions, start=1)
+            if action.action.strip()
+        ]
         key_actions = list(task.key_actions) or generated_key_actions
-        verification_goal = pre_plan.verification_goal.strip()
+        explicit_goal = task.verification_goal.strip() if task.verification_goal else ""
+        if explicit_goal and not explicit_goal.startswith("Goal completed: "):
+            verification_goal = task.verification_goal
+        else:
+            verification_goal = pre_plan.verification_goal.strip() or verification_goal_for_task(task)
         payload = {
             "key_action_count": len(key_actions),
             "verification_goal_present": bool(verification_goal),
@@ -169,24 +265,11 @@ class FsqAgent:
                     run_id=run_id,
                     task_id=task.id,
                     type="planning_update",
-                    title="Goal pre-plan produced no key actions",
-                    message="Pre-plan did not produce a useful key-action chain.",
+                    title="Goal pre-plan uses request-grounded flow guidance",
+                    message="Derive the authorized path from fresh observations without inventing actions or acceptance conditions.",
                     payload=payload,
                 )
             )
-            raise PlanningError("Goal pre-plan did not produce useful key actions.", context=payload)
-        if not verification_goal:
-            await emitter.emit(
-                RunEvent(
-                    run_id=run_id,
-                    task_id=task.id,
-                    type="planning_update",
-                    title="Goal pre-plan produced no verification goal",
-                    message="Pre-plan did not produce a usable final verification goal.",
-                    payload=payload,
-                )
-            )
-            raise PlanningError("Goal pre-plan did not produce a usable verification goal.", context=payload)
 
         await emitter.emit(
             RunEvent(
@@ -228,9 +311,13 @@ class FsqAgent:
         return "unknown", self._goal_text_for_task(task)
 
     def _goal_text_for_task(self, task: Task) -> str:
+        label = task.name.strip()
         if task.verification_goal and task.verification_goal.startswith("Goal completed: "):
-            return task.verification_goal.removeprefix("Goal completed: ").strip()
-        return task.name if task.name and task.name != "Task" else task.description
+            label = task.verification_goal.removeprefix("Goal completed: ").strip()
+        description = task.description.strip()
+        if label and label != "Task" and label != description:
+            return f"{label}\n{description}" if description else label
+        return description
 
     def _usable_text(self, value: str | None) -> bool:
         return bool(value and value.strip())

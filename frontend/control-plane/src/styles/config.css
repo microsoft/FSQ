@@ -40,7 +40,6 @@
 .provider-details > div, .connection-result > div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 18px; padding: 12px 0; border-bottom: 1px solid var(--cp-border); }
 .provider-details dt, .connection-result dt { color: var(--cp-muted); }
 .provider-details dd, .connection-result dd { min-width: 0; margin: 0; font-weight: var(--cp-weight-body); overflow-wrap: anywhere; }
-.config-status-dot { width: 8px; height: 8px; display: inline-block !important; margin: 0 7px 0 0 !important; border-radius: 50%; background: var(--cp-success); }
 .config-dialog-backdrop { position: fixed; z-index: 80; inset: 0; display: grid; place-items: center; padding: 20px; background: rgb(36 36 36 / 38%); }
 .config-dialog { width: min(100%, 520px); max-height: min(720px, calc(100vh - 40px)); overflow: auto; padding: 24px; border: 1px solid var(--cp-border); border-radius: var(--cp-card-radius); background: var(--cp-surface); box-shadow: var(--cp-shadow-dialog); }
 .config-dialog h2 { margin: 0 0 8px; line-height: var(--cp-leading-dialog); font-size: var(--cp-type-dialog); font-weight: 600; letter-spacing: -.3px; }

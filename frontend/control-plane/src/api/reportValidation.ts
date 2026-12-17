@@ -1,4 +1,4 @@
-import type { HistoryResponse, PublicRunReport, ReportExportResponse, ReportFact } from './types';
+import { PLATFORM_IDS, type HistoryResponse, type PlatformId, type PublicRunReport, type ReportExportResponse, type ReportFact } from './types';
 
 const object = (v: unknown): v is ReportFact => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown): v is string => typeof v === 'string';
@@ -7,7 +7,7 @@ const integer = (v: unknown) => number(v) && Number.isInteger(v);
 const optional = (v: unknown, predicate: (v: unknown) => boolean) => v === undefined || v === null || predicate(v);
 const strings = (v: unknown) => Array.isArray(v) && v.every(text);
 const date = (v: unknown) => text(v) && Number.isFinite(Date.parse(v));
-const platform = (v: unknown) => ['web','android','windows','macos'].includes(String(v));
+const platform = (v: unknown): v is PlatformId => text(v) && PLATFORM_IDS.includes(v as PlatformId);
 const statuses = new Set(['success','passed','completed','failed','error','inconclusive','cancelled','interrupted','incomplete','preparing','running','finalizing','pending','skipped','unknown','not_requested','not_applicable','complete','partial','unavailable','available','missing','omitted','unsupported','unchanged','changed','comparable','unmatched','matched']);
 const state = (v: unknown) => text(v) && statuses.has(v);
 const json = (v: unknown, depth = 0): boolean => depth < 32 && (v === null || text(v) || typeof v === 'boolean' || typeof v === 'number' && Number.isFinite(v) || Array.isArray(v) && v.every(item => json(item, depth + 1)) || object(v) && Object.values(v).every(item => json(item, depth + 1)));
@@ -34,7 +34,7 @@ export function diff(value: unknown): boolean {
   return value.rows.every(row => object(row) && ['context','changed','removed','added'].includes(String(row.kind)) && optional(row.before,text) && optional(row.after,text) && optional(row.before_number,integer) && optional(row.after_number,integer) && ['before_segments','after_segments'].every(key => optional(row[key], v => Array.isArray(v) && v.every(s => object(s) && text(s.text) && typeof s.changed === 'boolean'))));
 }
 export function historyValid(value: unknown): value is HistoryResponse {
-  if (!object(value) || !text(value.workspace) || !Array.isArray(value.platforms) || !value.platforms.every(platform) || !object(value.filters) || !integer(value.matched_count) || !integer(value.returned_count) || typeof value.truncated !== 'boolean' || !strings(value.warnings) || !Array.isArray(value.runs)) return false;
+  if (!object(value) || 'workspace' in value || !Array.isArray(value.platforms) || !value.platforms.every(platform) || !object(value.filters) || !integer(value.matched_count) || !integer(value.returned_count) || typeof value.truncated !== 'boolean' || !strings(value.warnings) || !Array.isArray(value.runs)) return false;
   return value.returned_count === value.runs.length && Number(value.matched_count) >= Number(value.returned_count) && value.runs.every(item => reportFact(item) && text(item.run_id) && platform(item.platform) && optional(item.status,state) && optional(item.mode,v => ['strict','explore'].includes(String(v))) && optional(item.source,reportFact) && optional(item.result,reportFact) && optional(item.evidence,reportFact) && strings(item.warnings) && optional(item.liveness,v => ['alive','dead','unknown'].includes(String(v))) && optional(item.persisted_status,state));
 }
 export function publicReportValid(value: unknown): value is PublicRunReport {

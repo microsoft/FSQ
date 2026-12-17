@@ -194,19 +194,22 @@ def test_discovery_overall_deadline_cancels_pending_transport(monkeypatch):
 
 
 def test_gemini_and_github_replacements_preserve_frozen_readiness(tmp_path):
-    from fsq_agent.adapters.control_plane._readiness import provider_readiness
     from fsq_agent.config import activate_github_copilot_provider
 
     activate_github_copilot_provider(model="gpt-5", github_token={"access_token": "oauth"}, provider_token={"token": "token", "plan": "individual"}, user_config_root=tmp_path)
     save_google_gemini_provider(model="gemini-3.8-flash", api_key="key", user_config_root=tmp_path)
     frozen = refresh_provider_settings(Settings(), tmp_path)
-    assert provider_readiness(frozen)["status"] == "ready"
+    readiness_session = providers.prepare_model_provider_session(frozen)
+    assert readiness_session.provider == "google_gemini"
+    readiness_session.close_sync()
     assert not (tmp_path / "auth/github-copilot-token.json").exists()
     assert not (tmp_path / "auth/github-copilot-provider-token.json").exists()
     activate_github_copilot_provider(model="gpt-5", github_token={"access_token": "oauth"}, provider_token={"token": "token", "plan": "individual"}, user_config_root=tmp_path)
     assert not (tmp_path / "auth/google-gemini.json").exists()
     assert frozen.agent_runtime.provider == "google_gemini"
-    assert provider_readiness(frozen)["status"] == "ready"
+    readiness_session = providers.prepare_model_provider_session(frozen)
+    assert readiness_session.provider == "google_gemini"
+    readiness_session.close_sync()
     session = providers.build_model_provider_session(frozen)
     assert session.provider == "google_gemini"
     assert session.model == "gemini-3.8-flash"

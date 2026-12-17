@@ -18,16 +18,16 @@ Start the baseline from a source checkout:
 python scripts/serve-evidence-demo.py --variant baseline
 ```
 
-In a dedicated registered Web Workspace, create a Case through real exploration:
+Create a Case through real exploration from the checkout:
 
 ```bash
-fsq case create --platform web --goal 'Open http://127.0.0.1:8848/, click Add to cart, verify Added to cart with a deterministic visible-text assertion, then close the browser.'
+fsq case create --platform web --target-id chrome --url http://127.0.0.1:8848/ --save demo/cart --goal 'Click Add to cart, verify Added to cart with a deterministic visible-text assertion, then close the browser.'
 ```
 
 Inspect the generated Case and its evidence. Review the stable published Case name reported by `case create`, then replay that unchanged file:
 
 ```bash
-fsq case test --platform web cases/web/CASE_NAME.fsq.yaml
+fsq case test fsq-tests/web/demo/cart.fsq.yaml --device chrome --url http://127.0.0.1:8848/
 ```
 
 Stop the target server and start the changed version on the same port:

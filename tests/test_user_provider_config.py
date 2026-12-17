@@ -13,11 +13,12 @@ import yaml
 
 from fsq_agent.config import (
     activate_github_copilot_provider,
-    list_workspace_registry,
+    load_platform_settings,
     load_settings,
     load_user_provider_config,
     refresh_provider_settings,
     save_azure_openai_provider,
+    update_github_copilot_model,
     validate_provider_settings,
 )
 from fsq_agent.models import ConfigurationError
@@ -38,6 +39,21 @@ def _hold_windows_config_lock(user_root: Path, acquired: "Event", release: "Even
         finally:
             lock_file.seek(0)
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _assert_provider_writer_is_excluded(lock_path: Path) -> None:
+    with lock_path.open("r+b") as lock_file:
+        if sys.platform == "win32":
+            import msvcrt
+
+            with pytest.raises(OSError) as caught:  # noqa: PT011 - Assert the lock contention errno, not the localized message.
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            assert caught.value.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+        else:
+            import fcntl
+
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _save_azure_repeatedly(user_root: Path, start: Any) -> None:
@@ -83,28 +99,24 @@ def test_load_user_provider_config_initializes_explicit_unconfigured_state(tmp_p
 
     assert config.version == 3
     assert config.provider is None
-    assert config.workspaces == []
     assert yaml.safe_load((user_root / "config.yaml").read_text(encoding="utf-8")) == {
         "version": 3,
         "provider": None,
-        "workspaces": [],
     }
     assert (user_root / "auth").is_dir()
 
 
-def test_load_user_provider_config_upgrades_valid_v2_without_changing_provider_or_credentials(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [2, 3])
+def test_load_user_provider_backfills_legacy_auth_mode_and_preserves_credentials(tmp_path: Path, version: int) -> None:
     user_root = tmp_path / "user"
     user_root.mkdir()
-    workspace_root = (tmp_path / "checkout").resolve()
     (user_root / "config.yaml").write_text(
         f"""
-version: 2
+version: {version}
 provider:
   type: github_copilot
   model: copilot-model
-workspaces:
-  - name: checkout
-    config_path: {(workspace_root / ".fsq" / "config.yaml").as_posix()}
+workspaces: !historical [{{name: checkout, config_path: ../outside}}, null, 17]
 """,
         encoding="utf-8",
     )
@@ -115,37 +127,28 @@ workspaces:
         '{"token":"provider-token","plan":"individual"}',
         encoding="utf-8",
     )
+    (auth_dir / "openai.json").write_text('{"api_key":"stale-openai-key"}', encoding="utf-8")
 
     config = load_user_provider_config(user_root)
 
     assert config.version == 3
     assert config.provider is not None
     assert config.provider.type == "github_copilot"
-    assert [(entry.name, entry.root_path) for entry in config.workspaces] == [("checkout", workspace_root)]
+    assert config.provider.auth_mode == "device_flow"
     assert config.github_token == {"access_token": "github-token"}
     assert config.provider_token == {"token": "provider-token", "plan": "individual"}
-    persisted = yaml.safe_load((user_root / "config.yaml").read_text(encoding="utf-8"))
-    assert persisted == {
+    assert yaml.safe_load((user_root / "config.yaml").read_text(encoding="utf-8")) == {
         "version": 3,
-        "provider": {"type": "github_copilot", "model": "copilot-model"},
-        "workspaces": [{"name": "checkout", "root_path": str(workspace_root)}],
+        "provider": {"type": "github_copilot", "auth_mode": "device_flow", "model": "copilot-model"},
     }
+    assert not (auth_dir / "openai.json").exists()
 
 
-def test_provider_activation_preserves_workspace_registry(tmp_path: Path) -> None:
+def test_provider_activation_writes_current_document_without_registry(tmp_path: Path) -> None:
     user_root = tmp_path / "user"
     user_root.mkdir()
-    workspace_root = (tmp_path / "checkout").resolve()
-    (user_root / "config.yaml").write_text(
-        f"""
-version: 3
-provider: null
-workspaces:
-  - name: checkout
-    root_path: {workspace_root.as_posix()}
-""",
-        encoding="utf-8",
-    )
+    config_path = user_root / "config.yaml"
+    config_path.write_text("version: 2\nprovider: null\nworkspaces: obsolete\n", encoding="utf-8")
 
     save_azure_openai_provider(
         base_url="https://example.openai.azure.com",
@@ -154,62 +157,17 @@ workspaces:
         user_config_root=user_root,
     )
 
-    registry = list_workspace_registry(user_root)
-    assert [(entry.name, entry.root_path) for entry in registry] == [("checkout", workspace_root)]
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {"type": "azure_openai", "auth_mode": "api_key", "model": "azure-model", "base_url": "https://example.openai.azure.com/openai/v1/"},
+    }
 
 
-@pytest.mark.parametrize("duplicate", ["name", "path"])
-def test_load_user_provider_config_rejects_duplicate_workspace_identity(tmp_path: Path, duplicate: str) -> None:
-    user_root = tmp_path / "user"
-    user_root.mkdir()
-    first_path = (tmp_path / "checkout").resolve()
-    second_path = first_path if duplicate == "path" else (tmp_path / "search").resolve()
-    second_name = "search" if duplicate == "path" else "CHECKOUT"
-    (user_root / "config.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "version": 3,
-                "provider": None,
-                "workspaces": [
-                    {"name": "checkout", "root_path": str(first_path)},
-                    {"name": second_name, "root_path": str(second_path)},
-                ],
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
-
+@pytest.mark.parametrize("document", ["version: 4", "version: 3\nunknown: true", "version: 2\nprovider: {type: github_copilot, model: gpt, extra: true}"])
+def test_provider_still_rejects_unsupported_or_unknown_fields(tmp_path: Path, document: str) -> None:
+    (tmp_path / "config.yaml").write_text(document + "\nworkspaces: obsolete\n", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="Invalid user Provider configuration"):
-        load_user_provider_config(user_root)
-
-
-def test_load_user_provider_config_rejects_symlinked_workspace_registry_root(tmp_path: Path) -> None:
-    real_root = tmp_path / "checkout"
-    real_root.mkdir()
-    linked_root = tmp_path / "checkout-link"
-    try:
-        linked_root.symlink_to(real_root, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"Symlink creation is unavailable: {exc}")
-    user_root = tmp_path / "user"
-    user_root.mkdir()
-    (user_root / "config.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "version": 3,
-                "provider": None,
-                "workspaces": [
-                    {"name": "checkout", "root_path": str(linked_root)},
-                ],
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ConfigurationError, match="Invalid user Provider configuration"):
-        load_user_provider_config(user_root)
+        load_user_provider_config(tmp_path)
 
 
 @pytest.mark.parametrize("previous", [None, "azure_openai", "github_copilot"])
@@ -226,7 +184,7 @@ def test_save_openai_provider_replaces_credentials_and_resolves_saved_settings(t
     saved = save_openai_provider(model=" gpt-5 ", api_key=" saved-openai-key ", user_config_root=user_root)
     loaded = load_user_provider_config(user_root)
     assert saved.provider is not None
-    assert saved.provider.model_dump() == {"type": "openai", "model": "gpt-5"}
+    assert saved.provider.model_dump() == {"type": "openai", "auth_mode": "api_key", "model": "gpt-5"}
     assert loaded.provider == saved.provider
     assert loaded.api_key == "saved-openai-key"
     assert "saved-openai-key" not in loaded.model_dump_json()
@@ -266,15 +224,6 @@ def test_invalid_openai_candidate_preserves_active_provider(tmp_path: Path, api_
     assert caught.value.context == {"provider": "openai", "reason": "invalid_candidate"}
     assert load_user_provider_config(tmp_path).provider == original.provider
     assert load_user_provider_config(tmp_path).api_key == "azure-key"
-
-
-def test_save_openai_preserves_workspace_registry(tmp_path: Path) -> None:
-    from fsq_agent.config import save_openai_provider
-
-    workspace_root = (tmp_path / "workspace").resolve()
-    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"version": 3, "provider": None, "workspaces": [{"name": "workspace", "root_path": str(workspace_root)}]}), encoding="utf-8")
-    save_openai_provider(model="gpt-5", api_key="openai-key", user_config_root=tmp_path)
-    assert [(entry.name, entry.root_path) for entry in list_workspace_registry(tmp_path)] == [("workspace", workspace_root)]
 
 
 @pytest.mark.parametrize("rollback_succeeds", [True, False])
@@ -350,6 +299,42 @@ def test_activate_github_provider_replaces_azure_only_after_complete_auth(tmp_pa
     assert not (user_root / "auth" / "azure-openai.json").exists()
 
 
+def test_update_github_model_preserves_credential_files_byte_for_byte(tmp_path: Path) -> None:
+    user_root = tmp_path / "user"
+    activate_github_copilot_provider(
+        model="gpt-5",
+        github_token={"access_token": "github-token", "expires_at": 9999999999},
+        provider_token={"token": "provider-token", "expires_at": 9999999999, "plan": "individual"},
+        user_config_root=user_root,
+    )
+    github_path = user_root / "auth" / "github-copilot-token.json"
+    provider_path = user_root / "auth" / "github-copilot-provider-token.json"
+    github_before = github_path.read_bytes()
+    provider_before = provider_path.read_bytes()
+
+    saved = update_github_copilot_model(model="gpt-5.2", user_config_root=user_root)
+
+    assert saved.provider is not None
+    assert saved.provider.model == "gpt-5.2"
+    assert github_path.read_bytes() == github_before
+    assert provider_path.read_bytes() == provider_before
+
+
+def test_update_github_model_requires_complete_active_github_configuration(tmp_path: Path) -> None:
+    user_root = tmp_path / "user"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="azure-model",
+        api_key="azure-key",
+        user_config_root=user_root,
+    )
+
+    with pytest.raises(ConfigurationError, match="not the active Provider"):
+        update_github_copilot_model(model="gpt-5.2", user_config_root=user_root)
+
+    assert load_user_provider_config(user_root).provider.model == "azure-model"
+
+
 def test_invalid_replacement_preserves_active_provider(tmp_path: Path) -> None:
     user_root = tmp_path / "user"
     active = activate_github_copilot_provider(
@@ -370,6 +355,104 @@ def test_invalid_replacement_preserves_active_provider(tmp_path: Path) -> None:
     assert load_user_provider_config(user_root).provider == active.provider
     assert (user_root / "auth" / "github-copilot-token.json").exists()
     assert (user_root / "auth" / "github-copilot-provider-token.json").exists()
+
+
+def test_optional_read_locks_legacy_metadata_and_credentials_as_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_bytes(b"version: 2\nprovider: {type: openai, model: gpt-5}\n")
+    key_path = tmp_path / "auth" / "openai.json"
+    key_path.parent.mkdir()
+    key_path.write_bytes(b'{"api_key":"saved-key"}')
+    credential = key_path.read_bytes()
+    context = multiprocessing.get_context("spawn")
+    writer = context.Process(target=_assert_provider_writer_is_excluded, args=(tmp_path / ".config.lock",))
+    read_text = Path.read_text
+    checked = False
+
+    def read_with_writer_contending(path: Path, *args, **kwargs):
+        nonlocal checked
+        if path == key_path and not checked:
+            checked = True
+            writer.start()
+            writer.join(timeout=10)
+            assert writer.exitcode == 0
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_with_writer_contending)
+    settings = load_platform_settings("web", user_config_root=tmp_path, load_provider=False)
+    try:
+        selected = refresh_provider_settings(settings, tmp_path, initialize_missing=False)
+    finally:
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(timeout=5)
+    assert selected.agent_runtime.model == "gpt-5"
+    assert selected.agent_runtime.auth_mode == "api_key"
+    assert selected.agent_runtime.api_key == "saved-key"
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {"type": "openai", "auth_mode": "api_key", "model": "gpt-5"},
+    }
+    assert key_path.read_bytes() == credential
+
+
+def test_optional_read_returns_empty_if_a_writer_starts_after_absence_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    stat = Path.stat
+
+    def stat_before_activation(path: Path, *args, **kwargs):
+        try:
+            return stat(path, *args, **kwargs)
+        except FileNotFoundError:
+            if path == config_path:
+                patch.setattr(Path, "stat", stat)
+                save_azure_openai_provider(base_url="https://example.openai.azure.com", model="new-model", api_key="new-key", user_config_root=tmp_path)
+            raise
+
+    settings = load_platform_settings("web", user_config_root=tmp_path, load_provider=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", stat_before_activation)
+        first = refresh_provider_settings(settings, tmp_path, initialize_missing=False)
+    assert first.agent_runtime.provider is None
+    second = refresh_provider_settings(settings, tmp_path, initialize_missing=False)
+    assert second.agent_runtime.provider == "azure_openai"
+    assert second.agent_runtime.api_key == "new-key"
+
+
+@pytest.mark.parametrize(
+    ("provider", "filename", "payload"),
+    [
+        ("azure_openai", "azure-openai.json", None),
+        ("azure_openai", "azure-openai.json", b'{"unused":"secret-canary"}'),
+        ("azure_openai", "azure-openai.json", b'{"api_key": ["secret-canary"]}'),
+        ("azure_openai", "azure-openai.json", b"\xffsecret-canary"),
+        ("github_copilot", "github-copilot-token.json", b'{"access_token": " "}'),
+        ("github_copilot", "github-copilot-provider-token.json", b'{"token":"secret-canary"}'),
+        ("github_copilot", "github-copilot-provider-token.json", b'{"token":"secret-canary",'),
+    ],
+)
+def test_optional_provider_read_rejects_bad_credentials_without_disclosing_or_replacing_them(tmp_path: Path, provider: str, filename: str, payload: bytes | None) -> None:
+    metadata = {"type": provider, "model": "saved-model"}
+    if provider == "azure_openai":
+        metadata["base_url"] = "https://example.openai.azure.com/openai/v1/"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump({"version": 3, "provider": metadata}), encoding="utf-8")
+    auth = tmp_path / "auth"
+    auth.mkdir()
+    if provider == "github_copilot":
+        (auth / "github-copilot-token.json").write_bytes(b'{"access_token":"saved-token"}')
+        (auth / "github-copilot-provider-token.json").write_bytes(b'{"token":"saved-provider-token","plan":"individual"}')
+    if payload is not None:
+        (auth / filename).write_bytes(payload)
+    before = {path: path.read_bytes() for path in (config_path, *auth.iterdir())}
+
+    with pytest.raises(ConfigurationError) as caught:
+        load_platform_settings("web", user_config_root=tmp_path, initialize_missing=False)
+
+    assert "secret-canary" not in str(caught.value)
+    assert "secret-canary" not in str(caught.value.context)
+    assert caught.value.__cause__ is None
+    assert {path: path.read_bytes() for path in (config_path, *auth.iterdir())} == before
 
 
 def test_provider_replacement_is_serialized_across_processes(tmp_path: Path) -> None:
@@ -464,7 +547,7 @@ def test_windows_provider_replacement_waits_past_native_lock_retry_window(tmp_pa
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows CRT file locking")
-@pytest.mark.parametrize("operation", ["load", "save", "registry"])
+@pytest.mark.parametrize("operation", ["load", "save"])
 def test_windows_user_config_retries_repeated_lock_contention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
     import msvcrt
 
@@ -484,8 +567,6 @@ def test_windows_user_config_retries_repeated_lock_contention(tmp_path: Path, mo
     monkeypatch.setattr(msvcrt, "locking", locking)
     if operation == "load":
         assert load_user_provider_config(tmp_path).provider is None
-    elif operation == "registry":
-        assert list_workspace_registry(tmp_path) == []
     else:
         saved = save_azure_openai_provider(base_url="https://example.openai.azure.com", model="azure-model", api_key="azure-key", user_config_root=tmp_path)
         assert saved.provider is not None
@@ -593,5 +674,174 @@ def test_runtime_load_ignores_provider_environment_and_refreshes_only_provider(
     assert refreshed.agent_runtime.model == "saved-model"
     assert refreshed.agent_runtime.base_url == "https://saved.example.openai.azure.com/openai/v1/"
     assert refreshed.agent_runtime.api_key == "saved-key"
+    assert refreshed.agent_runtime.auth_mode == "api_key"
     assert refreshed.agent_runtime.max_turns == 40
     assert refreshed.workspace.root_dir == settings.workspace.root_dir
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_azure_legacy_config_without_auth_mode_backfills_api_key(tmp_path: Path, version: int) -> None:
+    user_root = tmp_path / "user"
+    (user_root / "auth").mkdir(parents=True)
+    config_path = user_root / "config.yaml"
+    original_yaml = f"version: {version}\nprovider:\n  type: azure_openai\n  model: legacy-deploy\n  base_url: https://legacy.openai.azure.com/openai/v1/\n"
+    config_path.write_text(original_yaml, encoding="utf-8")
+    (user_root / "auth" / "azure-openai.json").write_text(json.dumps({"api_key": "legacy-key"}), encoding="utf-8")
+
+    loaded = load_user_provider_config(user_root)
+
+    assert loaded.provider is not None
+    assert loaded.provider.type == "azure_openai"
+    assert loaded.provider.auth_mode == "api_key"
+    assert loaded.api_key == "legacy-key"
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {
+            "type": "azure_openai",
+            "auth_mode": "api_key",
+            "model": "legacy-deploy",
+            "base_url": "https://legacy.openai.azure.com/openai/v1/",
+        },
+    }
+
+
+def test_github_legacy_gh_cli_derives_backfills_and_yaml_authority_cleans_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.config import _user_provider as user_provider_mod
+
+    user_root = tmp_path / "user"
+    auth_dir = user_root / "auth"
+    auth_dir.mkdir(parents=True)
+    config_path = user_root / "config.yaml"
+    config_path.write_text("version: 3\nprovider:\n  type: github_copilot\n  model: gpt-5.4\n", encoding="utf-8")
+    (auth_dir / "github-copilot-token.json").write_text(json.dumps({"access_token": "gho_tok", "auth_source": "gh_cli"}), encoding="utf-8")
+    (auth_dir / "github-copilot-provider-token.json").write_text(
+        json.dumps({"token": "gho_tok", "plan": "business", "auth_mode": "direct_bearer", "auth_source": "gh_cli"}),
+        encoding="utf-8",
+    )
+
+    loaded = load_user_provider_config(user_root)
+    assert loaded.provider is not None
+    assert loaded.provider.auth_mode == "gh_cli"
+    assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {"type": "github_copilot", "auth_mode": "gh_cli", "model": "gpt-5.4"},
+    }
+
+    # Explicit YAML auth_mode: device_flow takes precedence and scrubs conflicting gh_cli metadata.
+    config_path.write_text("version: 3\nprovider:\n  type: github_copilot\n  auth_mode: device_flow\n  model: gpt-5.4\n", encoding="utf-8")
+    reloaded = load_user_provider_config(user_root)
+    assert reloaded.provider is not None
+    assert reloaded.provider.auth_mode == "device_flow"
+    assert reloaded.github_token == {"access_token": "gho_tok"}
+    assert reloaded.provider_token == {"token": "gho_tok", "plan": "business"}
+    assert json.loads((auth_dir / "github-copilot-token.json").read_text(encoding="utf-8")) == {"access_token": "gho_tok"}
+    assert json.loads((auth_dir / "github-copilot-provider-token.json").read_text(encoding="utf-8")) == {"token": "gho_tok", "plan": "business"}
+
+    # Read-only backfill degrades gracefully to in-memory normalization without failing reads.
+    ro_root = tmp_path / "readonly"
+    (ro_root / "auth").mkdir(parents=True)
+    (ro_root / "config.yaml").write_text("version: 3\nprovider:\n  type: openai\n  model: gpt-5\n", encoding="utf-8")
+    (ro_root / "auth" / "openai.json").write_text(json.dumps({"api_key": "ro-key"}), encoding="utf-8")
+    monkeypatch.setattr(user_provider_mod, "_commit_replacement", lambda *_args, **_kwargs: (_ for _ in ()).throw(ConfigurationError("ro") if False else _raise_ro()))
+    ro_loaded = load_user_provider_config(ro_root)
+    assert ro_loaded.provider is not None
+    assert ro_loaded.provider.auth_mode == "api_key"
+
+
+def _raise_ro():
+    err = ConfigurationError("readonly")
+    err.__cause__ = PermissionError(errno.EACCES, "Permission denied")
+    raise err
+
+
+def test_azure_credential_mode_persists_without_auth_file_and_validates(tmp_path: Path) -> None:
+    user_root = tmp_path / "user"
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="old-deploy",
+        api_key="old-secret",
+        user_config_root=user_root,
+    )
+    assert (user_root / "auth" / "azure-openai.json").is_file()
+
+    with pytest.raises(ConfigurationError) as rejected:
+        save_azure_openai_provider(
+            base_url="https://example.openai.azure.com",
+            model="new-deploy",
+            api_key="unexpected-secret",
+            auth_mode="credential",
+            user_config_root=user_root,
+        )
+    assert rejected.value.context == {"provider": "azure_openai", "auth_mode": "credential", "reason": "invalid_candidate"}
+    assert load_user_provider_config(user_root).api_key == "old-secret"
+
+    saved = save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=user_root,
+    )
+    assert saved.provider is not None
+    assert saved.provider.auth_mode == "credential"
+    assert saved.api_key == ""
+    assert not (user_root / "auth" / "azure-openai.json").exists()
+    assert yaml.safe_load((user_root / "config.yaml").read_text(encoding="utf-8")) == {
+        "version": 3,
+        "provider": {
+            "type": "azure_openai",
+            "auth_mode": "credential",
+            "model": "cred-deploy",
+            "base_url": "https://example.openai.azure.com/openai/v1/",
+        },
+    }
+
+    settings = load_settings(_runtime_config(tmp_path), user_config_root=user_root)
+    assert settings.agent_runtime.auth_mode == "credential"
+    assert settings.agent_runtime.api_key == ""
+    validate_provider_settings(settings)
+
+    settings.agent_runtime.auth_mode = "api_key"
+    with pytest.raises(ConfigurationError, match="API key"):
+        validate_provider_settings(settings)
+
+
+@pytest.mark.parametrize("rollback_succeeds", [True, False])
+def test_azure_api_key_failed_transaction_classifies_rollback_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_succeeds: bool) -> None:
+    from fsq_agent.application import ApplicationError, ApplicationErrorCode, configure_azure_openai
+    from fsq_agent.config import _user_provider, save_openai_provider
+
+    original = save_openai_provider(model="gpt-5", api_key="old-key", user_config_root=tmp_path)
+    original_stage = _user_provider._stage_write
+    attempts = 0
+
+    def fail_candidate_once(path, payload):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("synthetic storage failure")
+        return original_stage(path, payload)
+
+    monkeypatch.setattr("fsq_agent.providers._azure_openai.verify_azure_openai_candidate", lambda **_kwargs: None)
+    monkeypatch.setattr(_user_provider, "_stage_write", fail_candidate_once)
+    if not rollback_succeeds:
+        monkeypatch.setattr(_user_provider, "_restore_snapshots", lambda snapshots: False)
+
+    with pytest.raises(ApplicationError) as caught:
+        configure_azure_openai(
+            base_url="https://example.openai.azure.com",
+            model="gpt-5.4",
+            api_key="candidate-key",
+            auth_mode="api_key",
+            user_config_root=tmp_path,
+        )
+
+    assert caught.value.code == (ApplicationErrorCode.CONFIGURATION_INVALID if rollback_succeeds else ApplicationErrorCode.INTERNAL_ERROR)
+    assert caught.value.details == {
+        "provider": "azure_openai",
+        "auth_mode": "api_key",
+        "reason": "storage" if rollback_succeeds else "internal",
+    }
+    loaded = load_user_provider_config(tmp_path)
+    assert loaded.provider == original.provider
+    assert loaded.api_key == "old-key"
+    assert "candidate-key" not in str(caught.value)

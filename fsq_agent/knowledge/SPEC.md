@@ -16,6 +16,8 @@ Current `__init__.py` exports via `__all__`:
 - `DirectoryKnowledgeProvider`: Default adapter for the configured workspace knowledge directory. It reads optional workspace `project.md`, task-referenced text/YAML/JSON files, and discovers image assets for knowledge providers. Loader diagnostics are returned as operational warnings rather than prompt instructions.
 - `PrivateKnowledgeLoader`: Loads task-referenced knowledge from configured knowledge directories.
 - `KnowledgeBundle`: Re-exported shared model from `models` for callers that work through the knowledge module.
+- `MAX_KNOWLEDGE_FILE_BYTES`: Single-file byte limit (`32,768` bytes / 32 KiB) for plain-text and Markdown knowledge reads.
+- `read_bounded_knowledge_text(path: Path, *, max_bytes: int = MAX_KNOWLEDGE_FILE_BYTES) -> tuple[str, bool]`: Reads at most `max_bytes + 1` bytes, performs strict UTF-8 decoding with codepoint-safe boundary truncation when oversized, and returns `(text, truncated)`.
 
 ## Internal Structure
 
@@ -46,5 +48,6 @@ Missing optional knowledge references are recorded as operational diagnostics. I
 - `index.md` is reserved for the optional page-knowledge graph index consumed by internal dynamic goal planning. It is loaded only when present under the resolved pre-plan knowledge directory and is not automatically loaded into normal task execution by `DirectoryKnowledgeProvider`.
 - Task-specific `Task.knowledge_refs` remain supported and are resolved relative to the configured knowledge directory.
 - Plain text and Markdown are loaded as strings. JSON and YAML are parsed into structured values. Image files are discovered as assets, but this implementation does not attach image pixels to the model prompt.
-- Project knowledge storage lives under the selected workspace platform's `knowledge/<platform>/` root. Reusable automation skills remain repository preset resources and are loaded by the separate `skills` module.
+- Plain-text and Markdown knowledge files (`project.md` and plain-text/Markdown `Task.knowledge_refs`) are read through `read_bounded_knowledge_text` with the `MAX_KNOWLEDGE_FILE_BYTES` (32 KiB) limit; truncated files record a safe operational warning in `KnowledgeBundle.warnings` rather than prompt instructions.
+- Optional project/page knowledge is read only from its explicitly resolved settings root. Reusable automation skills remain package preset resources loaded by the separate `skills` module.
 - Skill loading is owned by the separate `skills` module so private knowledge and reusable automation skills can evolve independently.

@@ -55,13 +55,16 @@ Android command block:
 | `killApp` | `kill_app` | `{}` |
 | `pressKey: {key: Enter}` | `press_key` | `{"key": "Enter"}` |
 | `tapOn: {target: Login}` | `tap_on` | `{"target": "Login"}` |
+| `doubleTapOn: {target: Photo, anchor: {x: 0.25, y: 0.5}}` | `double_tap_on` | validated `AndroidDoubleTapOnParams` dump preserving `anchor` |
 | `inputText: {text: bing.com, ...}` | `input_text` | validated `AndroidInputTextParams` dump |
 | `assertVisible: {...}` | `assert_visible` | validated `AndroidAssertVisibleParams` dump |
 | `assertNotVisible: {...}` | `assert_not_visible` | validated `AndroidAssertNotVisibleParams` dump |
 | `longPressOn: {...}` | `long_press_on` | validated `AndroidLongPressOnParams` dump |
 | `swipe: {...}` | `swipe` | validated `AndroidSwipeParams` dump |
 | `assert: {element: ..., text: ...}` | `assert_state` | validated `AndroidAssertStateParams` dump |
-| `assertWithAI: {prompt: ...}` | `assert_with_ai` | validated `AndroidAssertWithAIParams` dump |
+| `inspectElement: {target: Title, attributes: [text, desc]}` | `inspect_element` | validated `AndroidInspectElementParams` dump |
+| `inspectWithAI: {prompt: ..., mode: extract}` | `inspect_with_ai` | validated `AndroidInspectWithAIParams` dump |
+| `assertWithAI: {assertion: ..., surface: ..., region: ..., expect: ...}` | `assert_with_ai` | validated structured `AndroidAssertWithAIParams` dump; no prompt-only or visual-driving alias |
 | `inputText: {text: TEST_ACCOUNT_EMAIL, textType: runtimeSecret, ...}` | `input_text` | validated `AndroidInputTextParams` dump preserving `textType: runtimeSecret` for core runtime-secret resolution |
 
 Web command block:
@@ -94,12 +97,18 @@ macOS command block:
 | `typeText: {target: Search, text: query}` | `type_text` | validated `MacOSTypeTextParams` dump |
 | `pressKey: {key: Enter}` | `press_key` | validated `MacOSPressKeyParams` dump |
 | `hoverOn: {target: Menu}` | `hover_on` | validated `MacOSHoverOnParams` dump |
+| `scrollOn: {target: Results, delta_y: -120.0}` | `scroll_on` | validated `MacOSScrollOnParams` dump |
 | `dragTo: {source: {target: File}, destination: {target: Folder}}` | `drag_to` | validated `MacOSDragToParams` dump |
+| `dragTo: {source: {target: File, anchor: {x: 0.75, y: 0.5}}, destination: {offset: {x: 40}}}` | `drag_to` | validated `MacOSDragToParams` dump preserving `source.anchor` and `destination.offset` |
 | `takeScreenshot: {}` | `take_screenshot` | validated `MacOSTakeScreenshotParams` dump |
 | `uiSnapshot: {}` | `ui_snapshot` | validated `MacOSUiSnapshotParams` dump |
+| `inspectElement: {target: Title, attributes: [label, value]}` | `inspect_element` | validated `MacOSInspectElementParams` dump |
+| `inspectWithAI: {prompt: ..., mode: extract}` | `inspect_with_ai` | validated `MacOSInspectWithAIParams` dump |
 | `assertVisible: {target: Done}` | `assert_visible` | validated `MacOSAssertVisibleParams` dump |
+| `assertNotVisible: {target: Spinner}` | `assert_not_visible` | validated `MacOSAssertNotVisibleParams` dump |
+| `assert: {element: ..., text: ...}` | `assert_state` | validated `MacOSAssertStateParams` dump |
 | `assertElementsOrder: {direction: vertical, elements: [...]}` | `assert_elements_order` | validated `MacOSAssertElementsOrderParams` dump |
-| `assertWithAI: {prompt: ...}` | `assert_with_ai` | validated `MacOSAssertWithAIParams` dump |
+| `assertWithAI: {assertion: ..., surface: ..., region: ..., expect: ...}` | `assert_with_ai` | validated structured `MacOSAssertWithAIParams` dump; no prompt-only or visual-driving alias |
 
 Shared command block:
 
@@ -119,8 +128,8 @@ Step kind mapping for known actions is owned by capability metadata:
 | `killApp` | `teardown` |
 | `startBrowser` | `setup` |
 | `closeBrowser` | `teardown` |
-| `assert`, `assertVisible`, `assertNotVisible`, `assertText`, `assertElementsOrder`, `assertWithAI` | `assertion` |
-| `takeScreenshot`, `startRecording`, `stopRecording`, `uiSnapshot` | `observation` |
+| `assert`, `assertState`, `assertVisible`, `assertNotVisible`, `assertText`, `assertElementsOrder`, `assertWithAI` | `assertion` |
+| `takeScreenshot`, `startRecording`, `stopRecording`, `uiSnapshot`, `inspectElement`, `inspectWithAI`, `sampleColor` | `observation` |
 | `waitMs` | `action` |
 | all other commands | `action` |
 
@@ -130,7 +139,7 @@ Each generated step should include:
 - `source_ref`: `source_type="fsq"`, `source_id` set to the case path string, `step_index` set to the zero-based command index, and metadata containing the case name and platform.
 - `metadata`: the original command payload, `authored_action_name`, canonical `capability_name`, replay metadata when applicable, and selected case metadata useful for evidence and debugging.
 - `timeout_ms`: copied from command object `timeout` when present and valid.
-- FSQ does not set default screenshot evidence policy on generated steps. During execution, `core.StepRunner` derives automatic evidence capture from the resolved capability plus `ExecutableStep.kind` and writes normalized `screenshot`/`ui_snapshot` artifacts when applicable.
+- FSQ does not set default screenshot evidence policy on generated steps. During execution, `core.StepRunner` derives automatic `screenshot` evidence capture from the resolved driver capability plus `ExecutableStep.kind` when applicable.
 
 Malformed command entries that cannot be reduced to one FSQ action must raise `ConfigurationError` with the case path and command index. Unknown actions, ambiguous replay aliases, actions without active `fsq_command` replay support in strict input, and payloads that fail the resolved capability parameter model validation must also raise `ConfigurationError` before execution starts, with enough context to identify the case path, command index, action name, and validation problem. A generated `inputText.text.runtimeSecret` ref is valid only as a pre-resolution replay value; other redaction markers or unresolved secret-like objects are invalid. Optional commands are still converted into executable steps; this adapter does not own optional/non-blocking execution semantics.
 
@@ -169,11 +178,12 @@ Invalid FSQ YAML raises `ConfigurationError` with the failing path. Unsupported 
 - FSQ commands are deterministic ordered input for the strict-core execution path when converted by `FsqExecutableStepAdapter`. Generated recorded cases may include strict replay refs and pure wait commands, but those are still deterministic authored input by the time strict execution begins.
 - FSQ lifecycle hooks are deterministic metadata around Case execution, not commands in `case.commands`. FSQ validates hook syntax and preserves order; Execution coordinates owning modules so FSQ stays independent of path resolution, shell execution, harnesses, evidence, and reports.
 - Deterministic command payload normalization uses the platform-selected capability registry snapshot. Authored command payloads use the same object field names as the capability parameter models, including `textType` on text-entry commands, which keeps case parsing, case generation, harness dispatch, and SDK schemas aligned to one payload contract while preserving authored names in metadata. Missing `textType` is interpreted as `literal` for YAML compatibility.
+- Strict Case parsing and replay preserve validated relative `anchor` payloads on macOS, Android, and iOS and `destination.offset` on macOS, without rewriting them into absolute coordinates. The active Android or iOS registry resolves `doubleTapOn` to that platform's `double_tap_on` capability. Relative payloads remain eligible for automatic recording under the existing absolute-coordinate guard.
 - Capability decorators and platform action catalogs are declaration-time inputs only. FSQ parsing consumes resolved `CapabilityDefinition` data from the registry snapshot and must not inspect decorated functions or platform catalog objects directly.
 - `waitMs` is a generated strict replay alias for the inherited `wait_ms` CommonTool capability. It is validated by `WaitMsParams`, converted into an `ExecutableStep(action_name="wait_ms")`, and later handled by `StepRunner` through the normal registry path without invoking Android gesture or Web page actions.
 - `assertWithAI` is parsed and validated like any other authored assertion command. This module does not evaluate AI assertions, build provider-backed evaluators, capture screenshots, or decide assertion verdicts.
 - Web replay aliases such as `startBrowser`, `closeBrowser`, `navigateTo`, `navigateBack`, `clickOn`, `typeText`, `selectOption`, `hoverOn`, `waitFor`, `takeScreenshot`, `assertText`, and `uiSnapshot` are accepted only when the supplied registry snapshot contains the corresponding Web capabilities. Android registries must not accept Web-only replay aliases, and Web registries must not accept Android-only replay aliases.
-- macOS replay aliases such as `launchApp`, `killApp`, `clickOn`, `doubleClickOn`, `rightClickOn`, `typeText`, `pressKey`, `hoverOn`, `dragTo`, `takeScreenshot`, `uiSnapshot`, `assertVisible`, `assertElementsOrder`, and `assertWithAI` are accepted only when the supplied registry snapshot contains the corresponding macOS capabilities. Shared replay aliases resolve to the active platform's capability definition from the registry snapshot; replay aliases unique to another platform remain invalid.
+- macOS replay aliases such as `launchApp`, `killApp`, `clickOn`, `doubleClickOn`, `rightClickOn`, `typeText`, `pressKey`, `hoverOn`, `scrollOn`, `dragTo`, `takeScreenshot`, `uiSnapshot`, `inspectElement`, `inspectWithAI`, `assertVisible`, `assertNotVisible`, `assert`, `assertElementsOrder`, and `assertWithAI` are accepted only when the supplied registry snapshot contains the corresponding macOS capabilities. Shared replay aliases resolve to the active platform's capability definition from the registry snapshot; replay aliases unique to another platform remain invalid.
 - `launchApp`/`killApp` and `startBrowser`/`closeBrowser` are treated as setup and teardown step kinds for strict-core execution. A trailing `closeBrowser` command should be passed to `StepSequenceRunner` as teardown so it still executes after an earlier normal-step failure.
 - Commands marked `optional: true` are still converted into executable steps; optional/non-blocking execution semantics do not belong to this adapter.
 - Parsed FSQ cases are not converted into LLM `Task` descriptions. For normal LLM `run --case-yaml` and `run --case-dir`, the CLI reads raw file text and builds goal/reference tasks without calling this module or executing lifecycle hooks.

@@ -263,3 +263,51 @@ def test_neutral_positional_constructors_remain_compatible():
     assert result.usage is usage
     assert result.finish_reason == "stop"
     assert result.parsed_output is None
+
+
+@pytest.mark.parametrize("use_sync", [False, True])
+async def test_session_on_close_runs_once_even_without_materialized_provider(use_sync: bool) -> None:
+    closed_calls = 0
+
+    def on_close() -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+
+    config = ProviderClientConfig(
+        provider="azure_openai",
+        model="deploy",
+        api_key="test-key",
+        base_url="https://example.test/openai/v1/",
+        on_close=on_close,
+    )
+    session = ModelProviderSession(config, provider_factory=_LoopBoundProvider)
+    if use_sync:
+        session.close_sync()
+        session.close_sync()
+    else:
+        await session.close()
+        await session.close()
+    assert closed_calls == 1
+
+
+async def test_session_on_close_error_does_not_mask_primary_exception() -> None:
+    def failing_close() -> None:
+        raise RuntimeError("secondary cleanup error")
+
+    config = ProviderClientConfig(
+        provider="azure_openai",
+        model="deploy",
+        api_key="test-key",
+        base_url="https://example.test/openai/v1/",
+        on_close=failing_close,
+    )
+    session = ModelProviderSession(config, provider_factory=_LoopBoundProvider)
+
+    async def fail_then_close() -> None:
+        try:
+            raise ValueError("primary failure")
+        finally:
+            await session.close()
+
+    with pytest.raises(ValueError, match="primary failure"):
+        await fail_then_close()

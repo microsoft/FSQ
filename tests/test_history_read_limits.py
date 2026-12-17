@@ -8,13 +8,11 @@ import pytest
 
 from fsq_agent.application import ApplicationError, GetRunReportRequest, ReadRunLogsRequest, ShowRunRequest, runs
 from fsq_agent.execution import RunLifecycleService, load_run_metadata
-from tests.test_runs_audit_regressions import _scope
 
 
 @pytest.mark.parametrize("name", ["run.json", "report.json", "core-report.json", "events.jsonl"])
 def test_oversized_history_rejected_before_unbounded_read(tmp_path, monkeypatch, name):
-    _scope(monkeypatch, tmp_path)
-    directory = tmp_path / ".fsq/runs/web/history"
+    directory = tmp_path / "quick-test/.fsq/runs/web/history"
     directory.mkdir(parents=True)
     path = directory / name
     with path.open("wb") as stream:
@@ -29,7 +27,7 @@ def test_oversized_history_rejected_before_unbounded_read(tmp_path, monkeypatch,
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", checked_open)
-    request = {"current_directory": tmp_path, "run_id": "history"}
+    request = {"user_config_root": tmp_path, "run_id": "history"}
     operation, argument = (runs.read_run_logs, ReadRunLogsRequest(**request)) if name == "events.jsonl" else (runs.show_run, ShowRunRequest(**request))
     with pytest.raises(ApplicationError):
         operation(argument)
@@ -52,8 +50,7 @@ def test_execution_readers_bound_metadata(tmp_path, monkeypatch, name):
 
 
 def test_history_conflicting_source_and_times_remain_unknown_through_report(tmp_path, monkeypatch):
-    _scope(monkeypatch, tmp_path)
-    directory = tmp_path / ".fsq/runs/web/history"
+    directory = tmp_path / "quick-test/.fsq/runs/web/history"
     directory.mkdir(parents=True)
     for filename, source, start, end, duration in [
         ("report.json", "alpha", "00:00:00", "00:00:01", 10),
@@ -74,11 +71,11 @@ def test_history_conflicting_source_and_times_remain_unknown_through_report(tmp_
             )
         )
     before = {p.name: p.read_bytes() for p in directory.iterdir()}
-    shown = runs.show_run(ShowRunRequest(current_directory=tmp_path, run_id="history"))
+    shown = runs.show_run(ShowRunRequest(user_config_root=tmp_path, run_id="history"))
     for key in ("source", "started_at", "completed_at", "duration_ms"):
         assert getattr(shown.run, key) is None
         assert shown.run.availability[key] == "conflicting_sources"
-    projected = runs.get_run_report(GetRunReportRequest(current_directory=tmp_path, run_id="history")).report
+    projected = runs.get_run_report(GetRunReportRequest(user_config_root=tmp_path, run_id="history")).report
     assert projected.metrics["run_duration"]["value"] is None
     assert projected.source.get("case_id") is None
     assert any("source" in warning and "conflict" in warning for warning in projected.warnings)
@@ -86,12 +83,11 @@ def test_history_conflicting_source_and_times_remain_unknown_through_report(tmp_
 
 
 def test_history_equivalent_timestamps_and_measured_zero_are_preserved(tmp_path, monkeypatch):
-    _scope(monkeypatch, tmp_path)
-    directory = tmp_path / ".fsq/runs/web/history"
+    directory = tmp_path / "quick-test/.fsq/runs/web/history"
     directory.mkdir(parents=True)
     for filename, timestamp in [("report.json", "2026-09-08T00:00:00Z"), ("core-report.json", "2026-09-08T08:00:00+08:00")]:
         (directory / filename).write_text(json.dumps({"mode": "strict", "status": "failed", "started_at": timestamp, "duration_ms": 0, "duration_unavailable_reason": None}))
-    shown = runs.show_run(ShowRunRequest(current_directory=tmp_path, run_id="history"))
+    shown = runs.show_run(ShowRunRequest(user_config_root=tmp_path, run_id="history"))
     assert shown.run.started_at is not None
     assert shown.run.duration_ms == 0
     assert shown.run.duration_unavailable_reason is None

@@ -11,11 +11,13 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from fsq_agent._capability_bootstrap import build_capability_registry
-from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+from fsq_agent._strict_visual import build_default_visual_assertion_policy_resolver
+from fsq_agent.adapters.coding_agent._harness_tools import _RETRY_FIELD, HarnessToolAdapter, _validated_write_budget
 from fsq_agent.agent import CodingAgentPolicy
 from fsq_agent.agent_engine import (
     AgentEngine,
@@ -44,7 +46,6 @@ from fsq_agent.tools import AgentToolAdapter, ToolArtifactStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from pydantic import BaseModel
 
@@ -54,32 +55,70 @@ _RUNTIME_TOOL_NAMES = {
     "read_knowledge_index",
     "read_knowledge_page",
 }
+_ENGINE_FAILURE_CATEGORIES = {
+    "authentication",
+    "cleanup",
+    "closed",
+    "configuration",
+    "evidence",
+    "incompatible_model",
+    "incomplete",
+    "invalid_output",
+    "lifecycle",
+    "max_turns",
+    "rate_limit",
+    "refusal",
+    "runtime",
+    "timeout",
+    "unavailable",
+}
+_ENGINE_FAILURE_REASONS = {
+    "connection_error",
+    "read_error",
+    "remote_protocol_error",
+    "incomplete_read",
+    "timeout",
+    "rate_limit",
+    "service_unavailable",
+    "stream_error",
+    "stream_incomplete",
+}
 
 
-def _runtime_failure_metadata(exc: BaseException) -> dict[str, str]:
+def _runtime_failure_metadata(exc: BaseException) -> dict[str, str | int]:
+    metadata: dict[str, str | int]
     if isinstance(exc, EngineError) and exc.category == "evidence":
-        return {
+        metadata = {
             "failure_category": "artifact_error",
             "failure_reason": "evidence_persistence",
             "failure_summary": "Agent runtime stopped because durable execution evidence failed.",
         }
-    if isinstance(exc, EngineError) and exc.category == "incomplete" and exc.reason == "content_filter":
-        return {
+    elif isinstance(exc, EngineError) and exc.category == "incomplete" and exc.reason == "content_filter":
+        metadata = {
             "failure_category": "provider_content_filter",
             "failure_reason": "content_filter",
             "failure_summary": "Agent runtime execution ended with an incomplete provider response due to content filtering.",
         }
-    if isinstance(exc, EngineError) and exc.category == "incomplete":
-        return {
+    elif isinstance(exc, EngineError) and exc.category == "incomplete":
+        metadata = {
             "failure_category": "provider_response_incomplete",
             "failure_reason": "incomplete",
             "failure_summary": "Agent runtime execution ended with an incomplete provider response.",
         }
-    return {
-        "failure_category": "agent_runtime_error",
-        "failure_reason": "agent_runtime_error",
-        "failure_summary": "Agent runtime execution failed before producing structured verification output.",
-    }
+    else:
+        metadata = {
+            "failure_category": "agent_runtime_error",
+            "failure_reason": "agent_runtime_error",
+            "failure_summary": "Agent runtime execution failed before producing structured verification output.",
+        }
+    if isinstance(exc, EngineError):
+        if isinstance(exc.category, str) and exc.category in _ENGINE_FAILURE_CATEGORIES:
+            metadata["engine_category"] = exc.category
+        if isinstance(exc.reason, str) and exc.reason in _ENGINE_FAILURE_REASONS:
+            metadata["engine_reason"] = exc.reason
+        if type(exc.status_code) is int and 100 <= exc.status_code <= 599:
+            metadata["status_code"] = exc.status_code
+    return metadata
 
 
 class _ToolOutputBudgetFilter:
@@ -89,11 +128,16 @@ class _ToolOutputBudgetFilter:
         max_output_chars: int,
         max_total_inline_chars: int,
         artifact_store: ToolArtifactStore | None,
+        *,
+        private_values: tuple[str, ...] = (),
     ) -> None:
         self.recent_inline_outputs = recent_inline_outputs
         self.max_output_chars = max_output_chars
         self.max_total_inline_chars = max_total_inline_chars
         self.artifact_store = artifact_store
+        self._private_values = {
+            representation for value in private_values if value for representation in (value, json.dumps(value, ensure_ascii=False)[1:-1], json.dumps(value, ensure_ascii=True)[1:-1])
+        }
         self.artifact_paths_by_call_id: dict[str, str] = {}
 
     def __call__(self, entries: tuple[ToolOutputEntry, ...]) -> dict[int, str]:
@@ -102,8 +146,9 @@ class _ToolOutputBudgetFilter:
         remaining_inline_chars = self.max_total_inline_chars
         inline_entry_ids: set[int] = set()
         recent_entries = entries[-self.recent_inline_outputs :] if self.recent_inline_outputs else ()
+        projected = {entry.entry_id: self._project_output(entry.output) for entry in recent_entries}
         for entry in reversed(recent_entries):
-            output_chars = len(entry.output)
+            output_chars = len(projected[entry.entry_id])
             if output_chars <= self.max_output_chars and output_chars <= remaining_inline_chars:
                 inline_entry_ids.add(entry.entry_id)
                 remaining_inline_chars -= output_chars
@@ -111,14 +156,114 @@ class _ToolOutputBudgetFilter:
         replacements: dict[int, str] = {}
         for entry in entries:
             if entry.entry_id in inline_entry_ids:
+                if projected[entry.entry_id] != entry.output:
+                    replacements[entry.entry_id] = projected[entry.entry_id]
                 continue
             display_name = entry.tool_name or "tool"
-            artifact_path = self._artifact_path_for(entry)
+            stored_path = self._artifact_path_for(entry)
+            artifact_path = self._public_artifact_reference(stored_path) if stored_path else None
             if artifact_path:
-                replacements[entry.entry_id] = f"[Historical {display_name} output stored as artifact. Artifact path: {artifact_path}. Content chars: {len(entry.output)}.]"
+                reference = f"[Historical {display_name} output stored as artifact. Artifact path: {artifact_path}. Content chars: {len(entry.output)}.]"
+            elif stored_path:
+                reference = f"[Historical {display_name} output stored; its artifact reference cannot be safely disclosed. Content chars: {len(entry.output)}.]"
             else:
-                replacements[entry.entry_id] = f"[Historical {display_name} output omitted because artifact storage is unavailable. Content chars: {len(entry.output)}.]"
+                reference = f"[Historical {display_name} output omitted because artifact storage is unavailable. Content chars: {len(entry.output)}.]"
+            replacements[entry.entry_id] = self._budget_reference(entry.output, reference, artifact_path)
         return replacements
+
+    @staticmethod
+    def _budget_reference(output: str, reference: str, artifact_path: str | None) -> str:
+        try:
+            payload = json.loads(output)
+        except (ValueError, TypeError):
+            return reference
+        if not isinstance(payload, dict) or not isinstance(payload.get("tool_name"), str) or not isinstance(payload.get("status"), str) or not isinstance(payload.get("result"), dict):
+            return reference
+        receipt = _validated_write_budget(payload.get("write_budget"))
+        if receipt is None:
+            return reference
+        compact: dict[str, object] = {"write_budget": receipt, "history": reference}
+        if artifact_path:
+            compact["artifact"] = {"path": artifact_path}
+        return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _project_output(output: str) -> str:
+        try:
+            payload = json.loads(output)
+        except (ValueError, TypeError):
+            return output
+        if not isinstance(payload, dict) or not isinstance(payload.get("tool_name"), str):
+            return output
+        result = payload.get("result")
+        if not isinstance(result, dict) or not isinstance(payload.get("status"), str) or ("output" not in result and payload.get("tool_origin") not in ("platform", "common", "agent_tool")):
+            return output
+        # Project only recognized FSQ envelopes; never traverse business output.
+        repeated = {
+            "result",
+            "runner_result",
+            "metadata",
+            "schema_metadata",
+            "tool_origin",
+            "platform",
+            "driver_method",
+            "fsq_action_name",
+            "capability_name",
+            "executor_kind",
+            "step_kind",
+            "replay",
+            "safe_replay_params",
+            "model_output",
+        }
+        compact = {key: value for key, value in payload.items() if key not in repeated and value is not None}
+        if "output" in result:
+            compact["output"] = result["output"]
+        if result.get("error") and not compact.get("error_message"):
+            compact["error_message"] = result["error"]
+        for key in ("duration_ms", "error_message", "failure_category"):
+            if key not in compact and result.get(key) is not None:
+                compact[key] = result[key]
+        metadata = result.get("metadata")
+        if isinstance(metadata, dict):
+            diagnostics = {key: value for key, value in metadata.items() if key not in repeated and key != "tool_name" and value is not None}
+            if diagnostics:
+                compact["diagnostics"] = diagnostics
+        if "artifact_refs" not in compact and isinstance(result.get("artifact_refs"), list):
+            compact["artifact_refs"] = result["artifact_refs"]
+        runner = payload.get("runner_result")
+        if isinstance(runner, dict):
+            for key in ("action_status", "failure_category", "error_message", "evidence_errors", "skip_reason", "blocked_by_step"):
+                value = runner.get(key)
+                if value is not None and value != [] and key not in compact:
+                    compact[key] = value
+            phases = runner.get("phase_reports")
+            if isinstance(phases, list):
+                errors = []
+                for phase in phases:
+                    if not isinstance(phase, dict) or phase.get("status") not in ("failed", "incomplete", "cancelled"):
+                        continue
+                    error = {key: phase[key] for key in ("phase", "status", "failure_category", "error_message") if key in phase and phase[key] is not None}
+                    metadata = phase.get("metadata")
+                    if isinstance(metadata, dict):
+                        details = {key: value for key, value in metadata.items() if key not in repeated and key not in ("harness_output", "harness_metadata")}
+                        if details:
+                            error["metadata"] = details
+                    errors.append(error)
+                if errors:
+                    compact["phase_errors"] = errors
+        return json.dumps(compact, ensure_ascii=False, default=str, separators=(",", ":"))
+
+    def _public_artifact_reference(self, path: str) -> str | None:
+        if not any(value in path for value in self._private_values):
+            return path
+        if self.artifact_store is None:
+            return None
+        run_root = (self.artifact_store.runs_dir / self.artifact_store.run_id).resolve()
+        try:
+            relative = str(Path(path).resolve().relative_to(run_root))
+        except ValueError:
+            return None
+        return None if any(value in relative for value in self._private_values) else relative
 
     def _artifact_path_for(self, entry: ToolOutputEntry) -> str | None:
         call_id = entry.call_id or ""
@@ -173,6 +318,8 @@ class DefaultCodingAgentRuntime:
         self._harness_tool_names: set[str] = set()
         self._harness_tool_schemas: dict[str, Any] = {}
         self._stream_tool_calls: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._pending_cleanup: list[tuple[object, BaseException]] = []
+        self._turn_limit_result: tuple[str, StepResult] | None = None
 
     def _discover_agent_tool_names(self, tool_factory: AgentToolAdapter) -> set[str]:
         registry = getattr(tool_factory, "registry", None)
@@ -188,6 +335,13 @@ class DefaultCodingAgentRuntime:
             return list(list_providers())
         return None
 
+    def _raise_if_cleanup_pending(self) -> None:
+        if not self._pending_cleanup:
+            return
+        errors = [error for _, error in self._pending_cleanup]
+        cause = errors[0] if len(errors) == 1 else BaseExceptionGroup("Owned-resource cleanup remains pending", errors)
+        raise ConfigurationError("Runtime has unresolved owned-resource cleanup failure.") from cause
+
     async def run_task(
         self,
         task: Task,
@@ -200,6 +354,8 @@ class DefaultCodingAgentRuntime:
         evidence_sink=None,
         cancellation_check=None,
     ) -> list[StepResult]:
+        self._raise_if_cleanup_pending()
+        self._turn_limit_result = None
         if evidence_sink is None or context is None or context.run_id != run_id:
             raise ConfigurationError("Runtime execution requires an allocated context and evidence sink.")
         if cancellation_check is not None:
@@ -208,9 +364,10 @@ class DefaultCodingAgentRuntime:
         started = time.perf_counter()
         provider_session = None
         harness = None
-        primary_failure = False
+        primary_error: BaseException | None = None
         result = None
         usage_event_emitted = False
+        turn_limit_reached = False
         try:
             await self._emit(
                 event_sink,
@@ -290,6 +447,7 @@ class DefaultCodingAgentRuntime:
                     platform=self.settings.harness.platform,
                     evidence_sink=evidence_sink,
                     cancellation_check=cancellation_check,
+                    capture_action_before=context.capture_action_before,
                 )
                 self._harness_tool_names = harness_adapter.tool_names
                 self._harness_tool_schemas = harness_adapter.schemas_by_name
@@ -311,13 +469,17 @@ class DefaultCodingAgentRuntime:
                         payload={"agent_tool_count": len(agent_tools), "platform_tool_count": len(harness_tools)},
                     ),
                 )
+                runtime_policy = [f"Effective max_turns: {self.settings.agent_runtime.max_turns}"]
+                eligible_tools = ", ".join(harness_adapter.eligible_scoped_visual_tools()) or "none"
+                runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
                 request = self._build_request(
                     name=self.settings.agent.name,
                     instructions=self._build_instructions(knowledge, skills),
-                    model_input=self._build_task_input(task),
+                    model_input=self._build_task_input(task, runtime_policy),
                     tools=[*agent_tools, *harness_tools],
                     output_type=AgentFinalOutput,
                     run_id=run_id,
+                    final_turn_instructions=self.policy.final_turn_instructions,
                 )
                 await self._emit(
                     event_sink,
@@ -345,17 +507,55 @@ class DefaultCodingAgentRuntime:
                 if usage_event is not None:
                     usage_event_emitted = True
                     await self._emit(event_sink, usage_event)
+            except BaseExceptionGroup:
+                raise
             # Engine and provider packages raise implementation-specific exceptions that become failed steps.
             except Exception as exc:  # noqa: BLE001
-                primary_failure = True
-                duration_ms = int((time.perf_counter() - started) * 1000)
-                failure_metadata = _runtime_failure_metadata(exc)
-                error_message = self._replace_secret_values(str(exc), self._runtime_secret_values())
-                if result is not None and not usage_event_emitted:
-                    usage_event = self._dynamic_agent_token_usage_event(result, run_id, task.id)
-                    if usage_event is not None:
-                        usage_event_emitted = True
-                        await self._emit(event_sink, usage_event)
+                primary_error = exc
+                if isinstance(exc, EngineError) and exc.category == "max_turns":
+                    turn_limit_reached = True
+                else:
+                    duration_ms = int((time.perf_counter() - started) * 1000)
+                    failure_metadata = _runtime_failure_metadata(exc)
+                    error_message = self._replace_secret_values(str(exc), self._runtime_secret_values())
+                    if result is not None and not usage_event_emitted:
+                        usage_event = self._dynamic_agent_token_usage_event(result, run_id, task.id)
+                        if usage_event is not None:
+                            usage_event_emitted = True
+                            await self._emit(event_sink, usage_event)
+                    await self._emit(
+                        event_sink,
+                        RunEvent(
+                            run_id=run_id,
+                            task_id=task.id,
+                            type="run_failed",
+                            title="Agent run failed",
+                            message=error_message,
+                            duration_ms=duration_ms,
+                            payload=failure_metadata,
+                        ),
+                    )
+                    return [
+                        StepResult(
+                            step_id=1,
+                            status="failed",
+                            actual_outcome=failure_metadata["failure_summary"],
+                            duration_ms=duration_ms,
+                            error=error_message,
+                            tool_name="agent_runtime.runner",
+                            tool_output=failure_metadata,
+                        )
+                    ]
+        except BaseExceptionGroup as exc:
+            primary_error = exc
+            raise
+        # Runtime startup dependencies may fail with package-specific exceptions that become failed steps.
+        except Exception as exc:  # noqa: BLE001
+            primary_error = exc
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            failure_metadata = _runtime_failure_metadata(exc)
+            error_message = self._replace_secret_values(str(exc), self._runtime_secret_values())
+            try:
                 await self._emit(
                     event_sink,
                     RunEvent(
@@ -368,35 +568,9 @@ class DefaultCodingAgentRuntime:
                         payload=failure_metadata,
                     ),
                 )
-                return [
-                    StepResult(
-                        step_id=1,
-                        status="failed",
-                        actual_outcome=failure_metadata["failure_summary"],
-                        duration_ms=duration_ms,
-                        error=error_message,
-                        tool_name="agent_runtime.runner",
-                        tool_output=failure_metadata,
-                    )
-                ]
-        # Runtime startup dependencies may fail with package-specific exceptions that become failed steps.
-        except Exception as exc:  # noqa: BLE001
-            primary_failure = True
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            failure_metadata = _runtime_failure_metadata(exc)
-            error_message = self._replace_secret_values(str(exc), self._runtime_secret_values())
-            await self._emit(
-                event_sink,
-                RunEvent(
-                    run_id=run_id,
-                    task_id=task.id,
-                    type="run_failed",
-                    title="Agent run failed",
-                    message=error_message,
-                    duration_ms=duration_ms,
-                    payload=failure_metadata,
-                ),
-            )
+            except BaseException as reporting_error:
+                primary_error = reporting_error
+                raise
             return [
                 StepResult(
                     step_id=1,
@@ -408,8 +582,8 @@ class DefaultCodingAgentRuntime:
                     tool_output=failure_metadata,
                 )
             ]
-        except BaseException:
-            primary_failure = True
+        except BaseException as exc:
+            primary_error = exc
             if result is not None and not usage_event_emitted:
                 usage_event = self._dynamic_agent_token_usage_event(result, run_id, task.id)
                 if usage_event is not None:
@@ -420,9 +594,38 @@ class DefaultCodingAgentRuntime:
                         logging.getLogger(__name__).warning("Cancellation diagnostics failed (%s)", type(diagnostic_error).__name__)
             raise
         finally:
-            await self._finish_cleanup(self._dispose_run(harness, provider_session), failed=primary_failure)
+            await self._finish_cleanup(self._dispose_run(harness, provider_session), primary_error=primary_error)
 
         duration_ms = int((time.perf_counter() - started) * 1000)
+        if turn_limit_reached:
+            final_output = self._redact_runtime_secrets(
+                AgentFinalOutput(
+                    status="inconclusive",
+                    summary=f"Runtime-generated termination: main execution exhausted max_turns={self.settings.agent_runtime.max_turns} without a model final answer. Goal completion is unverified.",
+                    errors=["runtime_termination:max_turns"],
+                )
+            )
+            step = StepResult(
+                step_id=1,
+                status="success",
+                actual_outcome=self.policy.serialize_agent_final_output(final_output),
+                duration_ms=duration_ms,
+                tool_name="agent_runtime.runner",
+                tool_output=final_output.model_dump(mode="json"),
+            )
+            await self._emit(
+                event_sink,
+                RunEvent(
+                    run_id=run_id,
+                    task_id=task.id,
+                    type="run_failed",
+                    title="Agent run failed",
+                    message=final_output.summary,
+                    payload={"termination_reason": "max_turns", "summary_origin": "runtime", "status": "inconclusive"},
+                ),
+            )
+            self._turn_limit_result = (run_id, step)
+            return [step]
         if result is None:
             return [
                 StepResult(
@@ -490,6 +693,7 @@ class DefaultCodingAgentRuntime:
                 try:
                     harness.close()
                 except BaseException as cleanup_error:  # noqa: BLE001 - the caller has already timed out or cancelled.
+                    self._pending_cleanup.append((harness, cleanup_error))
                     logging.getLogger(__name__).warning("Late Harness disposal failed (%s)", type(cleanup_error).__name__)
 
         threading.Thread(target=build_harness, name=f"fsq-harness-setup-{run_id}", daemon=True).start()
@@ -500,7 +704,7 @@ class DefaultCodingAgentRuntime:
                 abandoned = True
                 harness, unclaimed = unclaimed, None
             if harness is not None:
-                await self._finish_cleanup(asyncio.to_thread(harness.close), failed=True)
+                await self._finish_cleanup(self._dispose_run(harness, None), primary_error=exc)
             if isinstance(exc, TimeoutError) and future.cancelled():
                 raise TimeoutError(f"Harness setup timed out after {timeout_seconds} seconds.") from exc
             raise
@@ -550,11 +754,24 @@ class DefaultCodingAgentRuntime:
             payload.update(
                 {
                     "backend": macos.backend,
-                    "appium_server_configured": macos.appium_server_url is not None,
                     "bundle_id_configured": macos.bundle_id is not None,
                     "app_path_configured": macos.app_path is not None,
                     "action_timeout_seconds": macos.action_timeout_seconds,
                     "new_command_timeout_seconds": macos.new_command_timeout_seconds,
+                    "skip_app_kill": macos.skip_app_kill,
+                    "configured_skill_names": [skill.name for skill in self.settings.skills],
+                }
+            )
+        if self.settings.harness.platform == "ios":
+            ios = self.settings.harness.ios
+            payload.update(
+                {
+                    "backend": ios.backend,
+                    "bundle_id_configured": ios.bundle_id is not None,
+                    "app_path_configured": ios.app_path is not None,
+                    "udid_configured": ios.udid is not None,
+                    "action_timeout_seconds": ios.action_timeout_seconds,
+                    "new_command_timeout_seconds": ios.new_command_timeout_seconds,
                     "configured_skill_names": [skill.name for skill in self.settings.skills],
                 }
             )
@@ -574,6 +791,7 @@ class DefaultCodingAgentRuntime:
         event_sink: RunEventSink | None = None,
         reference_type: str = "goal",
     ) -> GoalPrePlan:
+        self._raise_if_cleanup_pending()
         validate_runtime_settings(self.settings)
         task_id = "pre-plan"
         started = time.perf_counter()
@@ -589,6 +807,7 @@ class DefaultCodingAgentRuntime:
         )
         provider_session = build_model_provider_session(self.settings)
         result = None
+        primary_error: BaseException | None = None
         try:
             model = provider_session.get_model()
             request = self._build_request(
@@ -596,34 +815,44 @@ class DefaultCodingAgentRuntime:
                 instructions=self.policy.pre_plan_instructions,
                 tools=self._build_pre_plan_tools(),
                 output_type=GoalPrePlan,
-                model_input=self.policy.build_pre_plan_input(
-                    reference_text,
-                    knowledge,
-                    skills,
-                    reference_type=reference_type,
-                    available_platform_tools=self._pre_plan_tool_summary(),
-                    runtime_secret_names=list(self._runtime_secret_store().available_names()),
-                    runtime_secret_warnings=list(self._runtime_secret_store().warnings()),
+                model_input=self._with_web_starting_address(
+                    self.policy.build_pre_plan_input(
+                        reference_text,
+                        knowledge,
+                        skills,
+                        reference_type=reference_type,
+                        available_platform_tools=self._pre_plan_tool_summary(),
+                        runtime_secret_names=list(self._runtime_secret_store().available_names()),
+                        runtime_secret_warnings=list(self._runtime_secret_store().warnings()),
+                    )
                 ),
                 run_id=run_id,
             )
             result = await self._run_agent(model, request, run_id, task_id, event_sink)
         except Exception as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)
-            await self._emit(
-                event_sink,
-                RunEvent(
-                    run_id=run_id,
-                    task_id=task_id,
-                    type="run_failed",
-                    title="Pre-plan failed",
-                    message=self._replace_secret_values(str(exc), self._runtime_secret_values()),
-                    duration_ms=duration_ms,
-                ),
-            )
-            raise PlanningError("Goal pre-plan failed before producing structured output.", context={"error": str(exc)}) from exc
+            try:
+                await self._emit(
+                    event_sink,
+                    RunEvent(
+                        run_id=run_id,
+                        task_id=task_id,
+                        type="run_failed",
+                        title="Pre-plan failed",
+                        message=self._replace_secret_values(str(exc), self._runtime_secret_values()),
+                        duration_ms=duration_ms,
+                    ),
+                )
+            except BaseException as reporting_error:
+                primary_error = reporting_error
+                raise
+            primary_error = PlanningError("Goal pre-plan failed before producing structured output.", context={"error": str(exc)})
+            raise primary_error from exc
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            await self._close_provider_session(provider_session, failed=result is None)
+            await self._close_provider_session(provider_session, primary_error=primary_error)
 
         pre_plan = result.final_output
         if isinstance(pre_plan, GoalPrePlan):
@@ -686,17 +915,44 @@ class DefaultCodingAgentRuntime:
             self.policy.read_knowledge_index_schema.model_validate(call.arguments)
         except ValueError:
             return json.dumps({"ok": False, "error": "Invalid knowledge index arguments."}, ensure_ascii=False)
-        entries: list[dict[str, str]] = []
+        knowledge = self.settings.agent_context.knowledge
+        entry_roots = {
+            "project.md": knowledge.root_dir,
+            "index.md": self._pre_plan_knowledge_dir(),
+        }
+        entries: list[dict[str, Any]] = []
+        any_truncated = False
+        warnings: list[str] = []
         for entry_path, path in self._pre_plan_entry_paths():
             try:
-                if not path.exists():
+                if not path.exists() and not path.is_symlink():
                     continue
-                entries.append({"path": entry_path, "content": path.read_text(encoding="utf-8")})
+                base_dir = entry_roots[entry_path].resolve()
+                resolved = path.resolve()
+                try:
+                    resolved.relative_to(base_dir)
+                except ValueError:
+                    return json.dumps({"ok": False, "error": "Resolved knowledge entry escaped the knowledge directory.", "path": entry_path}, ensure_ascii=False)
+                if not resolved.exists() or not resolved.is_file():
+                    continue
+                entry_text, truncated = self.policy.read_bounded_knowledge_text(resolved)
+                entry: dict[str, Any] = {"path": entry_path, "content": entry_text}
+                if truncated:
+                    any_truncated = True
+                    warning = f"Knowledge entry '{entry_path}' exceeded {self.policy.max_knowledge_file_bytes} bytes and was truncated."
+                    entry["truncated"] = True
+                    entry["warning"] = warning
+                    warnings.append(warning)
+                entries.append(entry)
             except (OSError, ValueError):
                 return json.dumps({"ok": False, "error": "Knowledge entry could not be read.", "path": entry_path}, ensure_ascii=False)
         content = "\n\n".join(f"--- {entry['path']} ---\n{entry['content']}" for entry in entries)
         path = entries[0]["path"] if entries else None
-        return json.dumps({"ok": True, "path": path, "content": content, "entries": entries}, ensure_ascii=False)
+        payload: dict[str, Any] = {"ok": True, "path": path, "content": content, "entries": entries}
+        if any_truncated:
+            payload["truncated"] = True
+            payload["warning"] = "; ".join(warnings)
+        return json.dumps(payload, ensure_ascii=False)
 
     async def _read_knowledge_page_tool(self, call: ToolCall) -> str:
         try:
@@ -705,12 +961,21 @@ class DefaultCodingAgentRuntime:
             return json.dumps({"ok": False, "error": "Invalid knowledge page arguments."}, ensure_ascii=False)
         relative_path = None
         knowledge_dir = self._pre_plan_knowledge_dir()
+        resolved_knowledge_dir = knowledge_dir.resolve()
         try:
             if parsed.file:
                 relative_path = self.policy.safe_page_relative_path(parsed.file)
             elif parsed.page_id:
                 index_path = knowledge_dir / "index.md"
-                index_text = index_path.read_text(encoding="utf-8") if index_path.exists() else ""
+                index_text = ""
+                if index_path.exists() or index_path.is_symlink():
+                    resolved_index = index_path.resolve()
+                    try:
+                        resolved_index.relative_to(resolved_knowledge_dir)
+                    except ValueError:
+                        return json.dumps({"ok": False, "error": "Resolved knowledge index escaped the knowledge directory."}, ensure_ascii=False)
+                    if resolved_index.exists() and resolved_index.is_file():
+                        index_text, _ = self.policy.read_bounded_knowledge_text(resolved_index)
                 indexed_file = self.policy.page_file_from_index(index_text, parsed.page_id)
                 relative_path = self.policy.safe_page_relative_path(indexed_file or f"{parsed.page_id}.md")
             if relative_path is None:
@@ -720,7 +985,7 @@ class DefaultCodingAgentRuntime:
                 )
             path = (knowledge_dir / relative_path).resolve()
             try:
-                path.relative_to(knowledge_dir.resolve())
+                path.relative_to(resolved_knowledge_dir)
             except ValueError:
                 return json.dumps({"ok": False, "error": "Resolved page path escaped the knowledge directory."}, ensure_ascii=False)
             if not path.exists() or not path.is_file():
@@ -728,16 +993,17 @@ class DefaultCodingAgentRuntime:
                     {"ok": False, "error": "Knowledge page not found.", "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/")},
                     ensure_ascii=False,
                 )
-            content = path.read_text(encoding="utf-8")
+            content, truncated = self.policy.read_bounded_knowledge_text(path)
         except (OSError, ValueError):
             return json.dumps(
                 {"ok": False, "error": "Knowledge page could not be read.", "path": str(relative_path).replace("\\", "/") if relative_path is not None else "index.md"},
                 ensure_ascii=False,
             )
-        return json.dumps(
-            {"ok": True, "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/"), "content": content},
-            ensure_ascii=False,
-        )
+        payload: dict[str, Any] = {"ok": True, "page_id": parsed.page_id, "path": str(relative_path).replace("\\", "/"), "content": content}
+        if truncated:
+            payload["truncated"] = True
+            payload["warning"] = f"Knowledge page exceeded {self.policy.max_knowledge_file_bytes} bytes and was truncated."
+        return json.dumps(payload, ensure_ascii=False)
 
     async def run_verification(
         self,
@@ -747,6 +1013,11 @@ class DefaultCodingAgentRuntime:
         events_path: Any = None,
         event_sink: RunEventSink | None = None,
     ) -> list[StepResult]:
+        self._raise_if_cleanup_pending()
+        termination = self._turn_limit_result
+        if termination is not None and termination[0] == run_id and any(step is termination[1] for step in execution_results):
+            self._turn_limit_result = None
+            return []
         validate_runtime_settings(self.settings)
         started = time.perf_counter()
         await self._emit(
@@ -763,6 +1034,7 @@ class DefaultCodingAgentRuntime:
         evidence_input = self._replace_secret_values(evidence_input, self._runtime_secret_values())
         provider_session = build_model_provider_session(self.settings)
         result = None
+        primary_error: BaseException | None = None
         try:
             model = provider_session.get_model()
             request = self._build_request(
@@ -774,8 +1046,12 @@ class DefaultCodingAgentRuntime:
                 run_id=run_id,
             )
             result = await self._run_agent(model, request, run_id, task.id, event_sink)
+        except BaseExceptionGroup as exc:
+            primary_error = exc
+            raise
         # Verifier engine/provider failures must become reportable verification step failures.
         except Exception as exc:  # noqa: BLE001
+            primary_error = exc
             duration_ms = int((time.perf_counter() - started) * 1000)
             return [
                 StepResult(
@@ -787,8 +1063,11 @@ class DefaultCodingAgentRuntime:
                     tool_name="agent_runtime.verifier",
                 )
             ]
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
-            await self._close_provider_session(provider_session, failed=result is None)
+            await self._close_provider_session(provider_session, primary_error=primary_error)
 
         duration_ms = int((time.perf_counter() - started) * 1000)
         final_output = self.policy.coerce_agent_final_output(result.final_output) or str(result.final_output)
@@ -805,28 +1084,29 @@ class DefaultCodingAgentRuntime:
             )
         ]
 
-    async def _close_provider_session(self, session: ModelProviderSession, *, failed: bool) -> None:
-        await self._finish_cleanup(session.close(), failed=failed)
+    async def _close_provider_session(self, session: ModelProviderSession, *, primary_error: BaseException | None) -> None:
+        await self._finish_cleanup(self._dispose_run(None, session), primary_error=primary_error)
 
     async def _dispose_run(self, harness, session) -> None:
-        failure = None
+        errors = []
         if harness is not None:
             try:
                 await asyncio.to_thread(harness.close)
             except BaseException as exc:  # noqa: BLE001 - attempt Provider cleanup even after Harness failure.
-                failure = exc
+                self._pending_cleanup.append((harness, exc))
+                errors.append(exc)
         if session is not None:
             try:
                 await session.close()
-            except BaseException as exc:  # noqa: BLE001 - preserve the first disposal failure.
-                if failure is None:
-                    failure = exc
-                else:
-                    logging.getLogger(__name__).warning("Additional Provider disposal failed (%s)", type(exc).__name__)
-        if failure is not None:
-            raise failure
+            except BaseException as exc:  # noqa: BLE001 - preserve every owned-resource disposal failure.
+                self._pending_cleanup.append((session, exc))
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Owned-resource cleanup failed", errors)
 
-    async def _finish_cleanup(self, operation, *, failed: bool) -> None:
+    async def _finish_cleanup(self, operation, *, primary_error: BaseException | None) -> None:
         async def capture_failure():
             try:
                 await operation
@@ -835,19 +1115,31 @@ class DefaultCodingAgentRuntime:
             return None
 
         cleanup = asyncio.create_task(capture_failure())
-        cancellation = None
+        cancellation: BaseException | None = None
         while not cleanup.done():
             try:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError as exc:
                 cancellation = cancellation or exc
         cleanup_error = cleanup.result()
-        if cleanup_error is not None:
-            if not failed and cancellation is None:
-                raise cleanup_error
-            logging.getLogger(__name__).warning("Runtime cleanup failed (%s)", type(cleanup_error).__name__)
-        if cancellation is not None and not failed:
+        if isinstance(primary_error, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+            cancellation = primary_error
+            primary_error = None
+        if cancellation is not None:
+            causes = [primary_error] if primary_error is not None else []
+            if cleanup_error is not None:
+                causes.append(cleanup_error)
+            if cancellation.__cause__ is not None:
+                causes.insert(0, cancellation.__cause__)
+            if len(causes) == 1:
+                raise cancellation from causes[0]
+            if causes:
+                raise cancellation from BaseExceptionGroup("Runtime cancellation and cleanup failed", causes)
             raise cancellation
+        if cleanup_error is not None:
+            if primary_error is not None:
+                raise BaseExceptionGroup("Runtime execution and cleanup failed", [primary_error, cleanup_error]) from None
+            raise cleanup_error
 
     async def _emit(self, event_sink: RunEventSink | None, event: RunEvent) -> None:
         if not event_sink:
@@ -888,7 +1180,9 @@ class DefaultCodingAgentRuntime:
         export_api_key = os.getenv("OPENAI_API_KEY")
         return not bool(export_api_key and export_api_key.strip())
 
-    def _build_request(self, *, name: str, instructions: str, model_input: str, tools: list[ToolBinding], output_type: type[BaseModel], run_id: str = "") -> AgentRequest:
+    def _build_request(
+        self, *, name: str, instructions: str, model_input: str, tools: list[ToolBinding], output_type: type[BaseModel], run_id: str = "", final_turn_instructions: str | None = None
+    ) -> AgentRequest:
         local_output = self.settings.agent_runtime.local_tool_output
         artifact_store = ToolArtifactStore(self.settings.output.runs_dir, run_id, local_output) if run_id and local_output.artifact_enabled else None
         input_filter = _ToolOutputBudgetFilter(
@@ -896,6 +1190,7 @@ class DefaultCodingAgentRuntime:
             local_output.full_output_max_chars,
             local_output.total_inline_output_max_chars,
             artifact_store,
+            private_values=self._runtime_secret_values(),
         )
         return AgentRequest(
             name=name,
@@ -908,6 +1203,7 @@ class DefaultCodingAgentRuntime:
             stream=True,
             tool_output_filter=input_filter,
             tracing_enabled=not self._tracing_disabled(),
+            final_turn_instructions=final_turn_instructions,
         )
 
     async def _run_agent(self, model: Model, request: AgentRequest, run_id: str, task_id: str, event_sink: RunEventSink | None) -> AgentResult:
@@ -928,13 +1224,22 @@ class DefaultCodingAgentRuntime:
     def _build_harness(self, run_id: str) -> HarnessInterface:
         if self.harness_factory is not None:
             return self.harness_factory(run_id)
+        evaluator = build_ai_assertion_evaluator(self.settings)
+        policy_resolver = build_default_visual_assertion_policy_resolver(self.settings) if evaluator is not None else None
         return HarnessFactory().create_harness(
             platform=self.settings.harness.platform,
             harness_settings=self.settings.harness,
             artifact_store=ArtifactStore(self.settings.output.runs_dir / run_id, secret_values=tuple(self.settings.runtime_secrets.private_values().values())),
-            ai_assertion_evaluator=build_ai_assertion_evaluator(self.settings),
+            ai_assertion_evaluator=evaluator,
+            visual_assertion_policy_resolver=policy_resolver,
+            visual_ai_eligible=True if evaluator is not None else None,
             runtime_secret_settings=self.settings.runtime_secrets,
-            app_id=self.settings.harness.android.app_id,
+            app_id=self.settings.harness.android.app_id if self.settings.harness.platform == "android" else None,
+            serial=self.settings.harness.android.serial if self.settings.harness.platform == "android" else None,
+            bundle_id=(
+                self.settings.harness.ios.bundle_id if self.settings.harness.platform == "ios" else self.settings.harness.macos.bundle_id if self.settings.harness.platform == "macos" else None
+            ),
+            udid=self.settings.harness.ios.udid if self.settings.harness.platform == "ios" else None,
         )
 
     def _map_stream_event(self, event: AgentEvent, run_id: str, task_id: str) -> RunEvent | None:
@@ -943,14 +1248,17 @@ class DefaultCodingAgentRuntime:
         if event.kind == "tool_called":
             tool_name = event.tool_name
             tool_call_id = event.call_id
-            tool_arguments = self._redact(event.arguments)
+            schema = self._harness_tool_schemas.get(tool_name or "")
+            arguments = event.arguments
+            if schema is not None and isinstance(arguments, dict) and _RETRY_FIELD in arguments:
+                arguments = {key: value for key, value in arguments.items() if key != _RETRY_FIELD}
+            tool_arguments = self._redact(arguments)
             if tool_call_id:
                 self._stream_tool_calls[(run_id, task_id, tool_call_id)] = {
                     "tool_name": tool_name,
                     "tool_arguments": tool_arguments,
                 }
             payload = {"tool_origin": self._tool_origin(tool_name)}
-            schema = self._harness_tool_schemas.get(tool_name or "")
             if schema is not None:
                 payload.update(
                     {
@@ -1166,13 +1474,29 @@ class DefaultCodingAgentRuntime:
     def _build_task_input(self, task: Task, runtime_policy: list[str] | None = None) -> str:
         prompt = self.settings.agent_runtime.prompt
         store = self._runtime_secret_store()
-        return self.policy.build_task_prompt(
-            prompt,
-            task,
-            runtime_policy,
-            list(store.available_names()),
-            list(store.warnings()),
+        return self._with_web_starting_address(
+            self.policy.build_task_prompt(
+                prompt,
+                task,
+                runtime_policy,
+                list(store.available_names()),
+                list(store.warnings()),
+            )
         )
+
+    def _with_web_starting_address(self, model_input: str) -> str:
+        initial_url = self.settings.harness.web.base_url
+        if self.settings.harness.platform != "web" or not initial_url:
+            return model_input
+        context = {
+            "initial_url": initial_url,
+            "navigation_instruction": (
+                "This frozen starting address is authoritative. Plan and execute the first navigation with navigateTo using initial_url as the exact absolute URL, "
+                "including its original case, escapes, port, path, query, and fragment. Do not substitute another starting address, reconstruct it from the goal, "
+                "or use relative base resolution. Subsequent navigation follows the goal."
+            ),
+        }
+        return model_input + "\n\nAuthoritative Web starting-address context:\n" + json.dumps(context, ensure_ascii=False)
 
     def _runtime_secret_store(self) -> RuntimeSecretStore:
         return RuntimeSecretStore.from_settings(self.settings.runtime_secrets)

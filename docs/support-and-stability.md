@@ -1,10 +1,10 @@
 # Support, Stability, and Privacy
 
-FSQ v0.1.0 is an alpha release for evaluation and early contribution, not a 1.0 compatibility commitment.
+FSQ is alpha software for evaluation and early contribution, not a 1.0 compatibility commitment.
 
 ## Stability
 
-- CLI details, Workspace layout, Case authoring, Python APIs, and Control Plane transport may evolve before 1.0.
+- CLI details, Case authoring, Python APIs, and Control Plane transport may evolve before 1.0.
 - Breaking changes are described in release notes and the changelog once published.
 - Generated candidate Cases are review inputs, not automatically trusted regression assets.
 
@@ -20,7 +20,7 @@ Google Gemini uses the exactly pinned Google GenAI SDK, native stateless Interac
 
 ## Local data and privacy
 
-FSQ stores Workspace configuration, Cases, knowledge, Run evidence, logs, metadata, suggestions, and reports locally. User-level Provider configuration and authentication state are stored below `~/.fsq`. Model-backed operations send the inputs required for the operation to the configured Provider; consult that Provider's data policy.
+Project Cases and optional `fsq.yaml` remain local. Provider selection (`~/.fsq/config.yaml`), authentication files (`~/.fsq/auth/`), and history (`~/.fsq/quick-test/`) retain their paths. Old `workspaces` entries are ignored without rewriting existing data on read. Model-backed operations send the necessary inputs only to the configured Provider; consult its data policy.
 
 Evidence may capture visible application content, UI text, screenshots, local paths, or target metadata. Inspect artifacts before sharing them. Never use production credentials or private personal data in public demonstrations.
 

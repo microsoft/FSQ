@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from fsq_agent.config import Settings, activate_github_copilot_provider
+from fsq_agent.config import activate_github_copilot_provider
 from fsq_agent.control_plane import ControlPlaneServer, ControlPlaneServerOptions
 from fsq_agent.models import ConfigurationError
 from fsq_agent.providers import (
@@ -63,11 +63,12 @@ def test_config_get_initializes_unconfigured_state_with_no_store(tmp_path: Path)
 def test_config_azure_put_and_get_return_complete_local_projection(tmp_path: Path) -> None:
     server = _server(tmp_path)
 
-    status, saved = server.handle_put(
-        "/api/control-plane/config/azure",
-        {"baseUrl": "https://example.openai.azure.com", "modelName": "gpt-5.4", "apiKey": "complete-key"},
-        peer_host="127.0.0.1",
-    )
+    with patch("fsq_agent.providers._azure_openai.verify_azure_openai_candidate", return_value=None):
+        status, saved = server.handle_put(
+            "/api/control-plane/config/azure",
+            {"baseUrl": "https://example.openai.azure.com", "modelName": "gpt-5.4", "apiKey": "complete-key"},
+            peer_host="127.0.0.1",
+        )
     read_status, loaded, _ = server.handle_get("/api/control-plane/config", peer_host="127.0.0.1")
 
     assert status == read_status == 200
@@ -76,11 +77,102 @@ def test_config_azure_put_and_get_return_complete_local_projection(tmp_path: Pat
         "configured": True,
         "provider": {
             "type": "azure_openai",
+            "authMode": "api_key",
             "modelName": "gpt-5.4",
             "baseUrl": "https://example.openai.azure.com/openai/v1/",
             "apiKey": "complete-key",
         },
     }
+
+
+def test_config_github_projection_and_status_are_pure_local_with_auth_mode(tmp_path: Path) -> None:
+    server = _server(tmp_path)
+    activate_github_copilot_provider(
+        model="gpt-5",
+        github_token={"access_token": "oauth", "expires_at": 1},
+        provider_token={"token": "provider", "expires_at": 1, "plan": "individual"},
+        auth_mode="device_flow",
+        user_config_root=tmp_path / "user",
+    )
+
+    config_status, config, _ = server.handle_get("/api/control-plane/config", peer_host="127.0.0.1")
+    status_status, provider_status, status_headers = server.handle_get("/api/control-plane/config/status", peer_host="127.0.0.1")
+
+    assert config_status == status_status == 200
+    assert config["provider"] == {
+        "type": "github_copilot",
+        "authMode": "device_flow",
+        "modelName": "gpt-5",
+    }
+    assert provider_status == {
+        "status": "ready",
+        "configured": True,
+        "provider": "github_copilot",
+        "authMode": "device_flow",
+        "modelName": "gpt-5",
+        "message": "Model Provider is configured.",
+    }
+    assert status_headers["Cache-Control"] == "no-store"
+
+
+def test_saved_github_model_endpoints_validate_and_return_authoritative_config(tmp_path: Path) -> None:
+    server = _server(tmp_path)
+    activate_github_copilot_provider(
+        model="gpt-5",
+        github_token={"access_token": "oauth"},
+        provider_token={"token": "provider", "expires_at": 9999999999, "plan": "individual"},
+        auth_mode="device_flow",
+        user_config_root=tmp_path / "user",
+    )
+    offered = (
+        GitHubCopilotModel(id="gpt-5", name="GPT 5"),
+        GitHubCopilotModel(id="gpt-5.2", name="GPT 5.2"),
+    )
+
+    with (
+        patch("fsq_agent.adapters.control_plane._config.list_saved_github_copilot_models", return_value=offered),
+        patch("fsq_agent.providers._github_copilot.list_saved_github_copilot_models", return_value=offered),
+    ):
+        list_status, listed = server.handle_post("/api/control-plane/config/github/models", {}, peer_host="127.0.0.1")
+        invalid_status, invalid = server.handle_post("/api/control-plane/config/github/models", {"extra": True}, peer_host="127.0.0.1")
+        save_status, saved = server.handle_put(
+            "/api/control-plane/config/github/model",
+            {"modelName": "gpt-5.2"},
+            peer_host="127.0.0.1",
+        )
+
+    assert list_status == save_status == 200
+    assert listed == {
+        "modelName": "gpt-5",
+        "models": [{"id": "gpt-5", "name": "GPT 5"}, {"id": "gpt-5.2", "name": "GPT 5.2"}],
+    }
+    assert invalid_status == 400
+    assert invalid["code"] == "invalid_request"
+    assert saved["provider"] == {
+        "type": "github_copilot",
+        "authMode": "device_flow",
+        "modelName": "gpt-5.2",
+    }
+
+
+def test_saved_github_models_maps_access_denied_without_requesting_sign_in(tmp_path: Path) -> None:
+    from fsq_agent.application import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
+
+    server = _server(tmp_path)
+    denied = ApplicationError(
+        code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+        category=ApplicationErrorCategory.UNAVAILABLE,
+        message="GitHub Copilot model access was denied.",
+        action="Check the account or organization Copilot permissions, then retry.",
+        details={"provider": "github_copilot", "reason": "access_denied"},
+    )
+
+    with patch("fsq_agent.adapters.control_plane._config.list_saved_github_copilot_models", side_effect=denied):
+        status, error = server.handle_post("/api/control-plane/config/github/models", {}, peer_host="127.0.0.1")
+
+    assert status == 403
+    assert error["code"] == "provider_access_denied"
+    assert "sign in" not in str(error).casefold()
 
 
 def test_config_rejects_nonloopback_bind_peer_and_cross_origin_write(tmp_path: Path) -> None:
@@ -104,7 +196,7 @@ def test_config_rejects_nonloopback_bind_peer_and_cross_origin_write(tmp_path: P
 
 def test_device_flow_is_independent_from_run_state_and_cancels_idempotently(tmp_path: Path) -> None:
     server = _server(tmp_path)
-    server.state.reserve(workspace_name="checkout", platform="web", target_id="chrome", mode="explore", source={"goal": "active"})
+    server.state.reserve(platform="web", target_id="chrome", mode="explore", source={"goal": "active"})
     worker_started = Event()
 
     def complete(_device_code, *, cancel_requested):
@@ -218,7 +310,7 @@ def test_device_flow_discovers_models_and_saves_only_an_offered_selection(tmp_pa
     assert rejected_status == 400
     assert rejected["code"] == "model_not_offered"
     assert save_status == 200
-    assert saved["provider"] == {"type": "github_copilot", "modelName": "gpt-5.1", "authenticated": True}
+    assert saved["provider"] == {"type": "github_copilot", "authMode": "device_flow", "modelName": "gpt-5.1"}
 
 
 def test_device_flow_save_failure_preserves_retryable_ready_state(tmp_path: Path) -> None:
@@ -335,32 +427,6 @@ def test_connection_endpoint_accepts_no_fields_and_returns_saved_result(tmp_path
     test_connection.assert_called_once_with(user_config_root=tmp_path / "user")
 
 
-def test_control_plane_run_start_loads_latest_provider_from_configured_user_root(tmp_path: Path, monkeypatch) -> None:
-    server = _server(tmp_path)
-    settings = Settings(harness={"platform": "web"})
-    captured: dict[str, object] = {}
-
-    def load(workspace_name, platform, user_config_root=None):
-        captured.update(workspace_name=workspace_name, platform=platform, user_config_root=user_config_root)
-        return settings
-
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.load_control_plane_settings", load)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.prepare_run", lambda **kwargs: kwargs)
-    monkeypatch.setattr("fsq_agent.adapters.control_plane._server.start_execution", lambda prepared, state: object())
-
-    status, _ = server.handle_post(
-        "/api/control-plane/runs",
-        {"mode": "explore", "workspaceName": "checkout", "platform": "web", "targetId": "chrome", "goal": "Do it"},
-    )
-
-    assert status == 202
-    assert captured == {
-        "workspace_name": "checkout",
-        "platform": "web",
-        "user_config_root": tmp_path / "user",
-    }
-
-
 def test_actual_http_config_transport_supports_put_and_rejects_cross_origin(tmp_path: Path) -> None:
     static = tmp_path / "static" / "control-plane"
     static.mkdir(parents=True)
@@ -376,28 +442,29 @@ def test_actual_http_config_transport_supports_put_and_rejects_cross_origin(tmp_
     server.start()
     payload = b'{"baseUrl":"https://example.openai.azure.com","modelName":"model","apiKey":"local-key"}'
     try:
-        request = Request(  # noqa: S310 - URL is the in-process loopback server.
-            f"{server.url}/api/control-plane/config/azure",
-            method="PUT",
-            data=payload,
-            headers={"Content-Type": "application/json", "Origin": server.url},
-        )
-        with urlopen(request, timeout=5) as response:  # noqa: S310 - in-process loopback server.
-            saved = response.read()
-            cache_control = response.headers["Cache-Control"]
-        with urlopen(f"{server.url}/api/control-plane/config", timeout=5) as response:  # noqa: S310 - in-process loopback server.
-            loaded = response.read()
-        cross_origin = Request(  # noqa: S310 - URL is the in-process loopback server.
-            f"{server.url}/api/control-plane/config/azure",
-            method="PUT",
-            data=payload,
-            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-        )
-        try:
-            urlopen(cross_origin, timeout=5)  # noqa: S310 - in-process loopback server.
-        except HTTPError as exc:
-            cross_origin_status = exc.code
-            cross_origin_body = exc.read()
+        with patch("fsq_agent.providers._azure_openai.verify_azure_openai_candidate", return_value=None):
+            request = Request(  # noqa: S310 - URL is the in-process loopback server.
+                f"{server.url}/api/control-plane/config/azure",
+                method="PUT",
+                data=payload,
+                headers={"Content-Type": "application/json", "Origin": server.url},
+            )
+            with urlopen(request, timeout=5) as response:  # noqa: S310 - in-process loopback server.
+                saved = response.read()
+                cache_control = response.headers["Cache-Control"]
+            with urlopen(f"{server.url}/api/control-plane/config", timeout=5) as response:  # noqa: S310 - in-process loopback server.
+                loaded = response.read()
+            cross_origin = Request(  # noqa: S310 - URL is the in-process loopback server.
+                f"{server.url}/api/control-plane/config/azure",
+                method="PUT",
+                data=payload,
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            try:
+                urlopen(cross_origin, timeout=5)  # noqa: S310 - in-process loopback server.
+            except HTTPError as exc:
+                cross_origin_status = exc.code
+                cross_origin_body = exc.read()
     finally:
         server.stop()
 
@@ -477,3 +544,48 @@ def test_server_stop_cancels_active_device_flow_worker(tmp_path: Path) -> None:
         server.stop()
 
     assert worker_stopped.is_set()
+
+
+def test_config_azure_credential_mode_projection_status_and_connection_test(tmp_path: Path) -> None:
+    from fsq_agent.config import save_azure_openai_provider
+
+    server = _server(tmp_path)
+    save_azure_openai_provider(
+        base_url="https://example.openai.azure.com",
+        model="cred-deploy",
+        auth_mode="credential",
+        user_config_root=tmp_path / "user",
+    )
+
+    read_status, loaded, _ = server.handle_get("/api/control-plane/config", peer_host="127.0.0.1")
+    assert read_status == 200
+    assert loaded == {
+        "configured": True,
+        "provider": {
+            "type": "azure_openai",
+            "authMode": "credential",
+            "modelName": "cred-deploy",
+            "baseUrl": "https://example.openai.azure.com/openai/v1/",
+            "apiKey": "",
+        },
+    }
+
+    with patch(
+        "fsq_agent.adapters.control_plane._config.test_model_provider_connection",
+        return_value=ProviderConnectionTestResult(provider="azure_openai", model="cred-deploy", duration_seconds=0.12),
+    ):
+        status_code, status_payload, _ = server.handle_get("/api/control-plane/config/status", peer_host="127.0.0.1")
+        test_code, test_payload = server.handle_post("/api/control-plane/config/test-connection", {}, peer_host="127.0.0.1")
+
+    assert status_code == 200
+    assert status_payload == {
+        "status": "ready",
+        "configured": True,
+        "provider": "azure_openai",
+        "authMode": "credential",
+        "modelName": "cred-deploy",
+        "message": "Model Provider is configured.",
+    }
+    assert test_code == 200
+    assert test_payload["success"] is True
+    assert test_payload["provider"] == "azure_openai"

@@ -44,7 +44,9 @@ tags:
       contains: bing.com
     optional: false
 - assertWithAI:
-    prompt: Verify Bing page is visible.
+    assertion: Verify the page appearance.
+    surface: appearance
+    full_screen_reason: The entire page appearance is under test.
     optional: false
 - killApp
 """
@@ -114,7 +116,6 @@ def test_windows_strict_replay_allows_null_targets(tmp_path: Path) -> None:
         "- typeText:\n"
         "    target:\n"
         "    locator:\n"
-        "      title: ''\n"
         "      control_type: Edit\n"
         "      automation_id: view_1021\n"
         "    text: https://www.apple.com\n"

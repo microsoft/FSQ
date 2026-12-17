@@ -9,7 +9,10 @@ from fsq_agent.models import (
     AndroidAssertStateParams,
     AndroidAssertVisibleParams,
     AndroidAssertWithAIParams,
+    AndroidDoubleTapOnParams,
     AndroidInputTextParams,
+    AndroidInspectElementParams,
+    AndroidInspectWithAIParams,
     AndroidKillAppParams,
     AndroidLaunchAppParams,
     AndroidLongPressOnParams,
@@ -19,6 +22,7 @@ from fsq_agent.models import (
     AndroidTapAtParams,
     AndroidTapOnParams,
     AndroidUiTreeParams,
+    SampleColorParams,
 )
 
 
@@ -31,6 +35,8 @@ class AndroidDriverInterface(DriverObservationInterface, Protocol):
     def kill_app(self, params: AndroidKillAppParams) -> dict[str, object]: ...
 
     def tap_on(self, params: AndroidTapOnParams) -> dict[str, object]: ...
+
+    def double_tap_on(self, params: AndroidDoubleTapOnParams) -> dict[str, object]: ...
 
     def tap_at(self, params: AndroidTapAtParams) -> dict[str, object]: ...
 
@@ -55,3 +61,9 @@ class AndroidDriverInterface(DriverObservationInterface, Protocol):
     def screenshot(self, params: object | None = None) -> bytes: ...
 
     def ui_snapshot(self, params: AndroidUiTreeParams) -> dict[str, object]: ...
+
+    def inspect_element(self, params: AndroidInspectElementParams) -> dict[str, object]: ...
+
+    def inspect_with_ai(self, params: AndroidInspectWithAIParams) -> dict[str, object]: ...
+
+    def sample_color(self, params: SampleColorParams) -> dict[str, object]: ...

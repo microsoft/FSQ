@@ -17,6 +17,7 @@ from fsq_agent.models import (
     WebAssertTextParams,
     WebClickOnParams,
     WebCloseBrowserParams,
+    WebHoverOnParams,
     WebNavigateToParams,
     WebSelectOptionParams,
     WebStartBrowserParams,
@@ -77,6 +78,8 @@ class _ClickFakeLocator:
         multiple: bool = False,
         nth_results: list["_ClickFakeLocator"] | None = None,
         role_results: dict[str, "_ClickFakeLocator"] | None = None,
+        bounding_box_value: dict[str, float] | object | None = ...,
+        bounding_box_error: Exception | None = None,
     ) -> None:
         self.match_count = count
         self.visible = visible
@@ -84,7 +87,13 @@ class _ClickFakeLocator:
         self.multiple = multiple
         self.nth_results = nth_results
         self.role_results = role_results or {}
+        self.bounding_box_value = {"x": 10.0, "y": 20.0, "width": 200.0, "height": 100.0} if bounding_box_value is ... else bounding_box_value
+        self.bounding_box_error = bounding_box_error
+        self.bounding_box_calls = 0
         self.clicked = False
+        self.click_calls: list[dict[str, object]] = []
+        self.dblclick_calls: list[dict[str, object]] = []
+        self.hover_calls: list[dict[str, object]] = []
         self.role_calls: list[tuple[str, dict[str, object]]] = []
         self.nth_calls: list[int] = []
         self.wait_calls: list[dict[str, object]] = []
@@ -109,8 +118,22 @@ class _ClickFakeLocator:
     def wait_for(self, **kwargs: object) -> None:
         self.wait_calls.append(kwargs)
 
+    def bounding_box(self) -> dict[str, float] | None:
+        self.bounding_box_calls += 1
+        if self.bounding_box_error is not None:
+            raise self.bounding_box_error
+        return self.bounding_box_value
+
     def click(self, **kwargs: object) -> None:
         self.clicked = True
+        self.click_calls.append(kwargs)
+
+    def dblclick(self, **kwargs: object) -> None:
+        self.clicked = True
+        self.dblclick_calls.append(kwargs)
+
+    def hover(self, **kwargs: object) -> None:
+        self.hover_calls.append(kwargs)
 
     def select_option(self, **kwargs: object) -> list[str]:
         self.selection = kwargs
@@ -617,6 +640,54 @@ def test_playwright_web_driver_accepts_all_supported_channels(channel: str) -> N
         driver.close()
 
 
+@pytest.mark.parametrize(
+    ("url", "base_url", "expected"),
+    [
+        ("http://example.test/path", None, "http://example.test/path"),
+        ("https://example.test/path", None, "https://example.test/path"),
+        (
+            "data:text/html,%3Ch1%3EFSQ%20Web%20Strict%20Replay%3C%2Fh1%3E",
+            None,
+            "data:text/html,%3Ch1%3EFSQ%20Web%20Strict%20Replay%3C%2Fh1%3E",
+        ),
+        ("settings/profile", "https://example.test/app", "https://example.test/app/settings/profile"),
+    ],
+)
+def test_navigate_to_accepts_supported_absolute_and_relative_urls(url: str, base_url: str | None, expected: str) -> None:
+    page = _FakePage()
+    driver = PlaywrightWebDriver(page=page, base_url=base_url)
+
+    try:
+        result = driver.navigate_to(WebNavigateToParams(url=url))
+    finally:
+        driver.close()
+
+    assert result == {"status": "passed", "output": {"url": expected, "status": 200}}
+    assert page.url == expected
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "data:application/json,%7B%7D",
+        "file:///tmp/page.html",
+        "ftp://example.test/page.html",
+        "javascript:alert(1)",
+    ],
+)
+def test_navigate_to_rejects_unsupported_absolute_schemes_instead_of_joining_to_base_url(url: str) -> None:
+    page = _FakePage()
+    driver = PlaywrightWebDriver(page=page, base_url="https://example.test/app")
+
+    try:
+        with pytest.raises(ConfigurationError, match=r"absolute URL or configured harness\.web\.base_url"):
+            driver.navigate_to(WebNavigateToParams(url=url))
+    finally:
+        driver.close()
+
+    assert page.url == "about:blank"
+
+
 def test_click_on_uses_case_sensitive_snapshot_name_matching() -> None:
     locator = _ClickFakeLocator()
     page = _ClickFakePage(locator)
@@ -686,6 +757,93 @@ def test_click_on_reports_out_of_range_final_index() -> None:
 
     assert result["failure_category"] == "target_not_found"
     assert result["metadata"]["match_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "box, anchor, expected",
+    [
+        ({"x": 10.0, "y": 20.0, "width": 200.0, "height": 100.0}, {"x": 0.25, "y": 0.75}, {"x": 50.0, "y": 75.0}),
+        ({"x": 10.0, "y": 20.0, "width": 200.0, "height": 100.0}, {"x": 0.0, "y": 0.0}, {"x": 0.0, "y": 0.0}),
+        ({"x": 10.0, "y": 20.0, "width": 200.0, "height": 100.0}, {"x": 1.0, "y": 1.0}, {"x": 199.999, "y": 99.999}),
+        ({"x": 0.0, "y": 0.0, "width": 0.0005, "height": 0.0005}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 0.0}),
+    ],
+)
+def test_click_on_and_hover_on_with_anchor_compute_clamped_position(
+    box: dict[str, float],
+    anchor: dict[str, float],
+    expected: dict[str, float],
+) -> None:
+    click_locator = _ClickFakeLocator(bounding_box_value=box)
+    click_driver = PlaywrightWebDriver(page=_ClickFakePage(click_locator))
+    click_result = click_driver.click_on(WebClickOnParams(locator={"role": "region", "name": "Canvas"}, anchor=anchor, button="right"))
+    assert click_result["status"] == "passed"
+    assert click_locator.bounding_box_calls == 1
+    assert len(click_locator.click_calls) == 1
+    assert click_locator.click_calls[0]["button"] == "right"
+    assert click_locator.click_calls[0]["position"]["x"] == pytest.approx(expected["x"])
+    assert click_locator.click_calls[0]["position"]["y"] == pytest.approx(expected["y"])
+
+    dbl_locator = _ClickFakeLocator(bounding_box_value=box)
+    dbl_driver = PlaywrightWebDriver(page=_ClickFakePage(dbl_locator))
+    dbl_result = dbl_driver.click_on(WebClickOnParams(locator={"role": "region", "name": "Canvas"}, anchor=anchor, double=True))
+    assert dbl_result["status"] == "passed"
+    assert dbl_locator.bounding_box_calls == 1
+    assert len(dbl_locator.dblclick_calls) == 1
+    assert dbl_locator.dblclick_calls[0]["position"]["x"] == pytest.approx(expected["x"])
+    assert dbl_locator.dblclick_calls[0]["position"]["y"] == pytest.approx(expected["y"])
+
+    hover_locator = _ClickFakeLocator(bounding_box_value=box)
+    hover_driver = PlaywrightWebDriver(page=_ClickFakePage(hover_locator))
+    hover_result = hover_driver.hover_on(WebHoverOnParams(locator={"role": "region", "name": "Canvas"}, anchor=anchor))
+    assert hover_result["status"] == "passed"
+    assert hover_locator.bounding_box_calls == 1
+    assert len(hover_locator.hover_calls) == 1
+    assert hover_locator.hover_calls[0]["position"]["x"] == pytest.approx(expected["x"])
+    assert hover_locator.hover_calls[0]["position"]["y"] == pytest.approx(expected["y"])
+
+
+@pytest.mark.parametrize(
+    "box, box_error",
+    [
+        (None, None),
+        ({"x": 0.0, "y": 0.0, "width": 0.0, "height": 100.0}, None),
+        ({"x": 0.0, "y": 0.0, "width": 100.0, "height": 0.0}, None),
+        ({"x": 0.0, "y": 0.0, "width": -5.0, "height": 100.0}, None),
+        (None, RuntimeError("detached while reading box")),
+    ],
+)
+def test_anchored_web_click_and_hover_fail_closed_on_missing_or_non_positive_bounding_box(
+    box: dict[str, float] | None,
+    box_error: Exception | None,
+) -> None:
+    click_locator = _ClickFakeLocator(bounding_box_value=box, bounding_box_error=box_error)
+    click_driver = PlaywrightWebDriver(page=_ClickFakePage(click_locator))
+    click_result = click_driver.click_on(WebClickOnParams(locator={"role": "region", "name": "Canvas"}, anchor={"x": 0.5, "y": 0.5}))
+    assert click_result["status"] == "failed"
+    assert click_result["failure_category"] == "target_resolution_error"
+    assert click_locator.click_calls == []
+    assert click_locator.dblclick_calls == []
+
+    hover_locator = _ClickFakeLocator(bounding_box_value=box, bounding_box_error=box_error)
+    hover_driver = PlaywrightWebDriver(page=_ClickFakePage(hover_locator))
+    hover_result = hover_driver.hover_on(WebHoverOnParams(locator={"role": "region", "name": "Canvas"}, anchor={"x": 0.5, "y": 0.5}))
+    assert hover_result["status"] == "failed"
+    assert hover_result["failure_category"] == "target_resolution_error"
+    assert hover_locator.hover_calls == []
+
+
+def test_web_click_and_hover_without_anchor_skip_bounding_box_and_position() -> None:
+    locator = _ClickFakeLocator(bounding_box_error=AssertionError("bounding_box must not be called when anchor is None"))
+    driver = PlaywrightWebDriver(page=_ClickFakePage(locator))
+
+    click_result = driver.click_on(WebClickOnParams(locator={"role": "button", "name": "Save"}))
+    hover_result = driver.hover_on(WebHoverOnParams(locator={"role": "button", "name": "Save"}))
+
+    assert click_result["status"] == "passed"
+    assert hover_result["status"] == "passed"
+    assert locator.bounding_box_calls == 0
+    assert locator.click_calls == [{}]
+    assert locator.hover_calls == [{}]
 
 
 def test_assert_not_visible_passes_without_visible_target_and_fails_for_any_visible_match() -> None:

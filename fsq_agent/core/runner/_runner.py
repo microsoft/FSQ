@@ -3,7 +3,6 @@
 
 import asyncio
 import logging
-import re
 import time
 import uuid
 from collections.abc import Sequence
@@ -13,7 +12,8 @@ from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
-from fsq_agent.core.interfaces import CapabilityRegistryInterface, EvidenceJournalSink, HarnessInterface, RuntimeSecretResolver
+from fsq_agent.core.interfaces import CancellationCheck, CapabilityRegistryInterface, EvidenceJournalSink, HarnessInterface, RuntimeSecretResolver
+from fsq_agent.core.runtime_secrets import RuntimeSecretStore
 from fsq_agent.models import (
     CapabilityDefinition,
     CapabilityExecutionResult,
@@ -33,6 +33,7 @@ from fsq_agent.models import (
     RunnerStepResult,
     StepPhase,
     StepPhaseReport,
+    ToolExecutionError,
 )
 
 
@@ -47,6 +48,7 @@ class _StepExecutionState:
     evidence_errors: list[dict[str, object]] = field(default_factory=list)
     action_status: RunnerStatus | None = None
     interruption: BaseException | None = None
+    prepared_artifacts: list[HarnessArtifactRef] = field(default_factory=list)
 
 
 class StepRunner:
@@ -58,12 +60,16 @@ class StepRunner:
         post_action_delay_seconds: PostActionDelaySettings | None = None,
         runtime_secret_store: RuntimeSecretResolver | None = None,
         evidence_sink: EvidenceJournalSink | None = None,
+        cancellation_check: CancellationCheck | None = None,
+        capture_action_before: bool = False,
     ) -> None:
         self.harness = harness
         self.capability_registry = capability_registry
         self.post_action_delay_seconds = post_action_delay_seconds or PostActionDelaySettings(platform=0.0, common=0.0)
         self.runtime_secret_store = runtime_secret_store
         self.evidence_sink = evidence_sink
+        self.cancellation_check = cancellation_check
+        self.capture_action_before = capture_action_before
         self._identities: set[str] = set()
         self._source_occurrences: dict[str, int] = {}
         redaction_values = getattr(runtime_secret_store, "redaction_values", None)
@@ -152,10 +158,10 @@ class StepRunner:
         step: ExecutableStep,
         capability: CapabilityDefinition | None,
     ) -> EvidencePolicy:
-        if capability is None:
+        if capability is None or capability.executor_kind != "driver":
             return EvidencePolicy(capture_after=False)
         if step.kind == "action":
-            capture_before = True
+            capture_before = self.capture_action_before
             capture_after = True
         elif step.kind == "assertion":
             capture_before = True
@@ -172,7 +178,7 @@ class StepRunner:
             capture_before=capture_before,
             capture_after=capture_after,
             capture_on_failure=False,
-            artifact_kinds=["screenshot", "ui_snapshot"],
+            artifact_kinds=["screenshot"],
         )
 
     def _start_step(self, run_id: str, step: ExecutableStep) -> _StepExecutionState:
@@ -198,7 +204,7 @@ class StepRunner:
         return state
 
     def _run_harness_step(self, run_id, step, capability, state) -> RunnerStepResult:
-        delay_seconds = self._effective_post_action_delay_seconds(capability)
+        delay_seconds = self._effective_post_action_delay_seconds(capability, step.kind)
         context = self._phase(run_id, step, state, "prepare", lambda: self._prepare(run_id, step))
         action_result = None
         if context is not None:
@@ -233,6 +239,19 @@ class StepRunner:
                 status, category, message = value.status, value.failure_category, self._safe_text(value.error_message)
                 metadata = getattr(self, "_invoke_report_metadata", {})
         except BaseException as exc:
+            diagnostics = getattr(exc, "fsq_capture_diagnostics", None)
+            if isinstance(diagnostics, dict):
+                metadata["capture_diagnostics"] = {
+                    key: self._safe_text(value) for key, value in diagnostics.items() if key in {"backend_code", "request_state", "session_state", "reason", "stage"} and isinstance(value, str)
+                }
+            provenance = getattr(exc, "fsq_provider_provenance", None)
+            if (
+                isinstance(provenance, dict)
+                and "provider_upload_occurred" in provenance
+                and provenance.get("request_state") in ("not_sent", "response_unknown", "response_received")
+                and type(provenance["provider_upload_occurred"]) in {bool, type(None)}
+            ):
+                metadata["provider_provenance"] = {key: provenance[key] for key in ("provider_upload_occurred", "request_state")}
             if self._persistence_failed:
                 raise
             classified = self._classify(exc, phase, step) if isinstance(exc, Exception) else None
@@ -291,7 +310,7 @@ class StepRunner:
             phase=phase,
             payload={
                 "status": status,
-                "post_action_delay_seconds": self._effective_post_action_delay_seconds(self._resolve_capability(step.action_name)),
+                "post_action_delay_seconds": self._effective_post_action_delay_seconds(self._resolve_capability(step.action_name), step.kind),
                 "phase_report": report.model_dump(mode="json"),
             },
         )
@@ -301,15 +320,38 @@ class StepRunner:
         return value
 
     def _prepare(self, run_id, step):
+        validated = self._with_validated_params(step, self._resolve_capability(step.action_name))
+        if self.cancellation_check is not None:
+            self.cancellation_check()
         context = self.harness.get_context()
-        self._capture_artifacts(run_id=run_id, step=step, context=context, phase="prepare", reason="before-action", enabled=step.evidence_policy.capture_before)
-        self.harness.before_action(step, context)
+        context = context.model_copy(
+            update={
+                "metadata": {
+                    **context.metadata,
+                    "capture_invocation": {
+                        "run_id": run_id,
+                        "step_id": step.step_id,
+                        "step_execution_id": step.step_execution_id or step.step_id,
+                        "action_name": validated.action_name,
+                        "params": validated.params,
+                    },
+                }
+            }
+        )
+        context.cancellation_check = self.cancellation_check
+        refs, _ = self._capture_artifacts(run_id=run_id, step=step, context=context, phase="prepare", reason="before-action", enabled=step.evidence_policy.capture_before)
+        if self._state is not None:
+            self._state.prepared_artifacts = [HarnessArtifactRef.model_validate(ref.model_dump(exclude={"step_id", "step_execution_id", "phase"})) for ref in refs]
+        self.harness.before_action(validated, context)
         return context
 
     def _invoke(self, run_id, step, capability, context, state):
         self._emit(run_id=run_id, event_type="harness_call_start", step=step, phase="invoke")
         validated = self._with_validated_params(step, capability)
         invoke_step = self._resolve_runtime_secret_text_step(validated, capability)
+        invoke_step = invoke_step.model_copy(update={"metadata": {**invoke_step.metadata, "run_id": run_id, "prepared_artifacts": [ref.model_dump(mode="json") for ref in state.prepared_artifacts]}})
+        if self.cancellation_check is not None:
+            self.cancellation_check()
         capture_scope = getattr(self.harness, "capture_scope", None)
         with capture_scope(lambda ref: self._acknowledge_invoke_artifact(run_id, step, ref)) if capture_scope else nullcontext():
             result = self.harness.invoke_action(invoke_step, context)
@@ -319,12 +361,14 @@ class StepRunner:
             result = result.model_copy(update={"status": "incomplete", "error_message": "Action did not return a terminal result."})
         state.action_status = result.status
         self._last_capability_execution_result = self._capability_execution_result(result, validated, capability, context)
-        if result.status in {"failed", "cancelled", "skipped", "incomplete"}:
+        if result.status in {"failed", "cancelled", "skipped"}:
             state.failure_category = result.failure_category or ("cancelled" if result.status == "cancelled" else "action_error")
             state.error_message = self._safe_text(result.error_message)
             self._emit(run_id=run_id, event_type="step_error", step=step, phase="invoke")
+        elif result.status == "incomplete":
+            state.error_message = self._safe_text(result.error_message)
         metadata = self._action_result_metadata(result, validated, invoke_step, capability, context)
-        self._invoke_report_metadata = self._with_post_action_delay_metadata(metadata, self._effective_post_action_delay_seconds(capability))
+        self._invoke_report_metadata = self._with_post_action_delay_metadata(metadata, self._effective_post_action_delay_seconds(capability, step.kind))
         self._emit(
             run_id=run_id,
             event_type="action_result",
@@ -415,10 +459,10 @@ class StepRunner:
         return isinstance(error, (asyncio.CancelledError, KeyboardInterrupt)) or type(error).__name__ == "TaskCancelledError"
 
     def _safe_text(self, text):
-        return _credential_safe(text, self._secret_values)
+        return RuntimeSecretStore.redact_structure(text, self._secret_values)
 
     def _safe_value(self, value):
-        return _credential_safe(value, self._secret_values)
+        return RuntimeSecretStore.redact_structure(value, self._secret_values)
 
     def _with_validated_params(self, step: ExecutableStep, capability: CapabilityDefinition | None) -> ExecutableStep:
         if capability is None:
@@ -512,14 +556,17 @@ class StepRunner:
         self._emit(run_id=run_id, event_type="step_finish", step=step, payload={"status": status})
         return result
 
-    def _effective_post_action_delay_seconds(self, capability: CapabilityDefinition | None) -> float:
+    def _effective_post_action_delay_seconds(self, capability: CapabilityDefinition | None, step_kind: str | None = None) -> float:
         if capability is None:
             return 0.0
         if capability.post_action_delay_seconds is not None:
             return capability.post_action_delay_seconds
         if capability.executor_kind == "common":
             return self.post_action_delay_seconds.common
-        return self.post_action_delay_seconds.platform
+        effective_kind = step_kind if step_kind is not None else capability.step_kind
+        if effective_kind in {"action", "setup"}:
+            return self.post_action_delay_seconds.platform
+        return 0.0
 
     def _apply_post_action_delay(self, seconds: float) -> None:
         if seconds > 0:
@@ -611,6 +658,16 @@ class StepRunner:
                 if self._is_cancelled(exc, step, phase) or self._classify(exc, phase, step) == "cancelled":
                     raise
                 message = self._safe_text(_safe_exception_message(exc))
+                diagnostics = getattr(exc, "fsq_capture_diagnostics", None)
+                if diagnostics is None and isinstance(exc, ToolExecutionError):
+                    diagnostics = exc.context.get("capture_diagnostics")
+                capture_metadata = {}
+                if isinstance(diagnostics, dict):
+                    safe_diagnostics = {
+                        key: self._safe_text(value) for key, value in diagnostics.items() if key in {"backend_code", "request_state", "session_state", "reason", "stage"} and isinstance(value, str)
+                    }
+                    if safe_diagnostics:
+                        capture_metadata["capture_diagnostics"] = safe_diagnostics
                 ref = EvidenceArtifactRef(
                     artifact_id=f"{kind}-{step.step_id}-{phase}-{uuid.uuid4().hex[:12]}",
                     kind=kind,
@@ -619,6 +676,7 @@ class StepRunner:
                     phase=phase,
                     availability="failed",
                     unavailable_reason=message,
+                    metadata=capture_metadata,
                 )
             ref.metadata.update({"capture_reason": reason, "capture_duration_ms": self._duration_ms(started), "timing_measured": True, "requested_kind": kind})
             if ref.availability not in {"available", "not_applicable"}:
@@ -710,7 +768,7 @@ class StepRunner:
             if action_result.output is not None and not metadata.get("sensitivity"):
                 metadata.setdefault("common_output", action_result.output)
             return metadata
-        metadata: dict[str, object] = self._capability_metadata(capability, original_step, context)
+        metadata: dict[str, object] = self._capability_metadata(capability, original_step, context, action_result)
         if action_result.metadata:
             metadata["harness_metadata"] = action_result.metadata
         if action_result.output is not None and not self._used_runtime_secret_text(original_step, invoke_step) and not (capability and capability.sensitivity):
@@ -725,6 +783,7 @@ class StepRunner:
         capability: CapabilityDefinition | None,
         step: ExecutableStep,
         context: object,
+        action_result: HarnessActionResult | None = None,
     ) -> dict[str, object]:
         if capability is None:
             return {}
@@ -738,7 +797,7 @@ class StepRunner:
             "replay": capability.replay.model_dump(mode="json") if capability.replay else None,
             "sensitivity": capability.sensitivity,
         }
-        params = self._safe_replay_params(step, capability, context)
+        params = self._safe_replay_params(step, capability, context, action_result)
         if params is not None and self._safe_value(params) != params:
             metadata["safe_replay_params"] = None
             metadata["replay_unavailable_reason"] = "sensitive_parameters_redacted"
@@ -752,15 +811,21 @@ class StepRunner:
         step: ExecutableStep,
         capability: CapabilityDefinition,
         context: object,
+        action_result: HarnessActionResult | None = None,
     ) -> dict[str, object] | None:
         params = dict(step.params)
         if params.get("textType") == "runtimeSecret":
             return params
         if capability.sensitivity:
             return None
+        result_params = action_result.metadata.get("safe_replay_params") if action_result is not None else None
+        if isinstance(result_params, dict):
+            params = result_params
         if callable(getattr(capability.params_model, "replay_params", None)):
             parsed = capability.params_model.model_validate(params)
             return parsed.replay_params(context)
+        if isinstance(result_params, dict):
+            return capability.params_model.model_validate(params).model_dump(mode="json", exclude_none=True)
         return params
 
     def _capability_execution_result(
@@ -774,7 +839,7 @@ class StepRunner:
         if metadata.get("executor_kind") != "common":
             if capability is None:
                 return None
-            metadata = self._capability_metadata(capability, step, context)
+            metadata = self._capability_metadata(capability, step, context, action_result)
             replay = metadata.get("replay")
             safe_replay_params = metadata.get("safe_replay_params")
             return CapabilityExecutionResult(
@@ -852,78 +917,3 @@ def _filesystem_path_diagnostic(error: BaseException) -> str | None:
         return None
     path_length = len(filename)
     return f"local path length: {path_length}"
-
-
-def _sanitize_urls(text: str) -> str:
-    """Persist safe URL copies; callers retain the original invocation values in memory."""
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-
-    sensitive = re.compile(r"^(?:token|access_token|refresh_token|id_token|password|passwd|api[_-]?key|client[_-]?secret|secret|signature|sig|authorization|cookie)$", re.I)
-
-    def replace(match):
-        original = match.group(0)
-        try:
-            parsed = urlsplit(original)
-            query = parse_qsl(parsed.query, keep_blank_values=True)
-            changed = "@" in parsed.netloc or any(sensitive.fullmatch(key) for key, _ in query)
-            if not changed:
-                return original
-            host = parsed.netloc.rsplit("@", 1)[-1]
-            safe_query = urlencode([(key, "[REDACTED]" if sensitive.fullmatch(key) else value) for key, value in query])
-            return urlunsplit((parsed.scheme, host, parsed.path, safe_query, parsed.fragment))
-        except ValueError:
-            return "[REDACTED_URL]"
-
-    return re.sub(r"https?://[^\s<>\"']+", replace, text, flags=re.I)
-
-
-def _credential_safe(value, secrets=(), depth=0):
-    import json
-    from urllib.parse import unquote
-
-    if depth > 20:
-        return "[REDACTED: nesting limit]"
-    keys = {
-        "password",
-        "passwd",
-        "pwd",
-        "api_key",
-        "apikey",
-        "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "client_secret",
-        "secret",
-        "authorization",
-        "proxy_authorization",
-        "cookie",
-        "set_cookie",
-        "private_values",
-        "credentials",
-    }
-    if isinstance(value, dict):
-        return {
-            key: "***" if re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", unquote(str(key)).strip()).lower().replace("-", "_") in keys else _credential_safe(item, secrets, depth + 1)
-            for key, item in value.items()
-        }
-    if isinstance(value, (tuple, list)):
-        return [_credential_safe(item, secrets, depth + 1) for item in value]
-    if not isinstance(value, str):
-        return value
-    for secret in sorted((item for item in secrets if item), key=len, reverse=True):
-        value = value.replace(secret, "***")
-    stripped = value.strip()
-    if stripped.startswith(("{", "[", '"')):
-        try:
-            decoded = json.loads(value)
-        except ValueError:
-            decoded = None
-        if isinstance(decoded, (dict, list, str)) and decoded != value:
-            safe = _credential_safe(decoded, secrets, depth + 1)
-            if safe != decoded:
-                return json.dumps(safe, ensure_ascii=False)
-    value = re.sub(r"(?im)((?:proxy[-_]authorization|authorization|set[-_]cookie|cookie)\s*[:=]\s*)[^\r\n]+", r"\1***", value)
-    value = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[^\s,;\r\n]+", "Bearer ***", value)
-    value = re.sub(r"(?i)(\b(?:password|passwd|pwd|api[_-]?key|client[_-]?secret|secret|(?:access[_-]?|refresh[_-]?|id[_-]?)?token)\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1***", value)
-    return _sanitize_urls(value)

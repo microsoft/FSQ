@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
-from fsq_agent._capability_bootstrap import build_capability_registry, provider_required_capability_names, steps_require_provider
+from fsq_agent._capability_bootstrap import ai_assertion_capability_names, build_capability_registry, provider_required_capability_names, steps_require_provider
 from fsq_agent.capabilities import (
     CapabilityActionDefinition,
     capability,
@@ -16,10 +16,10 @@ from fsq_agent.capabilities import (
     platform_driver_capability,
 )
 from fsq_agent.core import CapabilityRegistry, CommonPlatformTools
-from fsq_agent.core.harness._appium_mac2_driver import AppiumMac2Driver
+from fsq_agent.core.harness._appium_connect_android_driver import AppiumConnectAndroidDriver
+from fsq_agent.core.harness._appium_connect_macos_driver import AppiumConnectMacOSDriver
 from fsq_agent.core.harness._driver_tools import _discover_driver_capability_definitions
 from fsq_agent.core.harness._playwright_driver import PlaywrightWebDriver
-from fsq_agent.core.harness._uiautomator2_driver import UiAutomator2AndroidDriver
 from fsq_agent.models import CapabilityDefinition, ConfigurationError, ReplayPolicy
 
 
@@ -68,14 +68,18 @@ def test_common_platform_tools_use_shared_declaration_layer() -> None:
     assert set(definitions) == {"wait_ms"}
 
 
-@pytest.mark.parametrize("platform", ["android", "web", "windows", "macos"])
+@pytest.mark.parametrize("platform", ["android", "web", "windows", "macos", "ios"])
 def test_provider_requirement_is_derived_from_platform_registry_metadata(platform: str) -> None:
     snapshot = build_capability_registry(platform=platform).snapshot()
     required_names = provider_required_capability_names(platform)
 
-    assert required_names == frozenset({"assert_with_ai"})
-    assert steps_require_provider([SimpleNamespace(action_name="assertWithAI")], snapshot, required_names)
-    assert steps_require_provider([SimpleNamespace(action_name="assert_with_ai")], snapshot, required_names)
+    assert required_names == frozenset()
+    assert steps_require_provider([SimpleNamespace(action_name="assertWithAI")], snapshot, required_names) is False
+    assert steps_require_provider([SimpleNamespace(action_name="assert_with_ai")], snapshot, required_names) is False
+    assertion_names = ai_assertion_capability_names(platform)
+    assert assertion_names == frozenset({"assert_with_ai"})
+    assert steps_require_provider([SimpleNamespace(action_name="assertWithAI")], snapshot, assertion_names)
+    assert snapshot.resolve("assertWithAI") is not None
     assert not steps_require_provider([SimpleNamespace(action_name="waitMs")], snapshot, required_names)
     assert not steps_require_provider([SimpleNamespace(action_name="unknown")], snapshot, required_names)
 
@@ -236,9 +240,9 @@ def test_android_driver_declarations_keep_catalog_backed_metadata() -> None:
     definitions = {
         definition.name: definition
         for definition in _discover_driver_capability_definitions(
-            UiAutomator2AndroidDriver,
+            AppiumConnectAndroidDriver,
             platform="android",
-            metadata={"driver_class": "UiAutomator2AndroidDriver", "backend": "uiautomator2"},
+            metadata={"driver_class": "AppiumConnectAndroidDriver", "backend": "appium_connect_agent"},
         )
     }
 
@@ -246,7 +250,7 @@ def test_android_driver_declarations_keep_catalog_backed_metadata() -> None:
     assert tap.executor_kind == "driver"
     assert tap.owner == "driver"
     assert tap.platform == "android"
-    assert tap.backend == "uiautomator2"
+    assert tap.backend == "appium_connect_agent"
     assert tap.metadata["driver_method"] == "tap_on"
     assert tap.metadata["fsq_action_name"] == "tapOn"
     assert tap.replay == ReplayPolicy(kind="fsq_command", alias="tapOn")
@@ -281,13 +285,13 @@ def test_playwright_web_driver_declarations_keep_catalog_backed_metadata() -> No
     assert definitions["assert_with_ai"].metadata["driver_method"] == "assert_with_ai"
 
 
-def test_appium_mac2_driver_declarations_keep_catalog_backed_metadata() -> None:
+def test_appium_connect_macos_driver_declarations_keep_catalog_backed_metadata() -> None:
     definitions = {
         definition.name: definition
         for definition in _discover_driver_capability_definitions(
-            AppiumMac2Driver,
+            AppiumConnectMacOSDriver,
             platform="macos",
-            metadata={"driver_class": "AppiumMac2Driver", "backend": "appium_mac2"},
+            metadata={"driver_class": "AppiumConnectMacOSDriver", "backend": "appium_connect_agent"},
         )
     }
 
@@ -295,7 +299,7 @@ def test_appium_mac2_driver_declarations_keep_catalog_backed_metadata() -> None:
     assert click.executor_kind == "driver"
     assert click.owner == "driver"
     assert click.platform == "macos"
-    assert click.backend == "appium_mac2"
+    assert click.backend == "appium_connect_agent"
     assert click.metadata["driver_method"] == "click_on"
     assert click.metadata["fsq_action_name"] == "clickOn"
     assert click.replay == ReplayPolicy(kind="fsq_command", alias="clickOn")
@@ -338,7 +342,7 @@ def test_macos_registry_uses_macos_only_platform_capabilities_without_appium_imp
     assert "tap_on" not in definitions
     assert definitions["click_on"].executor_kind == "driver"
     assert definitions["click_on"].platform == "macos"
-    assert definitions["click_on"].backend == "appium_mac2"
+    assert definitions["click_on"].backend == "appium_connect_agent"
     assert definitions["click_on"].metadata["driver_method"] == "click_on"
     assert definitions["ui_snapshot"].replay == ReplayPolicy(kind="fsq_command", alias="uiSnapshot")
     assert definitions["ui_snapshot"].step_kind == "observation"

@@ -9,7 +9,7 @@ body:
       value: |
         Thanks for helping improve FSQ.
 
-        Do not report security vulnerabilities here. Follow the [Security Policy](https://github.com/microsoft/FSQ/security/policy) instead. Remove credentials, tokens, account data, personal data, and other sensitive values from everything you submit.
+        Do not report security vulnerabilities here. Follow the [Security Policy](https://github.com/FSQ-lab/FSQ/security/policy) instead. Remove credentials, tokens, account data, personal data, and other sensitive values from everything you submit.
 
   - type: textarea
     id: what-happened
@@ -56,7 +56,7 @@ body:
     attributes:
       label: FSQ version or source revision
       description: Provide the installed version or Git commit SHA.
-      placeholder: "For example: 0.1.0 or abc1234"
+      placeholder: "For example: 0.1.9 or abc1234"
     validations:
       required: true
 

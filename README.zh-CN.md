@@ -6,165 +6,117 @@
   </picture>
 </p>
 
-<h3 align="center">证据优先、可检查、可重放、可验证的 AI UI 自动化。</h3>
+<h3 align="center">描述测试目标，让 AI 测试真实应用。</h3>
+
+<p align="center">用自然语言描述要做什么、应该发生什么。AI 操作真实应用并验证结果，FSQ 保留截图、操作和结果，供你检查。</p>
+
+<p align="center">来自 <a href="https://github.com/FSQ-lab">FSQ Lab</a> 的开源项目。</p>
 
 <p align="center">
+  <a href="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml"><img src="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 或更高版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT 许可证"></a>
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha 状态">
+  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116%29-brightgreen" alt="AndroidWorld：95.69%（111/116）"></a>
+</p>
+
+<p align="center">
+  <a href="https://fsq-lab.github.io/FSQ/">官网</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#基准测评">基准测评</a> ·
   <a href="README.md">English</a> ·
-  <a href="#五分钟快速开始">快速开始</a> ·
-  <a href="#fsq-如何工作">工作方式</a> ·
-  <a href="#支持平台">支持平台</a> ·
-  <a href="docs/getting-started.zh-CN.md">中文文档</a>
+  <a href="docs/getting-started.zh-CN.md">指南</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
-> [!IMPORTANT]
-> FSQ v0.1.0 是 Alpha 版本，适合评估、试用和早期贡献。公开 API 与 Case 编写细节在 1.0 前仍可能调整。请先阅读[支持与稳定性说明](docs/support-and-stability.md)。
+## 看一次完整测试
 
-FSQ 会把一个自然语言 UI 目标变成可观察的自动化 Run，保存截图、UI Snapshot、事件和报告作为证据，并可把成功执行的真实动作转换为可审查的 Case，用于确定性重放。FSQ 使用 Playwright、uiautomator2、pywinauto 和 Appium 作为平台后端；它不会替代或自动安装这些后端所需的主机前置条件。
+https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f
 
-## 无需 LLM，运行已有 Case
+[在 YouTube 观看](https://youtu.be/f1sobvVHNg0) · [英文字幕](docs/media/quick-test.en.srt) · [媒体来源与审查状态](docs/media/quick-test-demo-provenance.md)
 
-已有 Case 后，可以把 FSQ 当作测试工具使用。查看 Run 历史和生成离线报告不需要配置 LLM Provider；严格重放也不需要 Provider，除非编写的 Case 包含 AI assertion。
+视频展示 Android 上的一次真实 Quick Test；下方可先用 Web 试用。两者环境和执行过程不同，搜索结果与测试结果不作保证。
 
-```bash
-python -m pip install fsq-agent
-fsq init --platform web --browser-channel chrome
-# 将审查后的 Case 保存在仓库中，例如：cases/web/*.fsq.yaml
-fsq case test --platform web cases/web/YOUR_CASE.fsq.yaml
-fsq runs show RUN_ID --open
-```
+## 基准测评
 
-## 使用 AI 创建 Case
+AndroidWorld **95.69%（111/116，pass@1）** · **Single Model · Strict Budget · 0 App Skills**。
 
-配置 LLM Provider 后，可以使用 `fsq case create --platform web --goal "..."`，让 FSQ 操作真实 UI，并根据成功的 Run 创建可审查的 `.fsq.yaml` Case。Coding agent 应提供目标和上下文；FSQ 通过真实执行和证据验证路径。
+<p align="center"><a href="frontend/website/public/benchmarks/androidworld-leaderboard.png"><img src="frontend/website/public/benchmarks/androidworld-leaderboard.png" width="100%" alt="AndroidWorld Benchmark Leaderboard Comparison — 开源与源码公开代表项目对比，含人类参考基线"></a></p>
 
-## 查看 FSQ 实际运行
+本图是代表性开源与源码公开项目的公开成绩快照，含人类参考，依据 Google Research 2026 年 11 月归档榜单及后续报告；
+**不是含闭源提交的完整总榜，也不是官方同协议排名**。各项目协议、步数预算及分数与代码 commit 的绑定程度不同，不能按行序宣称受控名次。
+Phone Use 源码公开但许可证未核实；UI-Venus/UI-TARS 仅核实公开权重和推理代码，未核实完整受测 AndroidWorld Harness。
+许可标签不认证完整评测栈，调用商业模型 API 也不决定 Agent 代码是否开源。**Minitap 的 94.0% 是 pass³，非 pass@1。**
 
-观看 FSQ 如何把自然语言目标转化为真实 UI 执行、证据捕获、可审查 Case 和确定性重放。
+FSQ 使用 **113 项原版任务 + 3 项披露的任务契约修正、mode B**，并非原版 stock-strict 成绩；图中 95.7% 为圆整值，`111/116*` 对应这些条件。
+单一模型指跨多次推理调用使用同一配置模型，0 App Skills 指不使用应用专属 Skill。冻结版本、预算计数和审计局限以 METHOD 为准。
+[完整中文报告](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/README.zh-CN.md) · [METHOD](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/METHOD.md) · [对比来源与公开范围](frontend/website/public/benchmarks/leaderboard.json) · [完整证据](https://github.com/FSQ-lab/benchmarks/releases/tag/androidworld-2026-11-19)
 
-https://github.com/user-attachments/assets/aa9d0a12-2f93-4894-8349-52a013424939
+## 快速开始
 
-<p align="center">
-  <a href="https://youtu.be/QqCahxGDdS0">在 YouTube 观看完整演示</a>
-</p>
+**Coding Agent 与 FSQ UI 是平等的两个入口。**需要 Python 3.11+、已配置的受支持 Provider、明确选择的模型和 [Web / Android / Windows / macOS 平台前置条件](docs/platform-prerequisites.md)。
+凭据请在本地 FSQ 设置中私下输入，不要发到 Coding Agent 聊天。无需注册项目或初始化平台，也不会自动执行 Strict Replay。
 
-<p align="center">
-  <img src="docs/assets/fsq-workflow.svg" alt="FSQ 工作流：描述目标、执行一次、捕获证据、验证、审查 Case、确定性重放" width="880">
-</p>
+### Coding Agent
 
-## 为什么是 FSQ
+按[安装与 Skill 配置指南](docs/getting-started.zh-CN.md#coding-agent)安装 FSQ 和项目 Skill，重新加载 Coding Agent；升级后也需更新 Skill 并重载。
+请它“用 `fsq case create` 在 Web 和我确认的浏览器中验证下方目标，本次不发布 Case”，并遵循已安装的 Skill。
 
-- **检查事实。** 每次 Run 都把截图、标准化 UI Snapshot、有序事件、元数据和报告保存在一起。
-- **区分探索与回归。** AI 可以探索目标；经过审查的 YAML Case 可以确定性重放已编写动作。
-- **跨 UI 平面统一工作流。** Web、Android、Windows 和 macOS 共享同一套 Case、证据、Run 和 readiness 概念。
-- **默认本地优先。** Workspace、证据、Provider 配置和 Control Plane 默认都在本地。
-
-FSQ 补充而不是替代平台自动化库。Playwright、uiautomator2、pywinauto 和 Appium 负责实际平台交互；FSQ 在其上提供目标驱动执行、统一 Case 格式、证据捕获、验证、Run 历史和本地 Control Plane。
-
-## 五分钟快速开始
-
-这个公开 Web 示例使用 [TodoMVC](https://todomvc.com/examples/react/dist/)，需要已安装 Chromium 系浏览器，并且只在本地写入项目数据。AI 驱动命令还需要配置 Provider。
-
-### 1. 安装
+### FSQ UI
 
 ```bash
-python -m pip install fsq-agent
-```
-
-基础包包含四个平台支持所需的 Python 依赖。浏览器、应用、设备、ADB 和 Appium 服务仍是系统前置条件。`fsq init` 不会动态安装这些内容。
-
-### 2. 创建空 Workspace
-
-```bash
-mkdir fsq-web-demo
-cd fsq-web-demo
-fsq init --platform web --browser-channel chrome
-fsq doctor
-```
-
-Workspace Root Strategy 是精确规则：
-
-- 如果当前目录为空，`fsq init` 会把当前目录作为 Workspace root。
-- 如果当前目录非空，`fsq init` 会创建缺失的 `<当前目录>/<workspace-name>` 子目录。可用 `--name NAME` 指定名称，然后进入该子目录执行 Workspace 命令。
-- 其他 CLI 命令不会向父目录搜索；请在准确注册的 Workspace root 中运行。
-
-### 3. 不依赖规划 LLM，重放公开示例
-
-把当前的 [`examples/web/example-domain.fsq.yaml`](examples/web/example-domain.fsq.yaml) 下载到 Workspace 的 `cases/web/`，然后运行：
-
-```bash
-mkdir -p cases/web
-curl --fail --location --output cases/web/example-domain.fsq.yaml \
-  https://raw.githubusercontent.com/microsoft/FSQ/main/examples/web/example-domain.fsq.yaml
-fsq case test --platform web cases/web/example-domain.fsq.yaml
-fsq runs list --platform web
-```
-
-### 4. 使用 AI 探索
-
-在任意目录配置一个用户级 Provider：
-
-```bash
-fsq providers configure github_copilot
-fsq providers status
-```
-
-使用 OpenAI 官方 API 时，运行 `fsq providers configure openai`，在隐藏输入提示中输入 API Key，再选择账户可用的 GPT-5 或更高版本通用模型。DeepSeek 使用 `fsq providers configure deepseek` 接入官方 Responses API，并显式选择符合规则的 Flash/Pro 模型。Google Gemini 使用 `fsq providers configure google_gemini`，输入 [Google AI Studio API Key](https://aistudio.google.com/apikey)，显式选择稳定的 Gemini 3 或更高版本 Flash/Pro 模型。Kimi 使用 `fsq providers configure kimi`，显式选择中国区或国际区以及符合规则的 K3 或更高版本模型。Azure 部署使用 `fsq providers configure azure_openai`。浏览器 Settings 页面也提供这六种 Provider，详见[配置指南](docs/getting-started.zh-CN.md#配置-ai-探索)。配置保存在 `~/.fsq`，由 CLI 和 Control Plane 共享；同一时间只有一个活动 Provider。DeepSeek Key 保存在 `~/.fsq/auth/deepseek.json`，Gemini Key 保存在 `~/.fsq/auth/google-gemini.json`；不支持自定义 DeepSeek 端点、Vertex AI、自定义 Gemini 端点或 Preview/专用 Gemini 模型。
-
-然后回到 Workspace：
-
-```bash
-fsq case create --platform web \
-  --goal "Open https://example.com and verify the Example Domain heading is visible."
-
-fsq case test --platform web --suggest cases/web/example-domain.fsq.yaml
-fsq runs show RUN_ID --open
-```
-
-`--suggest` 会让源 Case 只执行一次，然后让 AI 只基于已保存的 Case、报告和证据进行分析。建议和可选候选 Case 只保存在对应 Run 内，不会修改源 Case。
-
-### 5. 打开本地 Control Plane
-
-```bash
+uv tool install fsq-agent
 fsq ui
 ```
 
-安装后的 wheel 已包含编译好的前端。默认监听 `127.0.0.1:8879`，运行时不需要 Node.js。
+推荐使用 `uv tool install fsq-agent`（升级使用 `uv tool upgrade fsq-agent`）；备选：`python -m pip install --upgrade fsq-agent`。
 
-## FSQ 如何工作
+在 **Settings** 配置 Provider 并明确选择模型，返回 **Create / Run**，选择 Web 和可用浏览器，粘贴下方目标并开始测试。
+通过 **Open report** 检查结果与证据；详见 [FSQ UI 指南](docs/getting-started.zh-CN.md#fsq-ui)。
+
+### 试一次完整的用户旅程
+
+将以下完整目标复制到任一入口，只浏览公开页面：
 
 ```text
-目标 -> AI 探索 -> 证据 -> 验证 -> 可审查 Case
-                                  |
-已审查 Case -> 确定性重放 -> 新证据
+使用已选择的浏览器搜索 FSQ-lab/FSQ GitHub 仓库。打开该仓库，访问 About 区域中的官网链接，验证目标页面同时显示 “Describe a goal.” 和 “Test the real app.”，并结合捕获的页面证据报告结果。只浏览公开页面，不登录、不修改仓库内容、不提交表单。如果无法识别仓库或 About 官网链接，停止并报告阻碍。
 ```
 
-动态执行和确定性重放共享平台 Harness 与证据契约。原始执行结果是不可变的；后续 suggestion 分析不能改写它，也不能再次操作 UI。
+运行后对照报告与页面证据；失败、无法确定或准备错误都不能当作检查通过。
 
-## 支持平台
+## 从目标到证据
 
-| 平台 | 交互后端 | 主机前置条件 |
-|---|---|---|
-| Web | Playwright | 已安装受支持的 Chromium 系浏览器 |
-| Android | uiautomator2 | ADB 和在线授权设备 |
-| Windows | pywinauto | Windows 和已有应用 |
-| macOS | Appium Mac2 | macOS、已有应用和可访问的 Appium 服务 |
+**描述旅程和检查点。**说明卡在真实目标输入截图周围添加解读，编辑说明不是产品 UI。
 
-所有 Python 后端包都会随 `fsq-agent` 安装；平台应用和主机服务不会自动安装。请在准确的 Workspace root 中运行 `fsq doctor` 查看可执行的 readiness 结果。
+![任务说明卡：真实 Quick Test 输入与编辑添加的旅程说明](docs/media/quick-test-task.png)
+
+**观察真实执行。**Android 浏览器画面与 FSQ 操作时间线对应，截图和界面状态保留过程。
+
+![真实执行截图：FSQ 操作时间线与 Android 浏览器设备画面](docs/media/quick-test-execution.png)
+
+**对照证据检查结果。**说明卡并列真实页面与同次 Run 报告，展示两句标题和执行、验证、证据状态；它是本次记录，不保证其他运行成功。
+
+![结果说明卡：真实页面证据与同次 Run 的执行成功、验证成功和证据完整报告](docs/media/quick-test-result.png)
+
+## 需要时再进阶
+
+- **审查证据：**检查截图、界面状态、事件和报告，定位实际行为与预期的差异。
+- **管理 Case：**通过 `fsq case create` 发布通过且有效的录制，或在浏览器结果页点击 **Save Case**。**Cases** 显示项目的 `fsq-tests/`；**Runs** 打开历史报告。
+- **另行重放：**审查原样 Case 后，用 `fsq case test` 重放文件或目录。重放会再次操作目标，需先检查前置条件和副作用。Windows 重复测试可用[托管沙盒](docs/cli-reference.md#managed-windows-sandbox)。
+
+## 一起完善 FSQ
+
+如果有帮助，欢迎[点击 Star](https://github.com/FSQ-lab/FSQ)，或试用后[反馈体验](https://github.com/FSQ-lab/FSQ/issues/new/choose)；两者均非试用前提。
+反馈请附版本、平台、脱敏目标、预期与实际结果及少量诊断信息；分享前移除凭据、个人数据、私有网址、路径和设备标识。安全问题使用 [Security](SECURITY.md) 渠道。
+
+> [!IMPORTANT]
+> FSQ 是供评估和贡献的 Alpha 软件，1.0 前公开接口可能变化。证据保存在本地，可能包含私有应用数据，分享前须审查，不要提交证据或凭据。
+> AI 操作会将必要的 Provider 输入发送至你配置的 Provider。详见[支持与稳定性](docs/support-and-stability.md)。
 
 ## 文档
 
-| 资源 | 用途 |
-|---|---|
-| [English README](README.md) | 英文项目首页 |
-| [中文快速开始](docs/getting-started.zh-CN.md) | 安装、Workspace 规则和首次 Web Run |
-| [Getting started](docs/getting-started.md) | 英文快速开始 |
-| [CLI reference](docs/cli-reference.md) | 当前公开命令 |
-| [FSQ Case format](docs/case-format.md) | Case 结构和公开示例 |
-| [Platform prerequisites](docs/platform-prerequisites.md) | 平台前置条件边界 |
-| [Support and stability](docs/support-and-stability.md) | Alpha 范围、兼容性、隐私和支持预期 |
+[CLI reference](docs/cli-reference.md) · [Case 格式](docs/case-format.md)
 
-项目级 FSQ Agent 安装请参阅 [Codex integration](docs/codex-integration.md)。
+## 许可证
 
-## License
-
-[MIT](LICENSE) - Copyright (c) Microsoft Corporation.
+[MIT](LICENSE) — Copyright (c) Microsoft Corporation.

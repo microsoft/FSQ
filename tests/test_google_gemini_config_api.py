@@ -22,7 +22,7 @@ def discovery(monkeypatch):
         calls.append(api_key)
         return (GoogleGeminiModel(id="gemini-3.8-flash", name="Gemini Flash"),)
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_google_gemini_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._google_gemini.list_google_gemini_models", discover)
     return calls
 
 
@@ -34,7 +34,7 @@ def test_gemini_http_and_cli_share_saved_configuration(tmp_path, monkeypatch, di
     assert models == {"models": [{"id": "gemini-3.8-flash", "name": "Gemini Flash"}]}
     status, saved = server.handle_put("/api/control-plane/config/google-gemini", {"apiKey": "candidate-key", "modelName": "gemini-3.8-flash"})
     assert status == 200
-    assert saved["provider"] == {"type": "google_gemini", "apiKey": "candidate-key", "modelName": "gemini-3.8-flash"}
+    assert saved["provider"] == {"type": "google_gemini", "authMode": "api_key", "apiKey": "candidate-key", "modelName": "gemini-3.8-flash"}
     result = CliRunner().invoke(main, ["--output", "json", "--non-interactive", "providers", "configure", "google_gemini", "--model", "gemini-3.8-flash", "--api-key", "cli-key"])
     assert result.exit_code == 0, result.output
     assert "cli-key" not in result.output
@@ -50,7 +50,7 @@ def test_gemini_errors_preserve_previous_provider_and_hide_details(tmp_path, mon
     def fail(**kwargs):
         raise ConfigurationError("secret raw detail", context={"provider": "google_gemini", "reason": reason})
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_google_gemini_models", fail)
+    monkeypatch.setattr("fsq_agent.providers._google_gemini.list_google_gemini_models", fail)
     save_openai_provider(model="gpt-5", api_key="old-key", user_config_root=tmp_path)
     server = ControlPlaneServer(ControlPlaneServerOptions(user_config_root=tmp_path))
     actual, body = server.handle_put("/api/control-plane/config/google-gemini", {"apiKey": "secret", "modelName": "gemini-3.8-flash"})
@@ -121,7 +121,7 @@ def test_gemini_cli_failed_discovery_or_selection_preserves_provider(tmp_path, m
             raise ConfigurationError("hidden-google-key", context={"provider": "google_gemini", "reason": "network"})
         return ()
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_google_gemini_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._google_gemini.list_google_gemini_models", discover)
     arguments = ["providers", "configure", "google_gemini"]
     if mode == "selection":
         arguments += ["--model", "gemini-3.8-flash", "--api-key", "hidden-google-key"]
@@ -142,7 +142,7 @@ def test_gemini_status_does_not_discover_or_infer(tmp_path, monkeypatch, output)
     def forbidden(**kwargs):
         pytest.fail("Readiness must not discover or infer")
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_google_gemini_models", forbidden)
+    monkeypatch.setattr("fsq_agent.providers._google_gemini.list_google_gemini_models", forbidden)
     monkeypatch.setattr("fsq_agent.providers._session.create_google_gemini_model_provider", forbidden)
     result = CliRunner().invoke(main, ["--output", output, "providers", "status"])
     assert result.exit_code == 0, result.output
@@ -181,7 +181,7 @@ def test_gemini_machine_failures_emit_one_safe_terminal_record(tmp_path, monkeyp
             return ()
         raise ConfigurationError("hidden-google-key private-upstream", context={"provider": "google_gemini", "reason": reason, "raw": "private-upstream"})
 
-    monkeypatch.setattr("fsq_agent.application.providers._discover_google_gemini_models", discover)
+    monkeypatch.setattr("fsq_agent.providers._google_gemini.list_google_gemini_models", discover)
     result = CliRunner().invoke(main, ["--output", output, "--non-interactive", "providers", "configure", "google_gemini", "--model", "gemini-3.8-flash", "--api-key", "hidden-google-key"])
     assert result.exit_code == exit_code
     assert result.stderr == ""

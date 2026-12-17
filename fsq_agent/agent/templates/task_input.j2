@@ -7,12 +7,14 @@ Key actions:
 - {{ action }}
 {% endfor %}
 {% else %}
-Key actions: none provided; derive the path from task input and knowledge.
+Key actions: none provided; derive only the path authorized by the original request from fresh observations, task input, and knowledge. Do not invent actions or acceptance conditions.
 {% endif %}
 
 {% if task.verification_goal %}
 Verification goal:
 {{ task.verification_goal }}
 {% else %}
-Final verification goal: none provided. Collect clear flow evidence and report inconclusive if success cannot be proven.
+Final verification goal: complete the authorized request and truthfully deliver evidence-grounded observations without unauthorized effects; preserve every explicit objective, format, scope, and terminal-state constraint. Report inconclusive only when required proof is genuinely insufficient.
 {% endif %}
+
+Delivery: Include the exact selected option and actual data period used when applicable. For questions, counts, calculations, or lists, give the best supported answer in the exact requested format, units, and rounding; put option or period details in evidence when that format excludes them. Report completed independent deliverables and identify the specific requirement and evidence gap behind any local blocker; omit speculative caveats about unrequested checks. Read back and repair goal-relevant saved state before returning while the Harness is open, respecting explicit draft/no-save/no-send restrictions.

@@ -167,3 +167,22 @@ def test_suggestion_requires_parsed_object():
     with pytest.raises(EngineError) as failure:
         CaseSuggestionAnalyzer(session).analyze(parsed_case={}, execution_report={})
     assert failure.value.category == "invalid_output"
+
+
+def test_case_suggestion_analyzer_includes_knowledge_context_and_three_way_triage_guidance() -> None:
+    session = _Session('{"summary":"Locator drifted","suggestions":[{"kind":"knowledge_drift","message":"Update settings locator"}],"candidate_case_yaml":null}')
+    analyzer = CaseSuggestionAnalyzer(session)
+
+    result = analyzer.analyze(
+        parsed_case={"config": {"platform": "windows"}, "commands": []},
+        execution_report={"summary": {"status": "failed"}, "steps": [{"step_id": "step_1", "status": "failed"}]},
+        knowledge_context={"module": "settings", "items": {"project.md": "Global rules", "windows/pages/settings.md": "Use Alt+F"}},
+    )
+
+    assert result.suggestions == ({"kind": "knowledge_drift", "message": "Update settings locator"},)
+    prompt = session.calls[0].input
+    assert "knowledge_drift" in prompt
+    assert "harness_gap" in prompt
+    assert "product_bug" in prompt
+    assert "PROJECT_KNOWLEDGE" in prompt
+    assert "Use Alt+F" in prompt

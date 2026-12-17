@@ -4,19 +4,25 @@ Run a reviewed Case once, retain its result, then export evidence even when the 
 
 The source-checkout helper `scripts/run-case-with-evidence.py` writes the CLI result, JSON, JUnit, HTML, an evidence bundle, and independent export status. It returns the test's nonzero exit code when the test fails. If the test passes but export fails, it returns `5`. Preflight failure before Run allocation produces no fabricated Run ID.
 
-From the exact registered Workspace root:
+Run files from the checkout or another directory; no registration step is needed. `fsq case test` can export suite-level JUnit and Markdown directly:
+
+```bash
+fsq case test fsq-tests/web --device chrome --junit-xml junit.xml --markdown-summary summary.md
+```
+
+Use the helper when you also need a standalone HTML or evidence bundle for one Case:
 
 ```bash
 python /path/to/FSQ/scripts/run-case-with-evidence.py --platform web cases/web/reviewed.fsq.yaml --artifacts ci-evidence
 ```
 
-The browser/device/application and Workspace must already be provisioned on the runner. Provider-free Cases need no planning-model configuration; a Case containing `assertWithAI` still needs its Provider.
+Provision the browser/device/application on the runner before execution. Provider-free Cases need no configured model. An authored `assertWithAI` needs a ready, authorized Provider to produce a verified outcome; absence is reported as incomplete, not pass.
 
 GitHub Actions can consume the helper on an already provisioned runner:
 
 ```yaml
 - name: Execute Case and export evidence
-  working-directory: ${{ env.FSQ_WORKSPACE }}
+  working-directory: ${{ github.workspace }}
   run: >-
     python "$GITHUB_WORKSPACE/scripts/run-case-with-evidence.py"
     --platform web cases/web/reviewed.fsq.yaml
@@ -27,7 +33,7 @@ GitHub Actions can consume the helper on an already provisioned runner:
   uses: actions/upload-artifact@v4
   with:
     name: fsq-evidence
-    path: ${{ env.FSQ_WORKSPACE }}/ci-evidence
+    path: ci-evidence
     if-no-files-found: warn
 ```
 

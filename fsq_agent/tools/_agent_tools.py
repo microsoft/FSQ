@@ -28,33 +28,47 @@ _AGENT_TOOL_ORDER = (
 
 
 class _ReadFileArgs(BaseModel):
-    path: str = Field(description="Workspace-relative path to read.")
+    path: str = Field(description="Authorized input path or absolute path returned by write_file.")
 
 
 class _WriteFileArgs(BaseModel):
-    path: str = Field(description="Workspace-relative path to write.")
+    path: str = Field(description="Path relative to this Run's artifact directory.")
     content: str = Field(description="Text content to write.")
 
 
 class _SearchArtifactArgs(BaseModel):
     artifact_path: str = Field(description="Artifact path returned by a previous tool response.")
-    query: str = Field(description="Text to search for inside the artifact.")
+    query: str = Field(description="Literal text in the saved serialized artifact, not a decoded JSON field. Refine instead of repeating an identical search.")
     case_sensitive: bool = Field(default=False, description="Whether the search is case-sensitive.")
-    max_matches: int = Field(default=20, ge=1, le=100, description="Maximum number of matches to return.")
-    context_chars: int = Field(default=300, ge=0, le=2000, description="Characters of context around each match.")
+    max_matches: int = Field(default=20, ge=1, le=100, description="Maximum matches to return; increase or refine query when truncated.")
+    context_chars: int = Field(default=300, ge=0, le=2000, description="Unicode characters around each match. Identical searches return the same window; use read_artifact_slice for more content.")
 
 
 class _ReadArtifactSliceArgs(BaseModel):
     artifact_path: str = Field(description="Artifact path returned by a previous tool response.")
-    offset: int = Field(default=0, ge=0, description="Character offset to start reading from.")
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="Zero-based Unicode-character position in saved serialized text: a match offset for field recovery, context_end for more context, or offset + length only when has_more_after.",
+    )
     length: int = Field(default=12000, ge=1, le=30000, description="Maximum characters to read.")
 
 
 _AGENT_TOOL_MODELS: dict[str, tuple[str, type[BaseModel]]] = {
-    "read_file": ("Read a scoped workspace file.", _ReadFileArgs),
-    "write_file": ("Write a scoped output file.", _WriteFileArgs),
-    "search_artifact": ("Search a large AgentTool-output artifact by text and return offsets with local context.", _SearchArtifactArgs),
-    "read_artifact_slice": ("Read a bounded character slice from a large AgentTool-output artifact by offset and length.", _ReadArtifactSliceArgs),
+    "read_file": ("Read an authorized project input or a file in the current Run's artifact directory.", _ReadFileArgs),
+    "write_file": ("Write a file in the current Run's artifact directory.", _WriteFileArgs),
+    "search_artifact": (
+        (
+            "Search literal saved artifact text, not current UI state. Offsets and exclusive context_end are Unicode-character positions. "
+            "Read fields with read_artifact_slice at a match offset; continue from context_end below total_chars. "
+            "Refine query or increase max_matches when truncated; identical searches never advance."
+        ),
+        _SearchArtifactArgs,
+    ),
+    "read_artifact_slice": (
+        "Read saved serialized artifact text using artifact_path, offset and length. Continue at offset + length only when has_more_after is true.",
+        _ReadArtifactSliceArgs,
+    ),
 }
 
 
@@ -137,13 +151,16 @@ class DefaultAgentToolProvider:
         self.runtime_secret_settings = runtime_secret_settings or RuntimeSecretSettings()
         self.local_tool_output_settings = local_tool_output_settings or LocalToolOutputSettings()
         self.runs_dir = runs_dir
-        self.run_id = run_id
-        self.artifact_store = self._build_artifact_store()
+        self.configure_run(run_id)
 
     def configure_run(self, run_id: str) -> None:
+        if self.runs_dir is not None and run_id:
+            if run_id in {".", ".."} or Path(run_id).name != run_id or "/" in run_id or "\\" in run_id or ":" in run_id:
+                raise ToolExecutionError("Run identity must name a direct child of the Run store.")
+            self.file_ops.bind_run_artifacts(self.runs_dir / run_id / "artifacts")
+        else:
+            self.file_ops.bind_run_artifacts(None)
         self.run_id = run_id
-        if self.runs_dir is not None:
-            self.file_ops.configure_write_root(self.runs_dir / run_id / "artifacts")
         self.artifact_store = self._build_artifact_store()
 
     def list_capabilities(self) -> list[AgentToolDefinition]:
@@ -199,10 +216,13 @@ class DefaultAgentToolProvider:
             parsed.max_matches,
             parsed.context_chars,
         )
+        result["artifact_path"] = self._recovery_reference(result["artifact_path"])
         return AgentToolResult(
             tool_name="search_artifact",
             status="success",
             output=self._redact(result),
+            artifact_path=Path(result["artifact_path"]),
+            artifact_content_chars=result["total_chars"],
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
 
@@ -212,12 +232,23 @@ class DefaultAgentToolProvider:
         if not self.artifact_store:
             raise ToolExecutionError("Tool artifact storage is not enabled for this run.")
         result = self.artifact_store.read_slice(parsed.artifact_path, parsed.offset, parsed.length)
+        result["artifact_path"] = self._recovery_reference(result["artifact_path"])
         return AgentToolResult(
             tool_name="read_artifact_slice",
             status="success",
             output=self._redact(result),
+            artifact_path=Path(result["artifact_path"]),
+            artifact_content_chars=result["total_chars"],
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
+
+    def _recovery_reference(self, source: str) -> str:
+        if self._redact(source) == source:
+            return source
+        relative = str(Path(source).relative_to((self.artifact_store.runs_dir / self.run_id).resolve()))
+        if self._redact(relative) != relative:
+            raise ToolExecutionError("Artifact source reference cannot be safely disclosed.")
+        return relative
 
     def _from_file_result(self, tool_name: str, result: AgentToolResult, started: float, metadata: dict[str, Any]) -> AgentToolResult:
         payload = self._redact(result.model_dump(mode="json"))
@@ -237,7 +268,9 @@ class DefaultAgentToolProvider:
         if isinstance(value, str):
             for private_value in sorted(self.runtime_secret_settings.private_values().values(), key=len, reverse=True):
                 if private_value:
-                    value = value.replace(private_value, "***")
+                    representations = {private_value, json.dumps(private_value, ensure_ascii=False)[1:-1], json.dumps(private_value, ensure_ascii=True)[1:-1]}
+                    for representation in sorted(representations, key=len, reverse=True):
+                        value = value.replace(representation, "***")
             return value
         if isinstance(value, dict):
             return {key: self._redact(item) for key, item in value.items()}

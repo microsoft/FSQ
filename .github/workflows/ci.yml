@@ -64,11 +64,13 @@ jobs:
               Path("fsq_agent/config/config.web.yaml"),
               Path("fsq_agent/config/config.windows.yaml"),
               Path("fsq_agent/config/config.macos.yaml"),
+              Path("fsq_agent/config/config.ios.yaml"),
               Path("fsq_agent/config/config.example.yaml"),
               Path("fsq_agent/resources/skills/android-harness.md"),
               Path("fsq_agent/resources/skills/web-harness.md"),
               Path("fsq_agent/resources/skills/windows-harness.md"),
               Path("fsq_agent/resources/skills/macos-harness.md"),
+              Path("fsq_agent/resources/skills/ios-harness.md"),
               Path("fsq_agent/resources/skills/automation-basics.md"),
           )
           missing = [str(path) for path in package_resources if not path.is_file()]
@@ -134,11 +136,13 @@ jobs:
             Path("fsq_agent/config/config.web.yaml"),
             Path("fsq_agent/config/config.windows.yaml"),
             Path("fsq_agent/config/config.macos.yaml"),
+            Path("fsq_agent/config/config.ios.yaml"),
             Path("fsq_agent/config/config.example.yaml"),
             Path("fsq_agent/resources/skills/android-harness.md"),
             Path("fsq_agent/resources/skills/web-harness.md"),
             Path("fsq_agent/resources/skills/windows-harness.md"),
             Path("fsq_agent/resources/skills/macos-harness.md"),
+            Path("fsq_agent/resources/skills/ios-harness.md"),
             Path("fsq_agent/resources/skills/automation-basics.md"),
           )
           missing = [str(path) for path in package_resources if not path.is_file()]
@@ -182,6 +186,9 @@ jobs:
 
       - name: Run frontend tests
         run: npm test
+
+      - name: Build Website
+        run: npm run build:website
 
       - name: Build frontend
         run: npm run build
@@ -265,11 +272,13 @@ jobs:
               "fsq_agent/config/config.web.yaml",
               "fsq_agent/config/config.windows.yaml",
               "fsq_agent/config/config.macos.yaml",
+              "fsq_agent/config/config.ios.yaml",
               "fsq_agent/config/config.example.yaml",
               "fsq_agent/resources/skills/android-harness.md",
               "fsq_agent/resources/skills/web-harness.md",
               "fsq_agent/resources/skills/windows-harness.md",
               "fsq_agent/resources/skills/macos-harness.md",
+              "fsq_agent/resources/skills/ios-harness.md",
               "fsq_agent/resources/skills/automation-basics.md",
               "fsq_agent/agent/templates/agent_instructions.j2",
               "fsq_agent/agent/templates/task_input.j2",
@@ -339,21 +348,20 @@ jobs:
                       raise SystemExit(f"Sdist has no {suffix} file under {prefix}")
 
           expected_dependencies = (
-              "uiautomator2==",
+              "appium-connect-agent==",
               "playwright==",
               "pywinauto==",
-              "Appium-Python-Client==",
               "pillow==",
           )
           dependencies = metadata.get_all("Requires-Dist", [])
+          if any(" @ " in item or "git+" in item for item in dependencies):
+              raise SystemExit(f"Direct URL dependency must not remain in Requires-Dist: {dependencies}")
           for expected in expected_dependencies:
-              expected_name = canonicalize_name(expected.removesuffix("=="))
-              if not any(
-                  canonicalize_name(item.split(" ", 1)[0].split("==", 1)[0]) == expected_name
-                  and "extra ==" not in item
-                  for item in dependencies
-              ):
+              if not any(item.startswith(expected) and "extra ==" not in item for item in dependencies):
                   raise SystemExit(f"Missing default dependency {expected}")
+          for retired in ("uiautomator2", "appium-python-client", "selenium"):
+              if any(canonicalize_name(item.split(" ", 1)[0].split("==", 1)[0]) == retired for item in dependencies):
+                  raise SystemExit(f"Retired {retired} dependency must not remain in Requires-Dist")
           if metadata.get_all("Provides-Extra", []) != ["dev"]:
               raise SystemExit(f"Unexpected extras: {metadata.get_all('Provides-Extra', [])}")
           for script in ("fsq = fsq_agent.adapters.cli:main", "fsq-agent = fsq_agent.adapters.cli:main"):

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from fsq_agent.capabilities import CapabilityActionDefinition, discover_capability_definitions, platform_driver_capability
 from fsq_agent.models import (
     ANDROID_ACTION_DEFINITIONS,
+    IOS_ACTION_DEFINITIONS,
     MACOS_ACTION_DEFINITIONS,
     WEB_ACTION_DEFINITIONS,
     CapabilityDefinition,
@@ -16,12 +17,18 @@ from fsq_agent.models import (
     HarnessFunctionSchema,
     HarnessPlatform,
     ReplayPolicy,
+    SampleColorParams,
+    WindowsAssertElementsOrderParams,
+    WindowsAssertNotVisibleParams,
+    WindowsAssertStateParams,
     WindowsAssertVisibleParams,
     WindowsAssertWithAIParams,
     WindowsClickOnParams,
     WindowsDoubleClickOnParams,
     WindowsDragToParams,
     WindowsHoverOnParams,
+    WindowsInspectElementParams,
+    WindowsInspectWithAIParams,
     WindowsKillAppParams,
     WindowsLaunchAppParams,
     WindowsPressKeyParams,
@@ -54,6 +61,9 @@ _android_driver_capability = platform_driver_capability(
     catalog=ANDROID_DRIVER_ACTION_CATALOG,
 )
 
+_WEB_OBSERVATION_ARTIFACT_METADATA: dict[str, dict[str, object]] = {
+    "uiSnapshot": {"persist_artifact_kind": "ui_snapshot"},
+}
 WEB_DRIVER_ACTION_CATALOG = {
     definition.fsq_action_name: CapabilityActionDefinition(
         action_name=definition.fsq_action_name,
@@ -64,6 +74,7 @@ WEB_DRIVER_ACTION_CATALOG = {
         step_kind=definition.step_kind,
         method_name=definition.driver_method,
         replay=ReplayPolicy(kind="fsq_command", alias=definition.fsq_action_name),
+        metadata=_WEB_OBSERVATION_ARTIFACT_METADATA.get(definition.fsq_action_name, {}),
     )
     for definition in WEB_ACTION_DEFINITIONS
     if definition.owner == "driver"
@@ -108,7 +119,13 @@ WINDOWS_DRIVER_ACTION_CATALOG = {
         _windows_action("scrollOn", "scroll_on", WindowsScrollOnParams),
         _windows_action("dragTo", "drag_to", WindowsDragToParams),
         _windows_action("assertVisible", "assert_visible", WindowsAssertVisibleParams, step_kind="assertion"),
+        _windows_action("assertNotVisible", "assert_not_visible", WindowsAssertNotVisibleParams, step_kind="assertion"),
+        _windows_action("assertElementsOrder", "assert_elements_order", WindowsAssertElementsOrderParams, step_kind="assertion"),
+        _windows_action("assertState", "assert_state", WindowsAssertStateParams, step_kind="assertion"),
         _windows_action("uiSnapshot", "ui_snapshot", WindowsUiSnapshotParams, step_kind="observation"),
+        _windows_action("inspectElement", "inspect_element", WindowsInspectElementParams, step_kind="observation"),
+        _windows_action("inspectWithAI", "inspect_with_ai", WindowsInspectWithAIParams, step_kind="observation"),
+        _windows_action("sampleColor", "sample_color", SampleColorParams, step_kind="observation"),
         _windows_action("assertWithAI", "assert_with_ai", WindowsAssertWithAIParams, step_kind="assertion"),
     )
 }
@@ -136,6 +153,26 @@ _macos_driver_capability = platform_driver_capability(
     platform="macos",
     backend=None,
     catalog=MACOS_DRIVER_ACTION_CATALOG,
+)
+
+IOS_DRIVER_ACTION_CATALOG = {
+    definition.fsq_action_name: CapabilityActionDefinition(
+        action_name=definition.fsq_action_name,
+        canonical_name=definition.driver_method,
+        executor_kind="driver",
+        owner=definition.owner,
+        params_model=definition.params_model,
+        step_kind=definition.step_kind,
+        method_name=definition.driver_method,
+        replay=ReplayPolicy(kind="fsq_command", alias=definition.fsq_action_name),
+    )
+    for definition in IOS_ACTION_DEFINITIONS
+    if definition.owner == "driver"
+}
+_ios_driver_capability = platform_driver_capability(
+    platform="ios",
+    backend=None,
+    catalog=IOS_DRIVER_ACTION_CATALOG,
 )
 
 
@@ -191,6 +228,19 @@ def _macos_driver_tool(
     )
 
 
+def _ios_driver_tool(
+    fsq_action_name: str,
+    *,
+    description: str,
+    metadata: dict[str, object] | None = None,
+) -> Callable[[F], F]:
+    return _ios_driver_capability(
+        fsq_action_name,
+        description=description,
+        metadata=metadata,
+    )
+
+
 def _discover_driver_function_schemas(
     driver: object,
     *,
@@ -223,9 +273,9 @@ def _discover_driver_capability_definitions(
 
 def _default_driver_capability_definitions(*, platform: HarnessPlatform) -> list[CapabilityDefinition]:
     if platform == "android":
-        from fsq_agent.drivers.android._uiautomator2 import UiAutomator2AndroidDriver
+        from fsq_agent.drivers.android._appium_connect import AppiumConnectAndroidDriver
 
-        driver_class = UiAutomator2AndroidDriver
+        driver_class = AppiumConnectAndroidDriver
     elif platform == "web":
         from fsq_agent.drivers.web._playwright import PlaywrightWebDriver
 
@@ -235,9 +285,13 @@ def _default_driver_capability_definitions(*, platform: HarnessPlatform) -> list
 
         driver_class = PywinautoWindowsDriver
     elif platform == "macos":
-        from fsq_agent.drivers.macos._appium_mac2 import AppiumMac2Driver
+        from fsq_agent.drivers.macos._appium_connect import AppiumConnectMacOSDriver
 
-        driver_class = AppiumMac2Driver
+        driver_class = AppiumConnectMacOSDriver
+    elif platform == "ios":
+        from fsq_agent.drivers.ios._appium_connect import AppiumConnectIOSDriver
+
+        driver_class = AppiumConnectIOSDriver
     else:
         return []
     return _discover_driver_capability_definitions(driver_class, platform=platform)

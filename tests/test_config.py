@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,14 +13,13 @@ from fsq_agent.config import (
     _loader,
     activate_github_copilot_provider,
     load_settings,
-    load_workspace_platform_settings,
     save_azure_openai_provider,
     validate_provider_settings,
     validate_runtime_settings,
     validate_strict_core_settings,
 )
 from fsq_agent.config._loader import load_platform_settings
-from fsq_agent.models import ConfigurationError
+from fsq_agent.models import AndroidHarnessSettings, ConfigurationError
 
 
 def _base_config(tmp_path: Path, body: str = "") -> str:
@@ -56,6 +56,7 @@ def test_platform_config_paths_are_package_owned() -> None:
         "web": config_root / "config.web.yaml",
         "windows": config_root / "config.windows.yaml",
         "macos": config_root / "config.macos.yaml",
+        "ios": config_root / "config.ios.yaml",
     } == PLATFORM_CONFIG_PATHS
     assert all(path.is_file() for path in PLATFORM_CONFIG_PATHS.values())
 
@@ -96,141 +97,46 @@ def test_reasoning_effort_is_explicit_platform_policy(tmp_path: Path, platform: 
     assert load_platform_settings(platform, user_config_root=tmp_path / "user").agent_runtime.reasoning_effort == effort
 
 
-def test_load_workspace_platform_settings_composes_workspace_without_creating_content(tmp_path: Path) -> None:
-    workspace = tmp_path / "checkout-android"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.android.yaml").write_text(
-        f"""
-version: 2
-name: checkout-android
-root_path: {workspace.as_posix()}
-platform: android
-target:
-    app_id: com.example.checkout
-env:
-    TEST_ACCOUNT_PASSWORD: local-secret
-""",
-        encoding="utf-8",
-    )
+def test_android_run_settings_copy_preserves_explicit_target_and_private_secrets(tmp_path: Path) -> None:
+    settings = load_platform_settings("android", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
+    settings.harness.android.app_id = "com.example.checkout"
+    settings.runtime_secrets.set_values({"TEST_ACCOUNT_PASSWORD": "local-secret"})
 
-    settings = load_workspace_platform_settings(workspace, "android")
+    settings.harness.android.serial = "isolated-protocol-device"
+    before = settings.model_dump()
+    policy = AndroidHarnessSettings(uiautomator2_wait_for_idle_timeout_ms=1000)
+    run_settings = settings.model_copy(deep=True)
+    run_settings.harness.android.uiautomator2_wait_for_idle_timeout_ms = policy.uiautomator2_wait_for_idle_timeout_ms
 
-    assert settings.workspace.root_dir == workspace
-    assert settings.workspace.config_path == config_dir / "config.android.yaml"
-    assert settings.harness.platform == "android"
-    assert settings.harness.android.app_id == "com.example.checkout"
-    assert settings.runtime_secrets.allowed_names == ["TEST_ACCOUNT_PASSWORD"]
-    assert settings.runtime_secrets.resolve("TEST_ACCOUNT_PASSWORD") == "local-secret"
-    assert settings.cases.dir == workspace / "cases" / "android"
-    assert settings.output.root_dir == workspace / ".fsq" / "runs" / "android"
-    assert settings.output.runs_dir == workspace / ".fsq" / "runs" / "android"
-    assert settings.agent_context.knowledge.root_dir == workspace / "knowledge" / "android"
-    assert not (workspace / "cases").exists()
-    assert not (workspace / "knowledge").exists()
+    assert settings.harness.android.uiautomator2_wait_for_idle_timeout_ms is None
+    assert run_settings.harness.android.uiautomator2_wait_for_idle_timeout_ms == 1000
+    expected = settings.model_dump()
+    expected["harness"]["android"]["uiautomator2_wait_for_idle_timeout_ms"] = 1000
+    assert run_settings.model_dump() == expected
+    assert settings.model_dump() == before
+    assert run_settings.harness.android.app_id == settings.harness.android.app_id == "com.example.checkout"
+    assert run_settings.harness.android.serial == settings.harness.android.serial == "isolated-protocol-device"
+    assert run_settings.runtime_secrets.resolve("TEST_ACCOUNT_PASSWORD") == "local-secret"
 
 
-def test_load_workspace_platform_settings_uses_committed_preset_outside_repository_cwd(tmp_path: Path) -> None:
-    workspace = tmp_path / "registered-android"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.android.yaml").write_text(
-        f"""
-version: 2
-name: registered-android
-root_path: {workspace.as_posix()}
-platform: android
-target:
-    app_id: com.example.registered
-env: {{}}
-""",
-        encoding="utf-8",
-    )
-
-    settings = load_workspace_platform_settings(workspace, "android")
-
-    assert settings.harness.platform == "android"
-    assert settings.harness.android.backend == "uiautomator2"
-    assert settings.harness.android.app_id == "com.example.registered"
-    assert settings.agent_runtime.max_turns == 100
-    assert settings.agent_context.knowledge.skills.dir == Path(_loader.__file__).resolve().parents[1] / "resources" / "skills"
+def test_ios_preset_uses_shorter_platform_settle_delay(tmp_path: Path) -> None:
+    settings = load_platform_settings("ios", workspace=tmp_path / "workspace", user_config_root=tmp_path / "user")
+    assert settings.execution.post_action_delay_seconds.platform == 0.2
+    assert settings.execution.post_action_delay_seconds.common == 0.0
 
 
-def _macos_workspace(tmp_path: Path, name: str) -> Path:
-    workspace = tmp_path / name
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
-    (config_dir / "config.macos.yaml").write_text(
-        f"""
-version: 2
-name: {name}
-root_path: {workspace.as_posix()}
-platform: macos
-target:
-    bundle_id: com.example.app
-env: {{}}
-""",
-        encoding="utf-8",
-    )
-    return workspace
-
-
-def test_load_workspace_platform_settings_macos_appium_url_reads_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _macos_workspace(tmp_path, "macos-env-url")
+def test_macos_preset_uses_appium_connect_agent_and_ignores_url_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FSQ_MACOS_APPIUM_SERVER_URL", "http://appium.example:4777")
 
-    settings = load_workspace_platform_settings(workspace, "macos")
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
 
-    assert settings.harness.macos.appium_server_url == "http://appium.example:4777"
-
-
-def test_load_workspace_platform_settings_macos_appium_url_defaults_to_preset(
-    tmp_path: Path,
-) -> None:
-    workspace = _macos_workspace(tmp_path, "macos-preset-url")
-
-    settings = load_workspace_platform_settings(workspace, "macos")
-
-    assert settings.harness.macos.appium_server_url == "http://127.0.0.1:4723"
+    assert settings.harness.macos.backend == "appium_connect_agent"
+    assert not hasattr(settings.harness.macos, "appium_server_url")
 
 
-def test_load_workspace_platform_settings_macos_ignores_blank_appium_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace = _macos_workspace(tmp_path, "macos-blank-env")
-    monkeypatch.setenv("FSQ_MACOS_APPIUM_SERVER_URL", "   ")
-
-    settings = load_workspace_platform_settings(workspace, "macos")
-
-    assert settings.harness.macos.appium_server_url == "http://127.0.0.1:4723"
-
-
-def test_validate_runtime_settings_rejects_workspace_macos_path_that_is_not_bundle_or_executable(
-    tmp_path: Path,
-) -> None:
-    workspace = tmp_path / "checkout-macos"
-    config_dir = workspace / ".fsq" / "config"
-    config_dir.mkdir(parents=True)
+def test_validate_runtime_settings_rejects_macos_path_that_is_not_bundle_or_executable(tmp_path: Path) -> None:
     invalid_app_path = tmp_path / "ordinary-directory"
     invalid_app_path.mkdir()
-    (tmp_path / "config.macos.yaml").write_text(
-        """
-harness:
- platform: macos
- macos: {backend: appium_mac2, appium_server_url: "http://127.0.0.1:4723"}
-""",
-        encoding="utf-8",
-    )
-    (config_dir / "config.macos.yaml").write_text(
-        f"""
-version: 2
-name: checkout-macos
-root_path: {workspace.as_posix()}
-platform: macos
-target:
-  app_path: {invalid_app_path.as_posix()}
-env: {{}}
-""",
-        encoding="utf-8",
-    )
     user_root = tmp_path / "user"
     save_azure_openai_provider(
         base_url="https://example.openai.azure.com",
@@ -238,7 +144,8 @@ env: {{}}
         api_key="test-key",
         user_config_root=user_root,
     )
-    settings = load_workspace_platform_settings(workspace, "macos", user_config_root=user_root)
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=user_root)
+    settings.harness.macos.app_path = invalid_app_path
 
     with pytest.raises(ConfigurationError, match="application bundle or executable"):
         validate_runtime_settings(settings)
@@ -286,6 +193,7 @@ agent:
 agent_runtime:
   max_turns: 40
   tracing_enabled: false
+  verification_enabled: false
 """,
         ),
         encoding="utf-8",
@@ -298,6 +206,7 @@ agent_runtime:
     assert settings.agent_runtime.model == "gpt-5.5"
     assert settings.agent_runtime.max_turns == 40
     assert settings.agent_runtime.tracing_enabled is False
+    assert settings.agent_runtime.verification_enabled is False
     assert not hasattr(settings, "verification")
     assert not hasattr(settings, "cli_tools")
     assert not hasattr(settings, "shell")
@@ -450,16 +359,7 @@ def test_load_platform_settings_rejects_missing_platform_preset(tmp_path: Path, 
 
 def test_load_platform_settings_rejects_platform_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.web.yaml"
-    config_path.write_text(
-        _base_config(
-            tmp_path,
-            """
-harness:
-  platform: android
-""",
-        ),
-        encoding="utf-8",
-    )
+    config_path.write_text("harness:\n  platform: android\n", encoding="utf-8")
     monkeypatch.setitem(PLATFORM_CONFIG_PATHS, "web", config_path)
 
     with pytest.raises(ConfigurationError, match="does not match requested platform") as exc_info:
@@ -523,7 +423,7 @@ def test_load_settings_ignores_fsq_process_environment(tmp_path: Path, monkeypat
 harness:
   platform: android
   android:
-    backend: uiautomator2
+    backend: appium_connect_agent
 """,
         ),
         encoding="utf-8",
@@ -532,7 +432,7 @@ harness:
     settings = load_settings(config_path)
 
     assert settings.harness.platform == "android"
-    assert settings.harness.android.backend == "uiautomator2"
+    assert settings.harness.android.backend == "appium_connect_agent"
     assert settings.harness.android.app_id is None
     assert settings.harness.android.serial is None
     assert settings.harness.web.browser_executable_path is None
@@ -540,7 +440,6 @@ harness:
     assert settings.harness.windows.backend_kind == "uia"
     assert settings.harness.windows.window_title_re is None
     assert settings.harness.windows.launch_args == []
-    assert settings.harness.macos.appium_server_url is None
     assert settings.harness.macos.bundle_id is None
     assert settings.harness.macos.app_path is None
 
@@ -720,11 +619,11 @@ def test_load_settings_accepts_macos_harness_yaml_and_runtime_target(tmp_path: P
 harness:
   platform: macos
   macos:
-    backend: appium_mac2
-    appium_server_url: "http://127.0.0.1:4723"
+    backend: appium_connect_agent
     page_source_max_depth: 8
     action_timeout_seconds: 15
     new_command_timeout_seconds: 420
+    skip_app_kill: false
 """,
         ),
         encoding="utf-8",
@@ -737,16 +636,38 @@ harness:
     validate_runtime_settings(settings)
     validate_strict_core_settings(settings)
     assert settings.harness.platform == "macos"
-    assert settings.harness.macos.backend == "appium_mac2"
+    assert settings.harness.macos.backend == "appium_connect_agent"
     assert settings.harness.macos.page_source_max_depth == 8
     assert settings.harness.macos.action_timeout_seconds == 15
     assert settings.harness.macos.new_command_timeout_seconds == 420
-    assert settings.harness.macos.appium_server_url == "http://127.0.0.1:4723"
+    assert settings.harness.macos.skip_app_kill is False
     assert settings.harness.macos.bundle_id == "com.example.MacApp"
     assert settings.harness.macos.app_path == app_path
+    assert load_platform_settings("macos", user_config_root=tmp_path / "user").harness.macos.skip_app_kill is True
 
 
-def test_load_settings_accepts_macos_appium_server_url_from_yaml(tmp_path: Path) -> None:
+@pytest.mark.parametrize("raw_value", ["'true'", "'false'", "1", "0", "null", "[]"])
+def test_load_settings_rejects_non_bool_macos_skip_app_kill(tmp_path: Path, raw_value: str) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        _base_config(
+            tmp_path,
+            f"""
+harness:
+  platform: macos
+  macos:
+    skip_app_kill: {raw_value}
+""",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigurationError) as failure:
+        load_settings(config_path, user_config_root=tmp_path / "user")
+    assert any(error["loc"] == ("harness", "macos", "skip_app_kill") for error in failure.value.context["errors"])
+
+
+def test_load_settings_rejects_removed_macos_appium_server_url_key(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         _base_config(
@@ -755,16 +676,15 @@ def test_load_settings_accepts_macos_appium_server_url_from_yaml(tmp_path: Path)
 harness:
   platform: macos
   macos:
-    backend: appium_mac2
+    backend: appium_connect_agent
     appium_server_url: http://127.0.0.1:4723
 """,
         ),
         encoding="utf-8",
     )
 
-    settings = load_settings(config_path)
-
-    assert settings.harness.macos.appium_server_url == "http://127.0.0.1:4723"
+    with pytest.raises(ConfigurationError):
+        load_settings(config_path)
 
 
 def test_validate_runtime_settings_rejects_missing_macos_settings(tmp_path: Path) -> None:
@@ -776,17 +696,13 @@ def test_validate_runtime_settings_rejects_missing_macos_settings(tmp_path: Path
 harness:
   platform: macos
   macos:
-    backend: appium_mac2
+    backend: appium_connect_agent
 """,
         ),
         encoding="utf-8",
     )
     settings = load_settings(config_path)
 
-    with pytest.raises(ConfigurationError, match=r"harness\.macos\.appium_server_url"):
-        validate_runtime_settings(settings)
-
-    settings.harness.macos.appium_server_url = "http://127.0.0.1:4723"
     with pytest.raises(ConfigurationError, match="app identity"):
         validate_runtime_settings(settings)
 
@@ -965,7 +881,7 @@ def test_load_settings_rejects_android_app_and_serial_in_yaml(tmp_path: Path) ->
             """
 harness:
   android:
-    backend: uiautomator2
+    backend: appium_connect_agent
     app_id: com.example.app
     serial: emulator-5554
 """,
@@ -1338,7 +1254,7 @@ def test_load_settings_uses_default_harness_without_android_env(tmp_path: Path) 
     settings = load_settings(config_path)
 
     assert settings.harness.platform == "android"
-    assert settings.harness.android.backend == "uiautomator2"
+    assert settings.harness.android.backend == "appium_connect_agent"
     assert settings.harness.android.app_id is None
     assert settings.harness.android.serial is None
 
@@ -1346,8 +1262,9 @@ def test_load_settings_uses_default_harness_without_android_env(tmp_path: Path) 
 def test_validate_runtime_settings_requires_azure_model(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(_base_config(tmp_path), encoding="utf-8")
-    settings = load_settings(config_path)
+    settings = load_settings(config_path, user_config_root=tmp_path / "user")
     settings.agent_runtime.provider = "azure_openai"
+    settings.agent_runtime.auth_mode = "api_key"
     settings.agent_runtime.base_url = "https://edgeqa-resource.cognitiveservices.azure.com/openai/v1/"
     settings.agent_runtime.model = ""
     settings.agent_runtime.api_key = "dummy"
@@ -1359,8 +1276,9 @@ def test_validate_runtime_settings_requires_azure_model(tmp_path: Path) -> None:
 def test_validate_runtime_settings_requires_azure_api_key(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(_base_config(tmp_path), encoding="utf-8")
-    settings = load_settings(config_path)
+    settings = load_settings(config_path, user_config_root=tmp_path / "user")
     settings.agent_runtime.provider = "azure_openai"
+    settings.agent_runtime.auth_mode = "api_key"
     settings.agent_runtime.base_url = "https://edgeqa-resource.cognitiveservices.azure.com/openai/v1/"
     settings.agent_runtime.model = "gpt-5.4"
     settings.agent_runtime.api_key = ""
@@ -1473,3 +1391,30 @@ def test_validate_runtime_settings_rejects_placeholder_api_key(tmp_path: Path, m
             api_key="replace-with-your-azure-openai-api-key",
             user_config_root=Path.home() / ".fsq",
         )
+
+
+def test_macos_settings_accept_bundle_id_auto_and_omit_recording_app_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.environments.providers._macos import _macos_prerequisites
+    from fsq_agent.execution.recording import _metadata_doc
+    from fsq_agent.models import MacOSTarget, Task
+
+    settings = load_platform_settings("macos", workspace=tmp_path / "runtime", user_config_root=tmp_path / "user")
+    settings.harness.macos.bundle_id = MacOSTarget(bundle_id="Auto").bundle_id
+    assert settings.harness.macos.bundle_id == "auto"
+    assert settings.harness.macos.skip_app_kill is True
+
+    doc = _metadata_doc(
+        Task(name="Auto Task", description="Verify desktop flow", planning_reference_kind="goal", planning_reference_text="Verify desktop flow"),
+        None,  # type: ignore[arg-type]
+        settings,
+        [],
+        [],
+        False,
+    )
+    assert "appId" not in doc
+
+    if sys.platform == "darwin":
+        monkeypatch.setattr("fsq_agent.environments.providers._macos._macos_bundle_matches_target", lambda *_a: pytest.fail("must not probe mdfind for auto"))
+        checks = {item.identifier: item for item in _macos_prerequisites(settings.harness.macos)}
+        assert checks["bundle_identifier"].status == "ready"
+        assert "bundle_id='auto'" in checks["bundle_identifier"].message

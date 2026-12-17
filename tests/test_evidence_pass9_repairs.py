@@ -15,7 +15,6 @@ from fsq_agent.harnesses._android import AndroidHarness
 from fsq_agent.models import ExecutableStep, RunnerEvent, RunnerStepResult, RunReportExportOptions
 from fsq_agent.report import RunReportService
 from tests.test_report_audit import _fixture
-from tests.test_runs_audit_regressions import _scope
 
 
 def test_download_does_not_stream_replaced_validated_file(tmp_path):
@@ -47,13 +46,12 @@ def test_live_detail_keys_normalize_before_redaction():
 
 
 def test_history_omits_private_configuration_maps(tmp_path, monkeypatch):
-    _scope(monkeypatch, tmp_path)
-    directory = tmp_path / ".fsq/runs/web/run"
+    directory = tmp_path / "quick-test/.fsq/runs/web/run"
     directory.mkdir(parents=True)
     _, facts, _ = _fixture(tmp_path, "fixture")
     facts.update(run_id="run", workspace={"name": "demo"}, provenance={"privateValues": {"CUSTOM": "PRIVATE_CANARY"}, "environment": {"CUSTOM": "ENV_CANARY"}})
     (directory / "run.json").write_text(json.dumps(facts))
-    result = runs.show_run(ShowRunRequest(current_directory=tmp_path, run_id="run"))
+    result = runs.show_run(ShowRunRequest(user_config_root=tmp_path, run_id="run"))
     assert "CANARY" not in result.model_dump_json()
 
 
@@ -74,7 +72,7 @@ def test_journal_result_cannot_precede_acknowledged_start(tmp_path):
     for index, record in enumerate(records, 1):
         record["sequence"] = index
     path.write_text("".join(json.dumps(record) + chr(10) for record in records))
-    (tmp_path / "evidence-manifest.json").unlink()
+    (tmp_path / "evidence-manifest.json").unlink(missing_ok=True)
     with pytest.raises(ValueError, match=r"start|order"):
         EvidenceRecorder.recover_bundle(tmp_path)
 

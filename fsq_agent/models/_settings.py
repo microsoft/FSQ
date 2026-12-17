@@ -1,14 +1,123 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-import os
 import re
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
+from fsq_agent.models._core import AndroidVisualAssertionPolicy
 from fsq_agent.models._skills import SkillConfig
+
+ProviderType = Literal["openai", "azure_openai", "deepseek", "google_gemini", "github_copilot", "kimi"]
+ProviderAuthMode = Literal["api_key", "credential", "device_flow", "gh_cli"]
+_VALID_PROVIDER_AUTH_MODES = frozenset({"api_key", "credential", "device_flow", "gh_cli"})
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    provider: ProviderType
+    auth_modes: tuple[ProviderAuthMode, ...]
+    supports_model_discovery: bool
+    requires_base_url: bool = False
+    requires_region: bool = False
+    ui_configurable_auth_modes: tuple[ProviderAuthMode, ...] = ()
+
+
+PROVIDER_SPECS: Mapping[ProviderType, ProviderSpec] = MappingProxyType(
+    {
+        "openai": ProviderSpec(
+            provider="openai",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "azure_openai": ProviderSpec(
+            provider="azure_openai",
+            auth_modes=("api_key", "credential"),
+            supports_model_discovery=False,
+            requires_base_url=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "deepseek": ProviderSpec(
+            provider="deepseek",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "google_gemini": ProviderSpec(
+            provider="google_gemini",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "kimi": ProviderSpec(
+            provider="kimi",
+            auth_modes=("api_key",),
+            supports_model_discovery=True,
+            requires_region=True,
+            ui_configurable_auth_modes=("api_key",),
+        ),
+        "github_copilot": ProviderSpec(
+            provider="github_copilot",
+            auth_modes=("device_flow", "gh_cli"),
+            supports_model_discovery=True,
+            ui_configurable_auth_modes=("device_flow",),
+        ),
+    }
+)
+
+
+def resolve_provider_auth_mode(
+    provider: str,
+    auth_mode: str | None,
+    *,
+    require_explicit_for: Collection[str] = (),
+) -> ProviderAuthMode:
+    spec = PROVIDER_SPECS.get(provider)  # type: ignore[arg-type]
+    if spec is None:
+        raise ValueError(f"Unsupported model provider: {provider}")
+    if auth_mode is None:
+        if provider in require_explicit_for:
+            allowed = " or ".join(spec.auth_modes)
+            raise ValueError(f"Provider {provider} requires explicit auth_mode ({allowed})")
+        return spec.auth_modes[0]
+    if auth_mode not in spec.auth_modes:
+        allowed = ", ".join(spec.auth_modes)
+        raise ValueError(f"Invalid auth_mode {auth_mode!r} for provider {provider}; allowed: {allowed}")
+    return auth_mode  # type: ignore[return-value]
+
+
+_IOS_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$")
+_IOS_WDA_XML_ATTRIBUTES = frozenset(
+    {
+        "type",
+        "value",
+        "name",
+        "label",
+        "enabled",
+        "visible",
+        "accessible",
+        "nativeAccessibilityElement",
+        "focused",
+        "x",
+        "y",
+        "width",
+        "height",
+        "index",
+        "hittable",
+        "placeholderValue",
+        "traits",
+        "nativeFrame",
+        "minValue",
+        "maxValue",
+        "customActions",
+    }
+)
 
 
 class AgentSettings(BaseModel):
@@ -24,9 +133,9 @@ class LocalToolOutputSettings(BaseModel):
     artifact_enabled: bool = True
     always_write_artifact: bool = True
     artifact_subdir: str = "artifacts/tools"
-    recent_inline_output_count: int = Field(default=3, ge=0)
-    full_output_max_chars: int = Field(default=30000, ge=1)
-    total_inline_output_max_chars: int = Field(default=60000, ge=1)
+    recent_inline_output_count: int = Field(default=30, ge=0)
+    full_output_max_chars: int = Field(default=60000, ge=1)
+    total_inline_output_max_chars: int = Field(default=180000, ge=1)
     historical_output_mode: Literal["artifact_reference"] = "artifact_reference"
     historical_preview_chars: int = Field(default=1000, ge=0)
     model_response_max_chars: int = Field(default=4000, ge=500)
@@ -40,19 +149,52 @@ class LocalToolOutputSettings(BaseModel):
         return value
 
 
+RUNTIME_SECRET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_RUNTIME_SECRET_NAME_LENGTH = 128
+
+
+def validate_runtime_secret_name(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Runtime secret name must be a string.")  # noqa: TRY004 -- normalize boundary validation to ValueError.
+    stripped = value.strip()
+    if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+        raise ValueError("Runtime secret name must be non-blank without control characters.")
+    if "=" in stripped:
+        raise ValueError("Runtime secret entries must specify only the environment variable name, not a KEY=VALUE pair.")
+    if len(stripped) > _MAX_RUNTIME_SECRET_NAME_LENGTH or not RUNTIME_SECRET_NAME_PATTERN.fullmatch(stripped):
+        raise ValueError("Invalid runtime secret name; use at most 128 ASCII letters, digits, and underscores starting with a letter or underscore.")
+    return stripped
+
+
 class RuntimeSecretSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     allowed_env_names: list[str] = Field(default_factory=list)
     _values: dict[str, str] = PrivateAttr(default_factory=dict)
+
+    @field_validator("allowed_env_names", mode="before")
+    @classmethod
+    def _validate_allowed_env_names(cls, value: object) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("allowed_env_names must be a list of environment variable names.")  # noqa: TRY004 -- normalize boundary validation to ValueError.
+        return list(dict.fromkeys(validate_runtime_secret_name(item) for item in value))
 
     @property
     def allowed_names(self) -> list[str]:
         return list(self.allowed_env_names)
 
+    def populate_values(self, values: Mapping[str, str]) -> None:
+        """Populate private values only for already-allowlisted names without overwriting allowed_env_names."""
+        populated: dict[str, str] = {}
+        for name in self.allowed_env_names:
+            raw = values.get(name)
+            if isinstance(raw, str) and raw != "":
+                populated[name] = raw
+        self._values = populated
+
     def set_values(self, values: dict[str, str]) -> None:
-        self.allowed_env_names = list(values)
-        self._values = dict(values)
+        self.allowed_env_names = list(dict.fromkeys(validate_runtime_secret_name(name) for name in values))
+        self._values = {validate_runtime_secret_name(name): value for name, value in values.items()}
 
     def resolve(self, name: str) -> str:
         return self._values[name]
@@ -91,9 +233,34 @@ class AgentContextSettings(BaseModel):
 class AndroidHarnessSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["uiautomator2"] = "uiautomator2"
+    backend: Literal["appium_connect_agent"] = "appium_connect_agent"
+    uiautomator2_wait_for_idle_timeout_ms: int | None = Field(default=None, ge=0, le=9_007_199_254_740_991)
+    new_command_timeout_seconds: float | None = Field(default=900.0, ge=0, allow_inf_nan=False)
     _app_id: str | None = PrivateAttr(default=None)
     _serial: str | None = PrivateAttr(default=None)
+    _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
+
+    @property
+    def visual_assertion_policy(self) -> AndroidVisualAssertionPolicy:
+        return self._visual_assertion_policy
+
+    @visual_assertion_policy.setter
+    def visual_assertion_policy(self, value: AndroidVisualAssertionPolicy) -> None:
+        self._visual_assertion_policy = AndroidVisualAssertionPolicy.model_validate(value)
+
+    @field_validator("uiautomator2_wait_for_idle_timeout_ms", mode="before")
+    @classmethod
+    def validate_initial_idle_timeout(cls, value: Any) -> int | None:
+        if value is not None and type(value) is not int:
+            raise ValueError("uiautomator2_wait_for_idle_timeout_ms must be a built-in integer or None")
+        return value
+
+    @field_validator("new_command_timeout_seconds", mode="before")
+    @classmethod
+    def validate_new_command_timeout(cls, value: Any) -> float | None:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("new_command_timeout_seconds must be a finite nonnegative number or None")
+        return value
 
     @property
     def app_id(self) -> str | None:
@@ -124,6 +291,7 @@ class WebHarnessSettings(BaseModel):
     attach: bool = False
     attach_endpoint: str = "http://127.0.0.1:9222"
     _browser_executable_path: Path | None = PrivateAttr(default=None)
+    _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
 
     @property
     def browser_executable_path(self) -> Path | None:
@@ -132,6 +300,14 @@ class WebHarnessSettings(BaseModel):
     @browser_executable_path.setter
     def browser_executable_path(self, value: str | Path | None) -> None:
         self._browser_executable_path = Path(value) if value else None
+
+    @property
+    def visual_assertion_policy(self) -> AndroidVisualAssertionPolicy:
+        return self._visual_assertion_policy
+
+    @visual_assertion_policy.setter
+    def visual_assertion_policy(self, value: AndroidVisualAssertionPolicy) -> None:
+        self._visual_assertion_policy = AndroidVisualAssertionPolicy.model_validate(value)
 
     @field_validator("base_url")
     @classmethod
@@ -156,6 +332,115 @@ class WebHarnessSettings(BaseModel):
         raise ValueError("viewport_width and viewport_height must be configured together")
 
 
+ExternalPopupPreset = Literal["system_auth", "file_dialog"]
+ExternalPopupLifecycle = Literal["post_launch_only", "any"]
+
+
+def _normalize_optional_popup_text(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped or any(ord(char) < 32 or ord(char) == 127 for char in stripped):
+        raise ValueError(f"{field_name} must be non-blank without control characters.")
+    return stripped
+
+
+class ExternalPopupRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=128)
+    process_name: str | None = Field(default=None, min_length=1, max_length=256)
+    class_name: str | None = Field(default=None, min_length=1, max_length=256)
+    title_re: str | None = Field(default=None, min_length=1, max_length=512)
+    lifecycle: ExternalPopupLifecycle = "post_launch_only"
+    require_target_disabled: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        normalized = _normalize_optional_popup_text(value, field_name="name")
+        if normalized is None:
+            raise ValueError("name must not be blank.")
+        return normalized
+
+    @field_validator("process_name", "class_name", "title_re")
+    @classmethod
+    def _validate_optional_fields(cls, value: str | None, info: Any) -> str | None:
+        return _normalize_optional_popup_text(value, field_name=info.field_name)
+
+    @field_validator("title_re")
+    @classmethod
+    def _validate_title_re(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ValueError(f"Invalid external popup title_re regular expression: {exc}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _require_at_least_one_filter(self) -> "ExternalPopupRule":
+        if self.process_name is None and self.class_name is None and self.title_re is None:
+            raise ValueError("ExternalPopupRule requires at least one of process_name, class_name, or title_re.")
+        return self
+
+
+EXTERNAL_POPUP_PRESET_RULES: Mapping[ExternalPopupPreset, tuple[ExternalPopupRule, ...]] = MappingProxyType(
+    {
+        "system_auth": (
+            ExternalPopupRule(
+                name="wam_appframe_host",
+                process_name="ApplicationFrameHost.exe",
+                class_name="ApplicationFrameWindow",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+            ExternalPopupRule(
+                name="wam_explorer_frame",
+                process_name="explorer.exe",
+                class_name="ApplicationFrameWindow",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+            ExternalPopupRule(
+                name="credential_ui_broker",
+                process_name="CredentialUIBroker.exe",
+                class_name="Credential Dialog Xaml Host",
+                lifecycle="post_launch_only",
+                require_target_disabled=False,
+            ),
+        ),
+        "file_dialog": (
+            ExternalPopupRule(
+                name="win32_file_dialog",
+                class_name="#32770",
+                lifecycle="post_launch_only",
+                require_target_disabled=True,
+            ),
+        ),
+    }
+)
+
+
+class ExternalPopupSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    presets: list[ExternalPopupPreset] = Field(default_factory=lambda: ["system_auth"])
+    custom_rules: list[ExternalPopupRule] = Field(default_factory=list, max_length=32)
+
+    @field_validator("presets")
+    @classmethod
+    def _deduplicate_presets(cls, value: list[ExternalPopupPreset]) -> list[ExternalPopupPreset]:
+        return list(dict.fromkeys(value))
+
+    def resolved_rules(self) -> tuple[ExternalPopupRule, ...]:
+        rules: list[ExternalPopupRule] = []
+        for preset in self.presets:
+            rules.extend(EXTERNAL_POPUP_PRESET_RULES[preset])
+        rules.extend(self.custom_rules)
+        return tuple(rules)
+
+
 class WindowsHarnessSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +449,17 @@ class WindowsHarnessSettings(BaseModel):
     launch_args: list[str] = Field(default_factory=list)
     app_path: Path | None = None
     window_title_re: str | None = None
+    external_popups: ExternalPopupSettings = Field(default_factory=ExternalPopupSettings)
+
+    _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
+
+    @property
+    def visual_assertion_policy(self) -> AndroidVisualAssertionPolicy:
+        return self._visual_assertion_policy
+
+    @visual_assertion_policy.setter
+    def visual_assertion_policy(self, value: AndroidVisualAssertionPolicy) -> None:
+        self._visual_assertion_policy = AndroidVisualAssertionPolicy.model_validate(value)
 
     @field_validator("window_title_re")
     @classmethod
@@ -177,21 +473,112 @@ class WindowsHarnessSettings(BaseModel):
 class MacOSHarnessSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["appium_mac2"] = "appium_mac2"
-    appium_server_url: str | None = None
+    backend: Literal["appium_connect_agent"] = "appium_connect_agent"
     page_source_max_depth: int = Field(default=12, ge=1)
     action_timeout_seconds: int = Field(default=10, ge=1)
-    new_command_timeout_seconds: int = Field(default=300, ge=1)
+    new_command_timeout_seconds: float | None = Field(default=900.0, ge=0, le=86_400, allow_inf_nan=False)
+    skip_app_kill: bool = Field(default=True, strict=True)
     _bundle_id: str | None = PrivateAttr(default=None)
     _app_path: Path | None = PrivateAttr(default=None)
+    _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
 
-    @field_validator("appium_server_url")
+    @property
+    def visual_assertion_policy(self) -> AndroidVisualAssertionPolicy:
+        return self._visual_assertion_policy
+
+    @visual_assertion_policy.setter
+    def visual_assertion_policy(self, value: AndroidVisualAssertionPolicy) -> None:
+        self._visual_assertion_policy = AndroidVisualAssertionPolicy.model_validate(value)
+
+    @field_validator("new_command_timeout_seconds", mode="before")
     @classmethod
-    def _normalize_appium_server_url(cls, value: str | None) -> str | None:
+    def validate_new_command_timeout(cls, value: Any) -> float | None:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("new_command_timeout_seconds must be a finite nonnegative number or None")
+        return value
+
+    @property
+    def bundle_id(self) -> str | None:
+        return self._bundle_id
+
+    @bundle_id.setter
+    def bundle_id(self, value: str | None) -> None:
+        if isinstance(value, str) and value.strip():
+            stripped = value.strip()
+            self._bundle_id = "auto" if stripped.casefold() == "auto" else stripped
+        else:
+            self._bundle_id = None
+
+    @property
+    def app_path(self) -> Path | None:
+        return self._app_path
+
+    @app_path.setter
+    def app_path(self, value: str | Path | None) -> None:
+        self._app_path = Path(value) if value else None
+
+
+class IOSHarnessSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["appium_connect_agent"] = "appium_connect_agent"
+    page_source_max_depth: int = Field(default=12, ge=1)
+    action_timeout_seconds: int = Field(default=15, ge=1)
+    new_command_timeout_seconds: float | None = Field(default=900.0, ge=0, le=86400.0, allow_inf_nan=False)
+    wda_launch_timeout_ms: int | None = Field(default=None, ge=1000, le=600000)
+    xcuitest_wait_for_idle_timeout_seconds: float | None = Field(default=2.0, ge=0.0, le=600.0, allow_inf_nan=False)
+    xcuitest_snapshot_max_depth: int | None = Field(default=None, ge=1, le=500)
+    xcuitest_accessibility_deadline_seconds: float | None = Field(default=None, ge=0.0, le=600.0, allow_inf_nan=False)
+    xcuitest_animation_cool_off_timeout_seconds: float | None = Field(default=1.0, ge=0.0, le=600.0, allow_inf_nan=False)
+    xcuitest_page_source_excluded_attributes: tuple[str, ...] | None = Field(default=None)
+    _bundle_id: str | None = PrivateAttr(default=None)
+    _app_path: Path | None = PrivateAttr(default=None)
+    _xcode_org_id: str | None = PrivateAttr(default=None)
+    _xcode_signing_id: str | None = PrivateAttr(default=None)
+    _updated_wda_bundle_id: str | None = PrivateAttr(default=None)
+    _udid: str | None = PrivateAttr(default=None)
+    _visual_assertion_policy: AndroidVisualAssertionPolicy = PrivateAttr(default_factory=AndroidVisualAssertionPolicy)
+
+    @field_validator("wda_launch_timeout_ms", "xcuitest_snapshot_max_depth", mode="before")
+    @classmethod
+    def validate_strict_optional_int(cls, value: Any) -> int | None:
+        if value is not None and type(value) is not int:
+            raise ValueError("Setting must be a built-in integer or None")
+        return value
+
+    @field_validator(
+        "new_command_timeout_seconds",
+        "xcuitest_wait_for_idle_timeout_seconds",
+        "xcuitest_accessibility_deadline_seconds",
+        "xcuitest_animation_cool_off_timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def validate_finite_nonnegative_seconds(cls, value: Any) -> float | None:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError("Timeout policy must be a finite nonnegative number or None")
+        return value
+
+    @field_validator("xcuitest_page_source_excluded_attributes", mode="before")
+    @classmethod
+    def validate_page_source_excluded_attributes(cls, value: object) -> tuple[str, ...] | list[str] | None:
         if value is None:
             return None
-        normalized = value.strip()
-        return normalized or None
+        if not isinstance(value, (list, tuple)) or not value:
+            raise ValueError("Page source exclusions must be a non-empty list or tuple of WDA XML attribute names")
+        if any(not isinstance(attribute, str) or attribute not in _IOS_WDA_XML_ATTRIBUTES for attribute in value):
+            raise ValueError("Page source exclusions must contain only known WDA XML attribute names")
+        if len(set(value)) != len(value):
+            raise ValueError("Page source exclusions must not contain duplicate attribute names")
+        return value
+
+    @property
+    def visual_assertion_policy(self) -> AndroidVisualAssertionPolicy:
+        return self._visual_assertion_policy
+
+    @visual_assertion_policy.setter
+    def visual_assertion_policy(self, value: AndroidVisualAssertionPolicy) -> None:
+        self._visual_assertion_policy = AndroidVisualAssertionPolicy.model_validate(value)
 
     @property
     def bundle_id(self) -> str | None:
@@ -209,15 +596,48 @@ class MacOSHarnessSettings(BaseModel):
     def app_path(self, value: str | Path | None) -> None:
         self._app_path = Path(value) if value else None
 
+    @property
+    def xcode_org_id(self) -> str | None:
+        return self._xcode_org_id
+
+    @xcode_org_id.setter
+    def xcode_org_id(self, value: str | None) -> None:
+        self._xcode_org_id = value.strip() if isinstance(value, str) and value.strip() else None
+
+    @property
+    def xcode_signing_id(self) -> str | None:
+        return self._xcode_signing_id
+
+    @xcode_signing_id.setter
+    def xcode_signing_id(self, value: str | None) -> None:
+        self._xcode_signing_id = value.strip() if isinstance(value, str) and value.strip() else None
+
+    @property
+    def updated_wda_bundle_id(self) -> str | None:
+        return self._updated_wda_bundle_id
+
+    @updated_wda_bundle_id.setter
+    def updated_wda_bundle_id(self, value: str | None) -> None:
+        self._updated_wda_bundle_id = value.strip() if isinstance(value, str) and value.strip() else None
+
+    @property
+    def udid(self) -> str | None:
+        return self._udid
+
+    @udid.setter
+    def udid(self, value: str | None) -> None:
+        self._udid = value.strip() if isinstance(value, str) and value.strip() else None
+
 
 class HarnessSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    platform: Literal["android", "web", "windows", "macos"] = "android"
+    platform: Literal["android", "web", "windows", "macos", "ios"] = "android"
     android: AndroidHarnessSettings = Field(default_factory=AndroidHarnessSettings)
     web: WebHarnessSettings = Field(default_factory=WebHarnessSettings)
     windows: WindowsHarnessSettings = Field(default_factory=WindowsHarnessSettings)
     macos: MacOSHarnessSettings = Field(default_factory=MacOSHarnessSettings)
+    ios: IOSHarnessSettings = Field(default_factory=IOSHarnessSettings)
 
 
 class PostActionDelaySettings(BaseModel):
@@ -244,15 +664,17 @@ class AgentPromptConfig(BaseModel):
 class AgentRuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["openai", "azure_openai", "deepseek", "google_gemini", "github_copilot", "kimi"] | None = None
+    provider: ProviderType | None = None
     max_turns: int = Field(default=50, ge=1)
     reasoning_effort: Literal["low", "mid", "high"] = "mid"
     tracing_enabled: bool = True
+    verification_enabled: bool = True
     prompt: AgentPromptConfig = Field(default_factory=AgentPromptConfig)
     _base_url: str = PrivateAttr(default="")
     _model: str = PrivateAttr(default="")
     _api_key: str = PrivateAttr(default="")
     _provider_region: Literal["cn", "global"] | None = PrivateAttr(default=None)
+    _auth_mode: ProviderAuthMode | None = PrivateAttr(default=None)
     _github_token: dict[str, Any] | None = PrivateAttr(default=None)
     _provider_token: dict[str, Any] | None = PrivateAttr(default=None)
     _user_config_root: Path | None = PrivateAttr(default=None)
@@ -281,6 +703,16 @@ class AgentRuntimeSettings(BaseModel):
     @provider_region.setter
     def provider_region(self, value: Literal["cn", "global"] | None) -> None:
         self._provider_region = value
+
+    @property
+    def auth_mode(self) -> ProviderAuthMode | None:
+        return self._auth_mode
+
+    @auth_mode.setter
+    def auth_mode(self, value: ProviderAuthMode | None) -> None:
+        if value is not None and value not in _VALID_PROVIDER_AUTH_MODES:
+            raise ValueError(f"Unsupported provider auth_mode: {value!r}")
+        self._auth_mode = value
 
     @property
     def model(self) -> str:
@@ -327,35 +759,9 @@ class WorkspaceSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     root_dir: Path | None = None
-    config_path: Path | None = None
 
 
-_WORKSPACE_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_WINDOWS_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{index}" for index in range(1, 10)),
-    *(f"LPT{index}" for index in range(1, 10)),
-}
-
-
-def _normalize_workspace_name(value: str) -> str:
-    normalized = value.strip()
-    if not normalized or normalized in {".", ".."}:
-        raise ValueError("workspace name must be a non-empty directory name")
-    if any(ord(character) < 32 or character in "/\\" for character in normalized):
-        raise ValueError("workspace name cannot contain path separators or control characters")
-    if os.name == "nt":
-        if any(character in '<>:"|?*' for character in normalized) or normalized.endswith((".", " ")):
-            raise ValueError("workspace name contains characters invalid on Windows")
-        if normalized.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
-            raise ValueError("workspace name is reserved on Windows")
-    return normalized
-
-
-class AndroidWorkspaceTarget(BaseModel):
+class AndroidTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_id: str = Field(min_length=1)
@@ -369,14 +775,14 @@ class AndroidWorkspaceTarget(BaseModel):
         return normalized
 
 
-class WebWorkspaceTarget(BaseModel):
+class WebTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     browser_channel: Literal["chromium", "chrome", "chrome-beta", "chrome-dev", "chrome-canary", "msedge", "msedge-beta", "msedge-dev", "msedge-canary"] = "chrome"
     browser_executable_path: Path
 
 
-class WindowsWorkspaceTarget(BaseModel):
+class WindowsTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     app_path: Path
@@ -392,7 +798,7 @@ class WindowsWorkspaceTarget(BaseModel):
         return normalized or None
 
 
-class MacOSWorkspaceTarget(BaseModel):
+class MacOSTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     bundle_id: str | None = None
@@ -404,202 +810,40 @@ class MacOSWorkspaceTarget(BaseModel):
         if value is None:
             return None
         normalized = value.strip()
-        return normalized or None
+        if not normalized:
+            return None
+        return "auto" if normalized.casefold() == "auto" else normalized
 
     @model_validator(mode="after")
-    def validate_identity(self) -> "MacOSWorkspaceTarget":
+    def validate_identity(self) -> "MacOSTarget":
         if self.bundle_id is None and self.app_path is None:
             raise ValueError("macOS target requires bundle_id or app_path")
         return self
 
 
-WorkspaceTarget = AndroidWorkspaceTarget | WebWorkspaceTarget | WindowsWorkspaceTarget | MacOSWorkspaceTarget
-
-
-class WorkspacePlatformCreateInput(BaseModel):
+class IOSTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    platform: Literal["android", "web", "windows", "macos"]
-    target: WorkspaceTarget
-    env: dict[str, str] = Field(default_factory=dict)
+    bundle_id: str | None = None
+    app_path: Path | None = None
 
-    @model_validator(mode="before")
+    @field_validator("bundle_id")
     @classmethod
-    def parse_platform_target(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        platform = data.get("platform")
-        target = data.get("target")
-        target_models = {
-            "android": AndroidWorkspaceTarget,
-            "web": WebWorkspaceTarget,
-            "windows": WindowsWorkspaceTarget,
-            "macos": MacOSWorkspaceTarget,
-        }
-        target_model = target_models.get(platform)
-        if target_model is not None and not isinstance(target, BaseModel):
-            updated = dict(data)
-            updated["target"] = target_model.model_validate(target)
-            return updated
-        return data
-
-    @field_validator("env")
-    @classmethod
-    def validate_env(cls, value: dict[str, str]) -> dict[str, str]:
-        normalized: dict[str, str] = {}
-        for name, secret in value.items():
-            if not _WORKSPACE_ENV_NAME_RE.fullmatch(name):
-                raise ValueError(f"invalid workspace env name: {name}")
-            if not isinstance(secret, str) or not secret.strip():
-                raise ValueError(f"workspace env value cannot be blank: {name}")
-            normalized[name] = secret
+    def normalize_bundle_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if not normalized.isascii() or _IOS_BUNDLE_ID_RE.fullmatch(normalized) is None:
+            raise ValueError("invalid iOS bundle identifier")
         return normalized
 
     @model_validator(mode="after")
-    def validate_target_matches_platform(self) -> "WorkspacePlatformCreateInput":
-        expected_types = {
-            "android": AndroidWorkspaceTarget,
-            "web": WebWorkspaceTarget,
-            "windows": WindowsWorkspaceTarget,
-            "macos": MacOSWorkspaceTarget,
-        }
-        if not isinstance(self.target, expected_types[self.platform]):
-            raise ValueError("workspace target does not match platform")  # noqa: TRY004 - Pydantic validators require ValueError.
+    def validate_identity(self) -> "IOSTarget":
+        if self.bundle_id is None and self.app_path is None:
+            raise ValueError("iOS target requires bundle_id or app_path")
         return self
-
-
-class WorkspaceConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[2]
-    name: str = Field(min_length=1, max_length=128)
-    root_path: Path
-    platform: Literal["android", "web", "windows", "macos"]
-    target: WorkspaceTarget
-    env: dict[str, str] = Field(default_factory=dict)
-
-    @model_validator(mode="before")
-    @classmethod
-    def parse_platform_target(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        platform = data.get("platform")
-        target = data.get("target")
-        target_models = {
-            "android": AndroidWorkspaceTarget,
-            "web": WebWorkspaceTarget,
-            "windows": WindowsWorkspaceTarget,
-            "macos": MacOSWorkspaceTarget,
-        }
-        target_model = target_models.get(platform)
-        if target_model is not None and not isinstance(target, BaseModel):
-            updated = dict(data)
-            updated["target"] = target_model.model_validate(target)
-            return updated
-        return data
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return _normalize_workspace_name(value)
-
-    @field_validator("root_path")
-    @classmethod
-    def validate_root_path(cls, value: Path) -> Path:
-        if not value.expanduser().is_absolute():
-            raise ValueError("root_path must be absolute")
-        return value
-
-    @field_validator("env")
-    @classmethod
-    def validate_env(cls, value: dict[str, str]) -> dict[str, str]:
-        normalized: dict[str, str] = {}
-        for name, secret in value.items():
-            if not _WORKSPACE_ENV_NAME_RE.fullmatch(name):
-                raise ValueError(f"invalid workspace env name: {name}")
-            if not isinstance(secret, str) or not secret.strip():
-                raise ValueError(f"workspace env value cannot be blank: {name}")
-            normalized[name] = secret
-        return normalized
-
-    @model_validator(mode="after")
-    def validate_target_matches_platform(self) -> "WorkspaceConfig":
-        expected_types = {
-            "android": AndroidWorkspaceTarget,
-            "web": WebWorkspaceTarget,
-            "windows": WindowsWorkspaceTarget,
-            "macos": MacOSWorkspaceTarget,
-        }
-        if not isinstance(self.target, expected_types[self.platform]):
-            raise ValueError("workspace target does not match platform")  # noqa: TRY004 - Pydantic validators require ValueError.
-        return self
-
-
-class WorkspaceRegistryEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    root_path: Path
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return _normalize_workspace_name(value)
-
-    @field_validator("root_path")
-    @classmethod
-    def validate_root_path(cls, value: Path) -> Path:
-        expanded = value.expanduser()
-        if not expanded.is_absolute():
-            raise ValueError("workspace root_path must be absolute")
-        if expanded.is_symlink():
-            raise ValueError("workspace root_path must not be a symbolic link")
-        return expanded.resolve()
-
-
-class WorkspacePlatformStatus(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    platform: Literal["android", "web", "windows", "macos"]
-    config_path: Path
-    status: Literal["available", "unavailable"]
-    message: str
-    action: str | None = None
-
-
-class WorkspaceStatus(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    root_path: Path
-    status: Literal["available", "partial", "unavailable"]
-    message: str
-    action: str | None = None
-    platforms: list[WorkspacePlatformStatus] = Field(default_factory=list)
-
-
-class WorkspaceInitResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    status: Literal["initialized", "platform_added", "unchanged", "updated"]
-    name: str = Field(min_length=1, max_length=128)
-    root_path: Path
-    platform: Literal["android", "web", "windows", "macos"]
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return _normalize_workspace_name(value)
-
-    @field_validator("root_path")
-    @classmethod
-    def validate_root_path(cls, value: Path) -> Path:
-        expanded = value.expanduser()
-        if not expanded.is_absolute():
-            raise ValueError("workspace root_path must be absolute")
-        if expanded.is_symlink():
-            raise ValueError("workspace root_path must not be a symbolic link")
-        return expanded.resolve()
 
 
 class CaseSettings(BaseModel):

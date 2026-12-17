@@ -12,18 +12,21 @@ from pathlib import Path
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case")
-    parser.add_argument("--platform", required=True, choices=("web", "android", "windows", "macos"))
+    parser.add_argument("case", type=Path)
+    parser.add_argument("--platform", required=True, choices=("web", "android", "windows", "macos", "ios"))
     parser.add_argument("--artifacts", type=Path, default=Path("ci-evidence"))
     args = parser.parse_args()
+    if args.case.is_dir():
+        parser.error("The evidence helper accepts one Case file. Use fsq case test for a directory suite.")
     args.artifacts.mkdir(parents=True, exist_ok=False)
     command = [sys.executable, "-c", "from fsq_agent.adapters.cli import main; main()", "--output", "json", "--non-interactive"]
-    execution = subprocess.run([*command, "case", "test", "--platform", args.platform, args.case], capture_output=True, text=True, check=False)  # noqa: S603 - explicit executable and arguments, no shell.
+    execution = subprocess.run([*command, "case", "test", "--platform", args.platform, str(args.case)], capture_output=True, text=True, check=False)  # noqa: S603 - explicit executable and arguments, no shell.
     (args.artifacts / "cli-result.json").write_text(execution.stdout, encoding="utf-8")
     print(execution.stdout, end="")
     try:
         record = json.loads(execution.stdout)
-        run_id = record.get("result", {}).get("run_id") or record.get("error", {}).get("details", {}).get("run_id")
+        cases = record.get("result", {}).get("cases", [])
+        run_id = next((case["run_id"] for case in cases if case.get("run_id")), None) or record.get("error", {}).get("details", {}).get("run_id")
     except ValueError:
         run_id = None
     export_errors = []

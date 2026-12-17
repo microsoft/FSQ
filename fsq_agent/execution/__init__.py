@@ -17,7 +17,20 @@ from .lifecycle import (
     run_strict_lifecycle_case,
 )
 from .recording import RecordingResult, RecordingService, publish_recorded_case
-from .runs import RunArtifactIndex, RunLifecycleService, RunMetadata, RunResultSummary, RunRuntime, RunSource, RunStepCounts, allocate_run, load_run_metadata, transition_run, write_run_metadata
+from .runs import (
+    RunArtifactIndex,
+    RunLifecycleService,
+    RunMetadata,
+    RunResultSummary,
+    RunRuntime,
+    RunSource,
+    RunStepCounts,
+    allocate_run,
+    load_run_metadata,
+    sandbox_run_provenance,
+    transition_run,
+    write_run_metadata,
+)
 
 __all__ = [
     "DeterministicExecutionRequest",
@@ -45,6 +58,7 @@ __all__ = [
     "run_fsq_core_case",
     "run_strict_fsq_core_case",
     "run_strict_lifecycle_case",
+    "sandbox_run_provenance",
     "transition_run",
     "write_run_metadata",
 ]

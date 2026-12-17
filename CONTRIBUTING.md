@@ -92,10 +92,9 @@ Use the current public commands when running the CLI from a source checkout:
 $fsq = (Resolve-Path ".\.venv\Scripts\fsq.exe").Path
 & $fsq --help
 & $fsq providers status
-& $fsq init --platform windows --app-path "C:\Path\To\App.exe"
 & $fsq doctor
-& $fsq case create --platform windows --goal "Describe the task"
-& $fsq case test --platform windows "cases\windows\example.fsq.yaml"
+& $fsq case create --platform windows --app 'C:\Path\To\App.exe' --goal 'Verify the application opens' --save smoke/launch
+& $fsq case test 'fsq-tests\windows\smoke\launch.fsq.yaml' --app 'C:\Path\To\App.exe'
 & $fsq runs list --platform windows
 & $fsq ui --no-open-browser
 ```

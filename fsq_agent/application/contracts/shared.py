@@ -7,11 +7,22 @@ from typing import Any
 
 
 class ApplicationErrorCode(StrEnum):
-    WORKSPACE_NOT_INITIALIZED = "workspace.not_initialized"
-    CASE_GOAL_INVALID = "case.goal_invalid"
+    QUICK_TEST_INSUFFICIENT = "quick_test.insufficient"
+    QUICK_TEST_APPLICATION_MISSING = "quick_test.application_missing"
+    QUICK_TEST_APPLICATION_NOT_FOUND = "quick_test.application_not_found"
+    QUICK_TEST_APPLICATION_AMBIGUOUS = "quick_test.application_ambiguous"
+    QUICK_TEST_TARGET_NOT_FOUND = "quick_test.target_not_found"
+    QUICK_TEST_CASE_NAMING_FAILED = "quick_test.case_naming_failed"
+    QUICK_TEST_INVALID_WEB_ADDRESS = "quick_test.invalid_web_address"
+    QUICK_TEST_DISCOVERY_FAILED = "quick_test.discovery_failed"
+    QUICK_TEST_INFERENCE_FAILED = "quick_test.inference_failed"
+    QUICK_TEST_PREREQUISITES = "quick_test.prerequisites"
+    QUICK_TEST_PERSISTENCE_FAILED = "quick_test.persistence_failed"
+    QUICK_TEST_PLATFORM_REQUIRED = "quick_test.platform_required"
+    QUICK_TEST_NO_CASES_MATCHED = "quick_test.no_cases_matched"
     CASE_NOT_FOUND = "case.not_found"
     CASE_INVALID = "case.invalid"
-    CASE_SUGGESTION_FAILED = "case.suggestion_failed"
+    SECRET_NOT_FOUND = "secret.not_found"  # noqa: S105 -- stable error code, not a credential.
     CONFIGURATION_INVALID = "configuration.invalid"
     PROVIDER_UNAVAILABLE = "provider.unavailable"
     ENVIRONMENT_UNAVAILABLE = "environment.unavailable"
@@ -33,7 +44,6 @@ class ApplicationErrorCode(StrEnum):
 
 
 class ApplicationErrorCategory(StrEnum):
-    WORKSPACE_CONFIGURATION = "workspace_configuration"
     REQUEST_VALIDATION = "request_validation"
     CONFIGURATION = "configuration"
     UNAVAILABLE = "unavailable"

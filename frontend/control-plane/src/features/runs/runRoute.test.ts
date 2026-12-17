@@ -2,14 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { parseRunRoute, runHash } from './runRoute';
 
 describe('durable Runs identity', () => {
-  it('round trips explicit workspace and execution identity', () => {
-    const route = { workspace: 'demo workspace', platform: 'web' as const, run: 'run-1', step: 'call/2' };
-    expect(parseRunRoute(runHash(route))).toEqual(route);
+  it('resolves an encoded legacy step address to the same canonical iOS report', () => {
+    const route = parseRunRoute('#runs?workspace=quick-test&platform=ios&run=old-run&step=call%2F2');
+    expect(route).toEqual({ platform: 'ios', run: 'old-run', step: 'call/2' });
+    expect(runHash(route!)).toBe('#runs?platform=ios&run=old-run&step=call%2F2');
   });
-  it('distinguishes ordinary entry and incomplete detail identity', () => {
-    expect(parseRunRoute('')).toBeNull();
+  it('supports a unified list and iOS filtering without a Run ID', () => {
     expect(parseRunRoute('#runs')).toEqual({});
-    expect(parseRunRoute('#runs?run=run-1')).toHaveProperty('error');
-    expect(parseRunRoute('#runs?workspace=a&platform=other')).toHaveProperty('error');
+    expect(parseRunRoute('#runs?platform=ios')).toEqual({ platform: 'ios' });
+  });
+  it.each(['run=run-1', 'step=call', 'platform=other', 'workspace=other&platform=web&run=r', 'workspace=quick-test&workspace=quick-test', 'platform=web&run=%0A', 'platform=web&run=..', 'platform=web&run=bad%2Fname'])('rejects an invalid or ambiguous scope: %s', query => {
+    expect(parseRunRoute('#runs?' + query)).toHaveProperty('error');
   });
 });

@@ -65,3 +65,34 @@ def test_artifact_store_writes_screenshot_bytes_artifact(tmp_path: Path) -> None
     assert ref.kind == "screenshot"
     assert ref.path.parent == Path("artifacts/screenshots")
     assert ref.mime_type == "image/png"
+
+
+def test_artifact_store_bounds_long_step_id_and_name_filenames_while_preserving_uniqueness(tmp_path: Path) -> None:
+    store = ArtifactStore(run_dir=tmp_path)
+    long_prefix = "right-click-favorites-bar-folder-copy-and-paste"
+    long_name = "after-action-" + ("x" * 60)
+
+    ref1 = store.write_bytes(
+        kind="screenshot",
+        step_id=f"{long_prefix}-step-001",
+        phase="finalize",
+        name=long_name,
+        data=b"png-1",
+    )
+    ref2 = store.write_bytes(
+        kind="screenshot",
+        step_id=f"{long_prefix}-step-002",
+        phase="finalize",
+        name=long_name,
+        data=b"png-2",
+    )
+
+    assert (tmp_path / ref1.path).read_bytes() == b"png-1"
+    assert (tmp_path / ref2.path).read_bytes() == b"png-2"
+    assert ref1.step_id == f"{long_prefix}-step-001"
+    assert ref2.step_id == f"{long_prefix}-step-002"
+    assert ref1.artifact_id != ref2.artifact_id
+    assert ref1.capture_occurrence == 1
+    assert ref2.capture_occurrence == 1
+    assert len(ref1.path.name) <= 96
+    assert len(ref2.path.name) <= 96

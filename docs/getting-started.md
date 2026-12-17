@@ -1,53 +1,93 @@
 # Getting Started
 
-This guide takes a new user from installation to a deterministic Web run against public [TodoMVC](https://todomvc.com/examples/react/dist/). FSQ v0.1.0 is alpha software; review [support and stability](support-and-stability.md) before production adoption.
+Describe a goal, let FSQ operate the real app and verify the outcome, then inspect the evidence. **Coding Agent** and **FSQ UI** are equal starting points. FSQ is alpha software; read [support and stability](support-and-stability.md).
 
 ## Prerequisites
 
-- Python 3.11 or newer.
-- A supported installed Chromium-family browser. The examples use stable Chrome.
-- An empty directory you can use as a local FSQ Workspace.
+- Python 3.11+ and [prerequisites for the chosen platform and target](platform-prerequisites.md).
+- A supported configured Provider (OpenAI, DeepSeek, Google Gemini, Kimi, GitHub Copilot, or Azure OpenAI) and explicitly selected model.
+- For Coding Agent setup, an exact project root in which to install the Skill.
 
-AI exploration and suggestion analysis also require OpenAI, DeepSeek, Google Gemini, Kimi, GitHub Copilot, or Azure OpenAI. Deterministic Case replay does not require a planning LLM unless the authored Case contains an AI assertion.
+No project registration or platform initialization is needed. Optional project `fsq.yaml` supplies non-secret target defaults. Runs are stored under `~/.fsq/quick-test/`; replay is always a separate action.
 
-## Install
+## Coding Agent
+
+Open your project in the Coding Agent and use this one-time setup:
+
+> The official FSQ project is https://github.com/FSQ-lab/FSQ. Establish the exact opened project root. Batch and disclose read-only Python, fsq, and Skill-presence checks with their working directories, commands, purpose, and effects. Request one approval covering only installation or upgrade of fsq-agent and one fsq init --agent skill in this project; show exact commands and Python-environment and project-file effects first. Perform only approved operations, verify fsq, and report the installed Skill path. This setup does not initialize a Workspace, configure a Provider, or run a test. Ask me to reload or start a new Coding Agent session, then stop.
+
+Reload or start a new session so the client discovers `.agents/skills/fsq/`. After upgrading the package, rerun `fsq init --agent skill` and reload to update the copied Skill.
+
+Then ask: “Use `fsq case create` through the installed Skill to verify the goal below with Web and my selected browser. Do not publish a Case for this trial. Ask only for decisions you cannot establish.” Include the full goal below.
+
+The Skill batches read-only discovery, uses `fsq doctor` for host checks, and preserves exact device/browser/app choices. Your request authorizes one matching run; OS and Sandbox approvals remain independent.
+
+If Provider setup is needed, open `fsq ui` yourself and enter credentials privately in **Settings**, selecting a model, or use private interactive Provider configuration. Never put keys, tokens, or secrets in chat, visible command arguments, goals, or Cases. After you report completion, the Skill checks safe status and refreshes context for the same target. Readiness is not a connection test or successful execution.
+
+The Skill submits one `case create` with `save_case: false` for verification-only, consumes actual JSONL progress and one terminal record, and retains the same process for cancellation. It does not retry missing or uncertain outcomes. It reports FSQ's whole-goal conclusion and separately maps your individual conditions to evidence as supported, unmet, or unknown.
+
+## FSQ UI
 
 ```bash
-python -m pip install fsq-agent
-fsq --help
+uv tool install fsq-agent
+fsq ui
 ```
 
-The package includes all supported platform Python dependencies. FSQ does not install browsers, applications, ADB, devices, Appium services, or other host prerequisites.
+Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`). Alternative: `python -m pip install --upgrade fsq-agent`.
 
-## Initialize an empty Workspace
+1. `fsq ui` opens **Create / Run** directly.
+2. Configure a Provider and explicitly select a model in **Settings**.
+3. Return to **Create / Run**, select Web and a browser, paste the goal below, and start the test. An explicit search goal does not need a known starting URL.
+4. Choose **Open report** to inspect the result and evidence, or **New test** to return to the composer. Preparation failures stop without automatically resubmitting.
 
-```bash
-mkdir fsq-web-demo
-cd fsq-web-demo
-fsq init --platform web --browser-channel chrome
-fsq doctor
+## Complete first test
+
+Web is an accessible starting option; the [current video](https://youtu.be/f1sobvVHNg0) shows Android. Setup and execution differ, and search results and outcomes can vary.
+
+```text
+Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.
 ```
 
-An empty current directory becomes the Workspace root. When the current directory is non-empty, `init` preserves it and creates an absent `<current-directory>/<workspace-name>` child instead. Other Workspace commands must run from the exact registered root; they do not search parent directories.
+## Review results before choosing advanced workflows
 
-## Run the public deterministic example
+Inspect actual status, captured evidence, Run ID, and report links. Preparation failure may have no Run; missing evidence remains unknown.
 
-Download the current [`examples/web/example-domain.fsq.yaml`](../examples/web/example-domain.fsq.yaml) into `cases/web/` in the Workspace, then run:
+For a reusable Case, request `fsq case create` with publication enabled, or use **Save Case** on a passing browser Run with a valid recording. The browser save does not run the test again. **Cases** lists the current project's `fsq-tests/` and can replay selected Cases serially. **Runs** shows persisted reports across platforms, including prior Quick Test history.
+
+Review the exact returned Case unchanged before separately authorizing `fsq case test`. The Skill validates with `fsq case format --check` and discloses the Case, target and repeated effects. Explore success does not prove replay success.
+
+## Provider-free Web troubleshooting fallback
+
+This bundled Strict Case is an explicit troubleshooting fallback, not the
+primary experience or a prerequisite for your Goal. Ask the installed Skill to
+use `assets/getting-started.web.fsq.yaml` only when you intentionally want to
+check a configured Web target without a Provider. It verifies Doctor and
+canonical formatting first, obtains explicit execution confirmation, executes
+at most once, and uses only the exact returned Run ID. It does not configure a
+Provider, use suggestions, retry, or start Control Plane.
+
+## Advanced/historical TodoMVC example
+
+The existing
+[`examples/web/example-domain.fsq.yaml`](../examples/web/example-domain.fsq.yaml)
+is the recorded TodoMVC example despite its historical filename. It is not the
+recommended first run. To use it after setup:
 
 ```bash
 mkdir -p cases/web
 curl --fail --location --output cases/web/example-domain.fsq.yaml \
-  https://raw.githubusercontent.com/microsoft/FSQ/main/examples/web/example-domain.fsq.yaml
+  https://raw.githubusercontent.com/FSQ-lab/FSQ/main/examples/web/example-domain.fsq.yaml
 fsq case test --platform web cases/web/example-domain.fsq.yaml
 fsq runs list --platform web
 ```
 
-The Case starts the configured browser, opens TodoMVC, adds two tasks, completes the first task, filters to active tasks, verifies the expected visible state, and closes the browser. Evidence is stored below `.fsq/runs/web/<run-id>/`.
+The Case launches the selected browser, adds two TodoMVC tasks, completes one, verifies the active-task filter, and closes the browser. Evidence is stored below `~/.fsq/quick-test/.fsq/runs/web/<run-id>/`.
 
 ## Configure AI exploration
 
 ```bash
-fsq providers configure github_copilot
+fsq providers configure github_copilot        # browser Device Flow
+fsq providers configure github_copilot --gh   # reuse local `gh auth login` credentials
 fsq providers status
 ```
 
@@ -58,7 +98,7 @@ For browser configuration, run `fsq ui` and open **Settings**:
 1. Choose **Add configuration** or **Change provider**, then **OpenAI**, **DeepSeek**, **Google Gemini**, or **Kimi**.
 2. For Kimi, explicitly choose **China** or **Global**. Enter an API key and select **Load models**. Select one offered model, then **Save changes**.
 3. Select **Test connection** to send a minimal request using the saved configuration.
-4. Return to **Home** to see the Provider summary, then open **Test Runner**, choose a Workspace/platform/target, and start an Explore task explicitly.
+4. Return to **Create / Run**, choose a platform/target and start explicitly.
 
 OpenAI always uses `https://api.openai.com/v1/` and the Responses API. Its picker offers general-purpose GPT major version 5 or later, excluding mini, nano, Codex, embedding, audio, realtime, image, search, transcription, and TTS variants. An empty list cannot be saved. Changing the key invalidates the list and selection; reload before saving. Azure instead requires a resource endpoint, **deployment name** (not necessarily an OpenAI model id), and API key.
 
@@ -79,14 +119,18 @@ If the save response is lost, the page reports an unknown outcome and re-reads c
 ## Explore and inspect
 
 ```bash
-fsq case create --platform web --goal "Open https://example.com and verify the Example Domain heading is visible."
-fsq runs list
-fsq runs show RUN_ID
-fsq runs logs RUN_ID
-fsq runs show RUN_ID --open
+fsq --output jsonl --non-interactive case create --platform web --target-id chrome --url https://example.com/ --goal "Verify the Example Domain heading is visible."
+fsq case format "<exact-returned-case-path>" --check --json
+# Only after separate explicit confirmation:
+fsq --output json --non-interactive case test --platform web "<exact-returned-case-path>"
+fsq --output json --non-interactive runs show "<exact-returned-run-id>" --platform web
+fsq --output json --non-interactive runs logs "<exact-returned-run-id>" --platform web --limit 50
 ```
 
-The final command creates an offline report from persisted Run facts. It does not operate the target UI or invoke a Provider.
+Use only the Case path and persistent Run ID returned by the submitted
+operation; do not construct either value or infer the latest Run. The static
+check is read-only, and the unchanged Case is replayed only after the separate
+confirmation described above.
 
 ## Analyze a deterministic run
 
@@ -103,6 +147,14 @@ fsq ui
 ```
 
 The installed frontend is served locally on `127.0.0.1:8879` by default.
+
+**Create / Run** starts exploration after target and runtime checks. Choose the platform and device/browser as applicable, and describe the app or search subject, actions and expected result. The browser accepts the Web starting address in the goal; the CLI accepts an exact address separately via `--url`.
+
+Address-free Web searches reuse the existing blank-page browser startup and Agent navigation. FSQ does not add a search-engine setting or assume the website found by a previous test. The Agent follows your goal to search and inspect pages; supplied malformed or unsupported navigation addresses are rejected rather than turned into searches. Before an address-free search can be reported as successful, it must have actual browser activity and usable HTTP(S) page observations. A model-only answer or blank-browser startup is insufficient. Page/link evidence still needs to support the requested result, including any claim that a discovered URL is official.
+
+Each Run freezes the resolved target; an unavailable or ambiguous target is not substituted. No Workspace is created. If preparation fails, correct the goal or environment and submit again explicitly.
+
+**Save Case** promotes a validated passing recording under `fsq-tests/`; **Replay Case** runs the unchanged Case when selected. **Cases** supports single and batch replay. **Runs** opens persisted detail, step evidence and exports without choosing a Workspace. **Settings** manages the one active Provider. Leaving or refreshing the page does not cancel an active server task; returning can reattach, but service restart cannot resume the task.
 
 ## Next steps
 
