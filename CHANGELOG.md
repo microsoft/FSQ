@@ -4,6 +4,11 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-17
+
+- Support cross-process external auth popups (`ExternalPopupSettings` with `system_auth` and `file_dialog` presets), Z-ordered bounded union-canvas screenshot compositing, pywinauto metacharacter escaping, XAML bounds-settle stabilization, runtime secrets CLI/WSB passthrough (`fsq secrets set/list/delete`, `--secret-env`, single-use `_runtime_secrets.json`), and WSB guest WebView2 EdgeUpdate registry alignment (#186).
+- Raise Windows `WINDOW_READY_TIMEOUT_SECONDS` from `30.0s` to `90.0s`, add bounded `FSQ_WINDOWS_LAUNCH_TIMEOUT_SECONDS` (`1.0..300.0s`) override, and append best-effort process/window diagnostics to launch-window `TimeoutError` messages (#185).
+
 ## [0.5.3] - 2026-12-14
 
 - Support hidden-owner companion widgets (such as Edge Desktop Search Bar), desktop-scope `pressKey` (`scope="desktop"`), and post-close companion window rebinding in the Windows driver (#183).
@@ -282,7 +287,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/FSQ-lab/FSQ/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/FSQ-lab/FSQ/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/FSQ-lab/FSQ/compare/v0.5.0...v0.5.1
