@@ -516,3 +516,62 @@ def test_providers_configure_emits_osc_done_and_error_across_auth_outcomes(monke
     gh_abort = runner.invoke(cli_main.main, ["providers", "configure", "github_copilot"])
     assert gh_abort.exit_code != 0
     assert emitted == [("blocked", "auth"), ("error", None)]
+
+
+def test_rich_timeline_progress_keeps_replay_micro_phases_transient() -> None:
+    stream = _FakeTTYStream(tty=True)
+    timeline = RichTimelineProgress(stream=stream, enable_osc=True)
+
+    timeline.start()
+    timeline({"phase": "suite_preparing", "message": "Starting Quick Test replay suite (1 case) on web..."})
+    timeline({"phase": "suite_case_started", "case_index": 1, "total": 1, "case_id": "login", "message": "[1/1] Replaying login..."})
+    timeline({"phase": "preparing", "message": "Preparing Quick Test Case replay..."})
+    timeline({"phase": "running", "run_id": "run-1", "case_id": "login", "platform": "web"})
+
+    for step_idx in range(1, 5):
+        for micro_phase in ("prepare", "invoke", "settle", "finalize"):
+            timeline(
+                {
+                    "event_type": "phase_start",
+                    "run_id": "run-1",
+                    "step_id": f"step-{step_idx}",
+                    "phase": micro_phase,
+                    "suite_id": "suite-1",
+                    "case_index": 1,
+                    "total": 1,
+                    "case_id": "login",
+                    "payload": {},
+                }
+            )
+            assert timeline._spinner.text.plain == micro_phase
+            timeline(
+                {
+                    "event_type": "phase_finish",
+                    "run_id": "run-1",
+                    "step_id": f"step-{step_idx}",
+                    "phase": micro_phase,
+                    "payload": {"status": "passed"},
+                }
+            )
+
+    # A micro-phase with identical message text is also treated as bare/transient.
+    timeline({"phase": "prepare", "message": "prepare"})
+    assert timeline._spinner.text.plain == "prepare"
+
+    # A micro-phase with a distinct detail message still prints a permanent line.
+    timeline({"phase": "prepare", "message": "Preparing custom hook"})
+
+    timeline({"phase": "finalizing", "run_id": "run-1", "status": "success", "message": "Finalizing Quick Test replay result..."})
+    timeline({"phase": "suite_case_completed", "case_index": 1, "total": 1, "case_id": "login", "status": "success", "message": "[1/1] login: success"})
+    timeline({"phase": "suite_finalizing", "message": "Writing suite reports..."})
+    timeline.finish(ok=True)
+
+    plain = _ANSI_OR_OSC_RE.sub("", stream.getvalue())
+    for micro_phase in ("invoke", "settle", "finalize"):
+        assert f"◆ {micro_phase}" not in plain
+    assert plain.count("◆ prepare") == 1
+    assert "Preparing custom hook" in plain
+    for major_phase in ("suite_preparing", "preparing", "running", "finalizing", "suite_finalizing"):
+        assert f"◆ {major_phase}" in plain
+    assert "Case 1/1" in plain
+    assert "[1/1] login: success" in plain

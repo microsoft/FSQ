@@ -26,6 +26,10 @@ _WARNING = "#e0af68"
 _ERROR = "#f7768e"
 _MUTED = "#6c7086"
 
+# Internal per-step strict-replay micro-phases that only update the transient spinner
+# unless accompanied by a distinct message/detail.
+_TRANSIENT_MICRO_PHASES = frozenset({"prepare", "invoke", "settle", "finalize"})
+
 
 def _format_duration(duration_ms: int | None) -> str | None:
     if duration_ms is None or duration_ms < 0:
@@ -130,6 +134,9 @@ class RichTimelineProgress:
         if summary is None:
             return
         if summary.kind == "phase":
+            if summary.phase in _TRANSIENT_MICRO_PHASES and (not summary.detail or summary.detail.casefold() == summary.phase.casefold()):
+                self._update_spinner(summary.phase)
+                return
             key = (summary.phase, summary.detail)
             if key == self._last_phase_line:
                 return
