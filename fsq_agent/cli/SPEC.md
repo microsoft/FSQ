@@ -184,6 +184,17 @@ Interruption requests cooperative cancellation and finalization for the same Run
 - On CLI entry, standard streams (`sys.stdout`, `sys.stderr`) are reconfigured to UTF-8 with `errors="replace"` when the stream supports `reconfigure`. If a stream still rejects non-ASCII characters with `UnicodeEncodeError` (for example, a non-reconfigurable cp936/cp1252 pipe or wrapper), JSON/JSONL output falls back to ASCII-escaped JSON (`ensure_ascii=True`) and Human text replaces unencodable characters rather than raising an unhandled error or aborting an active Run mid-execution.
 - Exit categories are `0` success, `1` test/case failure, `2` usage or validation error, `3` configuration error, `4` Provider/environment unavailable, `5` internal/infrastructure error, and `130` interruption.
 
+### Interactive TTY Timeline And Terminal Status
+
+- During `case create`, `case test`, `quick-test run`, and `quick-test replay` in `human` mode when `sys.stdout` is an interactive TTY, CLI renders live execution progress with a borderless Rich timeline that shares event summarization with `_formatting.py`:
+  - Phase transitions (`preparing`, `running`, `finalizing`) and suite Case boundaries update a transient live spinner and emit compact timeline markers.
+  - Tool and capability lifecycle events (`tool_call_started`, `tool_call_completed`, `tool_call_failed`, and serialized `RunEvent` payloads) render compact action lines with summarized arguments and indented outcome lines with status symbols, duration, and safe result or artifact summaries without exposing secrets or raw verbose payloads.
+  - Styling is strictly additive: status symbols and text always convey the same meaning without relying on color, and stream encoding failures fall back safely without raising `UnicodeEncodeError` or aborting an active Run.
+- When `output == "human"` and `sys.stdout` is not a TTY (for example pipes, redirects, or CI logs), CLI emits plain line-oriented progress text without ANSI styling, live spinner control sequences, or OSC sequences.
+- `--output json` and `--output jsonl` never emit Rich styling, spinner output, or OSC sequences.
+- In `human` mode on an interactive TTY only, CLI emits OSC 7501 status notifications (`\x1b]7501;state=<status>\x07`, with optional `:kind=<kind>` for `blocked`) for execution lifecycle transitions (`working` on execution start, `done` on passing completion, `error` on non-passing/error/interrupted completion, and `blocked:kind=auth` when awaiting interactive human authentication). Non-TTY streams and machine modes never emit OSC 7501, and stream write errors are silently suppressed.
+- `rich` is a pinned CLI presentation dependency used only inside `fsq_agent/adapters/cli/`; lower modules must not import `rich` or CLI rendering modules.
+
 `doctor [--platform PLATFORM] [--sandbox BACKEND]` checks an explicitly selected platform, Windows for `--sandbox wsb`, or host-applicable platforms in Android, Web, Windows, macOS, iOS order. `--sandbox wsb` with a non-Windows platform exits `2`. Sandbox prerequisite labels cover CLI, service, slot, and runtime; `sandbox status` assesses an existing managed instance. Diagnostics use no Workspace identity or saved application target.
 
 Doctor is read-only: it does not install, mutate configuration, authenticate interactively, send model inference, launch applications/browsers, or create external sessions. Provider readiness may perform only its supported non-interactive cached-token refresh. Human color never carries unique information, and all output obeys the global secret and safe-error contract.
@@ -236,6 +247,8 @@ Human GitHub Copilot initial-configuration errors display the Application-valida
 Gemini command verification covers explicit and interactive model selection, complete-discovery failure, non-interactive option requirements, safe Human/JSON/JSONL results and exits, status without inference, and bidirectional shared configuration with Control Plane. CLI does not own pagination, eligibility, Google SDK calls, or credential persistence.
 
 Verification covers flags and `--spec`, optional project defaults, passing Case publication and conflict, immutable strict sources, stable suite/report and JSONL operation identity, unsupported platform/`init` options, disposable/managed/unmanaged sandbox branches, copied Skill installation/update and parser-valid guidance, and `runs` from an arbitrary directory with historical data. Controlled execution does not establish live platform/model compatibility.
+
+TTY presentation verification covers interactive TTY Rich timeline rendering (phase transitions, paired tool start/complete/fail events, safe non-UTF-8 fallback, and no-color-only semantics), plain non-TTY human output without ANSI/OSC codes, unchanged JSON/JSONL stdout envelopes, and TTY-gated OSC 7501 lifecycle emission.
 
 ## Current Invariants
 

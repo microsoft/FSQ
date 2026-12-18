@@ -4,7 +4,8 @@
 import json
 import logging
 import re
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from fsq_agent.models import RunEvent, TaskResult
 
@@ -12,6 +13,231 @@ logger = logging.getLogger("fsq_agent.adapters.cli._formatting")
 
 _GENERIC_REASONING_SUMMARY = "The model produced a reasoning summary."
 _TOOL_CALLS: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
+TimelineEventKind = Literal["phase", "case", "tool_start", "tool_ok", "tool_fail", "note", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineEventSummary:
+    """Normalized event summary shared between concise logging and TTY Rich timeline rendering."""
+
+    kind: TimelineEventKind
+    phase: str = ""
+    title: str = ""
+    detail: str | None = None
+    tool_name: str | None = None
+    args: str | None = None
+    duration_ms: int | None = None
+    case_id: str | None = None
+    case_index: int | None = None
+    total_cases: int | None = None
+
+
+def summarize_progress_event(
+    event: dict[str, object],
+    *,
+    tool_calls: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+) -> TimelineEventSummary | None:
+    """Summarize a transport-neutral progress event dict for CLI timeline presentation."""
+    if not isinstance(event, dict):
+        return None
+
+    event_type = event.get("type")
+    if isinstance(event_type, str) and event_type:
+        return _summarize_run_event_dict(event, event_type, tool_calls=tool_calls)
+
+    phase = str(event.get("phase") or "").strip()
+    message = str(event.get("message") or "").strip()
+    title = str(event.get("title") or "").strip()
+    case_id = str(event["case_id"]).strip() if isinstance(event.get("case_id"), str) and event.get("case_id") else None
+    case_index = event["case_index"] if isinstance(event.get("case_index"), int) and not isinstance(event.get("case_index"), bool) else None
+    raw_total = event.get("total_cases")
+    if not isinstance(raw_total, int) or isinstance(raw_total, bool):
+        raw_total = event.get("total")
+    total_cases = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else None
+    duration_raw = event.get("duration_ms")
+    duration_ms = duration_raw if isinstance(duration_raw, int) and not isinstance(duration_raw, bool) else None
+
+    if case_id is not None and phase in {"suite_case_started", "case_started"}:
+        return TimelineEventSummary(
+            kind="case",
+            phase=phase,
+            title=case_id,
+            detail=message or title or None,
+            case_id=case_id,
+            case_index=case_index,
+            total_cases=total_cases,
+        )
+    if phase in {"suite_case_completed", "case_completed"}:
+        status = str(event.get("status") or "").strip()
+        return TimelineEventSummary(
+            kind="note",
+            phase=phase,
+            title=status or "completed",
+            detail=message or title or case_id or None,
+            duration_ms=duration_ms,
+            case_id=case_id,
+            case_index=case_index,
+            total_cases=total_cases,
+        )
+    if phase:
+        return TimelineEventSummary(
+            kind="phase",
+            phase=phase,
+            title=phase,
+            detail=message or title or None,
+            duration_ms=duration_ms,
+            case_id=case_id,
+            case_index=case_index,
+            total_cases=total_cases,
+        )
+    text = message or title
+    if text:
+        return TimelineEventSummary(kind="note", title=text, case_id=case_id, case_index=case_index, total_cases=total_cases)
+    return None
+
+
+def _summarize_run_event_dict(
+    raw: dict[str, object],
+    event_type: str,
+    *,
+    tool_calls: dict[tuple[str, str, str], dict[str, Any]] | None,
+) -> TimelineEventSummary | None:
+    run_id = str(raw.get("run_id") or "")
+    task_id = str(raw.get("task_id") or "")
+    title = str(raw.get("title") or "")
+    message = str(raw.get("message") or "")
+    payload_raw = raw.get("payload")
+    payload: dict[str, Any] = payload_raw if isinstance(payload_raw, dict) else {}
+    tool_call_id = str(raw["tool_call_id"]) if isinstance(raw.get("tool_call_id"), str) and raw.get("tool_call_id") else None
+    tool_name_raw = raw.get("tool_name")
+    tool_name = str(tool_name_raw) if isinstance(tool_name_raw, str) and tool_name_raw else None
+    tool_arguments = raw.get("tool_arguments")
+    tool_output_preview = str(raw["tool_output_preview"]) if isinstance(raw.get("tool_output_preview"), str) else None
+    duration_raw = raw.get("duration_ms")
+    duration_ms = duration_raw if isinstance(duration_raw, int) and not isinstance(duration_raw, bool) else None
+    if duration_ms is None:
+        payload_duration = payload.get("duration_ms")
+        if isinstance(payload_duration, int) and not isinstance(payload_duration, bool):
+            duration_ms = payload_duration
+
+    phase = _phase_from_fields(task_id=task_id, title=title, message=message, payload=payload)
+    store = tool_calls if tool_calls is not None else {}
+
+    if event_type == "run_started":
+        for key in [k for k in store if k[0] == run_id]:
+            store.pop(key, None)
+        return TimelineEventSummary(kind="phase", phase=phase, title=title or "Run started", detail=_compact(message, limit=240) if message else None)
+
+    if event_type == "tool_call_started":
+        resolved_name = tool_name or (str(payload.get("tool_name")) if payload.get("tool_name") else "unknown")
+        if tool_call_id:
+            store[(run_id, task_id, tool_call_id)] = {"tool_name": resolved_name, "tool_arguments": tool_arguments}
+        return TimelineEventSummary(
+            kind="tool_start",
+            phase=phase,
+            tool_name=resolved_name,
+            args=_compact_tool_arguments(tool_arguments),
+        )
+
+    if event_type in {"tool_call_completed", "tool_call_failed"}:
+        remembered = store.pop((run_id, task_id, tool_call_id), {}) if tool_call_id else {}
+        resolved_name = tool_name or (str(payload.get("tool_name")) if payload.get("tool_name") else None) or remembered.get("tool_name") or "unknown"
+        status = _tool_status_from_fields(event_type=event_type, payload=payload)
+        failed = event_type == "tool_call_failed" or status == "failed"
+        detail_parts: list[str] = []
+        failure_category = payload.get("failure_category")
+        if failure_category:
+            detail_parts.append(str(_compact(failure_category, limit=120)))
+        error_message = payload.get("error_message") or (message if event_type == "tool_call_failed" else None)
+        if error_message:
+            detail_parts.append(_compact(error_message, limit=240))
+        result_summary = _tool_result_summary_from_fields(tool_output_preview=tool_output_preview, payload=payload)
+        artifacts = _artifact_summary(payload)
+        output_hint = _output_hint(payload)
+        if result_summary:
+            detail_parts.append(result_summary)
+        if artifacts:
+            detail_parts.append(f"artifacts={artifacts}")
+        elif output_hint:
+            detail_parts.append(output_hint)
+        elif not result_summary and tool_output_preview and not error_message and len(tool_output_preview) <= 240:
+            preview_lower = tool_output_preview.lstrip().lower()
+            if not preview_lower.startswith(("<", "{", "[")):
+                detail_parts.append(_compact(tool_output_preview, limit=200))
+        return TimelineEventSummary(
+            kind="tool_fail" if failed else "tool_ok",
+            phase=phase,
+            tool_name=str(resolved_name),
+            detail=" · ".join(part for part in detail_parts if part) or None,
+            duration_ms=duration_ms,
+        )
+
+    if event_type == "reasoning_summary":
+        if not message or message == _GENERIC_REASONING_SUMMARY:
+            return None
+        return TimelineEventSummary(kind="note", phase=phase, title="reason", detail=_compact(message, limit=240))
+
+    if event_type == "planning_update" and title == "Agent message":
+        return TimelineEventSummary(kind="note", phase=phase, title="agent", detail=_agent_message_summary(message))
+
+    if event_type == "run_failed":
+        return TimelineEventSummary(kind="error", phase=phase, title=title or "Run failed", detail=_compact(message, limit=240) if message else None, duration_ms=duration_ms)
+
+    text = _compact(message, limit=240) if message else None
+    if not title and not text:
+        return None
+    return TimelineEventSummary(kind="note", phase=phase, title=title, detail=text, duration_ms=duration_ms)
+
+
+def _phase_from_fields(*, task_id: str, title: str, message: str, payload: dict[str, Any]) -> str:
+    text = f"{title} {message}".lower()
+    if task_id == "pre-plan" or "pre-plan" in text:
+        return "PRE-PLAN"
+    if payload.get("report_path") or "report" in text:
+        return "REPORT"
+    if "verification" in text or payload.get("tool_name") == "agent_runtime.verifier":
+        return "VERIFICATION"
+    if any(marker in text for marker in ("runtime startup", "provider setup", "harness setup", "tool setup", "agent runtime ready")):
+        return "STARTUP"
+    if "clean" in text or "teardown" in text or "shutdown" in text:
+        return "CLEANUP"
+    return "EXECUTION"
+
+
+def _tool_status_from_fields(*, event_type: str, payload: dict[str, Any]) -> str:
+    status = payload.get("status")
+    if isinstance(status, str) and status:
+        lowered = status.lower()
+        if lowered in {"failed", "error", "timeout", "cancelled"}:
+            return "failed"
+        if lowered in {"ok", "success", "passed", "completed"}:
+            return "ok"
+        return lowered
+    if event_type == "tool_call_started":
+        return "started"
+    if event_type == "tool_call_failed":
+        return "failed"
+    return "ok"
+
+
+def _tool_result_summary_from_fields(*, tool_output_preview: str | None, payload: dict[str, Any]) -> str | None:
+    knowledge_summary = _knowledge_page_summary(tool_output_preview or "")
+    if knowledge_summary:
+        return knowledge_summary
+    if tool_output_preview:
+        parsed = _json_object(tool_output_preview)
+        if parsed is not None:
+            for key in ("summary", "message", "verdict", "outcome", "status"):
+                summary = _output_value_summary(parsed.get(key))
+                if summary:
+                    return summary
+    for key in ("summary", "verdict", "outcome"):
+        summary = _output_value_summary(payload.get(key))
+        if summary:
+            return summary
+    return None
 
 
 def log_result(result: TaskResult) -> None:
