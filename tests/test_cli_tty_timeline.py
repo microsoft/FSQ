@@ -425,6 +425,7 @@ def test_case_create_tty_emits_working_and_done_osc(monkeypatch: pytest.MonkeyPa
             sandbox=None,
             save_case="false",
             spec_source=None,
+            secret_envs=(),
         )
 
     raw = tty_out.getvalue()
