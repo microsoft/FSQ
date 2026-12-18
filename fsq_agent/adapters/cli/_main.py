@@ -536,6 +536,14 @@ def quick_test_run(
                 ),
                 event_callback=progress,
             )
+            if request.save_case not in (None, False):
+                outcome = _apply_host_sandbox_save_promotion(
+                    outcome=outcome,
+                    platform=resolved_platform,
+                    goal=resolved_goal,
+                    save_case=request.save_case,
+                    project_root=project_root,
+                )
         except (KeyboardInterrupt, asyncio.CancelledError):
             progress.finish(ok=False)
             _application_error(
@@ -550,14 +558,6 @@ def quick_test_run(
         except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
             progress.finish(ok=False)
             _application_error(context, normalize_application_error(error))
-        if request.save_case not in (None, False):
-            outcome = _apply_host_sandbox_save_promotion(
-                outcome=outcome,
-                platform=resolved_platform,
-                goal=resolved_goal,
-                save_case=request.save_case,
-                project_root=project_root,
-            )
         progress.finish(ok=outcome.exit_code == 0)
         _emit_sandbox_outcome(context, outcome)
         return
@@ -1010,116 +1010,124 @@ def providers_configure(
         raise click.UsageError("--credential applies only to azure_openai")
     if use_credential and api_key is not None:
         raise click.UsageError("--credential cannot be combined with --api-key")
-    if name == "github_copilot":
-        if base_url is not None or api_key is not None or region is not None:
-            raise click.UsageError("--base-url, --api-key, and --region do not apply to github_copilot")
-        if use_gh:
-            if model is not None and not model.strip():
-                raise click.UsageError("--model must not be empty")
-            result = configure_github_copilot_from_gh(model=model)
-        else:
-            if machine or context.obj["non_interactive"]:
-                raise click.UsageError("GitHub Copilot Device Flow configuration requires Human interactive mode (or pass --gh to reuse GitHub CLI credentials)")
-            device = request_github_device_code()
-            click.echo(f"Open: {device.verification_uri}")
-            click.echo(f"Code: {device.user_code}")
-            if _valid_native_timing(device.native_expires_at):
-                try:
-                    expires_at = datetime.fromtimestamp(device.native_expires_at, UTC)
-                except (OverflowError, OSError, ValueError):
-                    pass
-                else:
-                    click.echo(f"Expires at: {expires_at.isoformat()} UTC")
-            if _valid_native_timing(device.native_poll_interval_seconds):
-                click.echo(f"Polling interval: {device.native_poll_interval_seconds} seconds")
+    with _InteractiveAuthOscGuard(enabled=not machine) as auth_osc:
+        if name == "github_copilot":
+            if base_url is not None or api_key is not None or region is not None:
+                raise click.UsageError("--base-url, --api-key, and --region do not apply to github_copilot")
+            if use_gh:
+                if model is not None and not model.strip():
+                    raise click.UsageError("--model must not be empty")
+                result = configure_github_copilot_from_gh(model=model)
+            else:
+                if machine or context.obj["non_interactive"]:
+                    raise click.UsageError("GitHub Copilot Device Flow configuration requires Human interactive mode (or pass --gh to reuse GitHub CLI credentials)")
+                device = request_github_device_code()
+                click.echo(f"Open: {device.verification_uri}")
+                click.echo(f"Code: {device.user_code}")
+                if _valid_native_timing(device.native_expires_at):
+                    try:
+                        expires_at = datetime.fromtimestamp(device.native_expires_at, UTC)
+                    except (OverflowError, OSError, ValueError):
+                        pass
+                    else:
+                        click.echo(f"Expires at: {expires_at.isoformat()} UTC")
+                if _valid_native_timing(device.native_poll_interval_seconds):
+                    click.echo(f"Polling interval: {device.native_poll_interval_seconds} seconds")
 
-            def select_model(models):
+                def select_model(models):
+                    if not models:
+                        raise click.UsageError("GitHub Copilot returned no eligible models")
+                    if len(models) == 1:
+                        return models[0].id
+                    choices = {str(index): item.id for index, item in enumerate(models, start=1)}
+                    for index, item in enumerate(models, start=1):
+                        click.echo(f"{index}. {item.name} ({item.id})")
+                    return choices[click.prompt("Select model", type=click.Choice(list(choices)))]
+
+                auth_osc.blocked_auth()
+                result = complete_github_configuration(device, model=model, select_model=select_model, cancel_requested=lambda: False)
+        elif name == "kimi":
+            if base_url is not None:
+                raise click.UsageError("--base-url applies only to azure_openai; Kimi uses fixed official regional endpoints")
+            if (machine or context.obj["non_interactive"]) and (not region or not model or not api_key):
+                raise click.UsageError("--region, --model, and --api-key are required")
+            if not region:
+                region = click.prompt("Kimi region", type=click.Choice(["cn", "global"]))
+            if not api_key:
+                auth_osc.blocked_auth()
+                api_key = click.prompt("Kimi API key", hide_input=True)
+                auth_osc.working()
+            if not model:
+                models = list_kimi_models(region=region, api_key=api_key)
                 if not models:
-                    raise click.UsageError("GitHub Copilot returned no eligible models")
-                if len(models) == 1:
-                    return models[0].id
+                    raise ApplicationError(
+                        code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                        category=ApplicationErrorCategory.UNAVAILABLE,
+                        message="No eligible Kimi models are available.",
+                        action="Check model access for the selected region or use another Provider.",
+                    )
                 choices = {str(index): item.id for index, item in enumerate(models, start=1)}
                 for index, item in enumerate(models, start=1):
-                    click.echo(f"{index}. {item.name} ({item.id})")
-                return choices[click.prompt("Select model", type=click.Choice(list(choices)))]
-
-            result = complete_github_configuration(device, model=model, select_model=select_model, cancel_requested=lambda: False)
-    elif name == "kimi":
-        if base_url is not None:
-            raise click.UsageError("--base-url applies only to azure_openai; Kimi uses fixed official regional endpoints")
-        if (machine or context.obj["non_interactive"]) and (not region or not model or not api_key):
-            raise click.UsageError("--region, --model, and --api-key are required")
-        if not region:
-            region = click.prompt("Kimi region", type=click.Choice(["cn", "global"]))
-        if not api_key:
-            api_key = click.prompt("Kimi API key", hide_input=True)
-        if not model:
-            models = list_kimi_models(region=region, api_key=api_key)
-            if not models:
-                raise ApplicationError(
-                    code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
-                    category=ApplicationErrorCategory.UNAVAILABLE,
-                    message="No eligible Kimi models are available.",
-                    action="Check model access for the selected region or use another Provider.",
-                )
-            choices = {str(index): item.id for index, item in enumerate(models, start=1)}
-            for index, item in enumerate(models, start=1):
-                click.echo(f"{index}. {item.name}")
-            model = choices[click.prompt("Select model", type=click.Choice(list(choices)))]
-        result = configure_kimi(region=region, model=model, api_key=api_key)
-    elif name in {"openai", "deepseek", "google_gemini"}:
-        if region is not None:
-            raise click.UsageError("--region applies only to kimi")
-        provider_name = {"openai": "OpenAI", "deepseek": "DeepSeek", "google_gemini": "Google Gemini"}[name]
-        discover = {"openai": list_openai_models, "deepseek": list_deepseek_models, "google_gemini": list_google_gemini_models}[name]
-        configure = {"openai": configure_openai, "deepseek": configure_deepseek, "google_gemini": configure_google_gemini}[name]
-        if base_url is not None:
-            raise click.UsageError(f"--base-url applies only to azure_openai; {provider_name} uses the official endpoint")
-        if (machine or context.obj["non_interactive"]) and (not model or not api_key):
-            raise click.UsageError("--model and --api-key are required")
-        if not api_key:
-            api_key = click.prompt(f"{provider_name} API key", hide_input=True)
-        if not model:
-            models = discover(api_key=api_key)
-            if not models:
-                raise ApplicationError(
-                    code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
-                    category=ApplicationErrorCategory.UNAVAILABLE,
-                    message=f"No eligible {provider_name} models are available.",
-                    action="Check model access or use another Provider.",
-                )
-            choices = {str(index): item.id for index, item in enumerate(models, start=1)}
-            for index, item in enumerate(models, start=1):
-                click.echo(f"{index}. {item.name}")
-            model = choices[click.prompt("Select model", type=click.Choice(list(choices)))]
-        result = configure(model=model, api_key=api_key)
-    else:
-        if region is not None:
-            raise click.UsageError("--region applies only to kimi")
-        if use_credential:
-            if not base_url:
-                if machine or context.obj["non_interactive"]:
-                    raise click.UsageError("--base-url and --model are required when --credential is set")
-                base_url = click.prompt("Azure OpenAI base URL")
-            if not model:
-                if machine or context.obj["non_interactive"]:
-                    raise click.UsageError("--base-url and --model are required when --credential is set")
-                model = click.prompt("Azure OpenAI model")
-            result = configure_azure_openai(base_url=base_url, model=model, auth_mode="credential")
-        else:
-            if not base_url:
-                if machine or context.obj["non_interactive"]:
-                    raise click.UsageError("--base-url, --model, and --api-key are required")
-                base_url = click.prompt("Azure OpenAI base URL")
-            if not model:
-                if machine or context.obj["non_interactive"]:
-                    raise click.UsageError("--base-url, --model, and --api-key are required")
-                model = click.prompt("Azure OpenAI model")
+                    click.echo(f"{index}. {item.name}")
+                model = choices[click.prompt("Select model", type=click.Choice(list(choices)))]
+            result = configure_kimi(region=region, model=model, api_key=api_key)
+        elif name in {"openai", "deepseek", "google_gemini"}:
+            if region is not None:
+                raise click.UsageError("--region applies only to kimi")
+            provider_name = {"openai": "OpenAI", "deepseek": "DeepSeek", "google_gemini": "Google Gemini"}[name]
+            discover = {"openai": list_openai_models, "deepseek": list_deepseek_models, "google_gemini": list_google_gemini_models}[name]
+            configure = {"openai": configure_openai, "deepseek": configure_deepseek, "google_gemini": configure_google_gemini}[name]
+            if base_url is not None:
+                raise click.UsageError(f"--base-url applies only to azure_openai; {provider_name} uses the official endpoint")
+            if (machine or context.obj["non_interactive"]) and (not model or not api_key):
+                raise click.UsageError("--model and --api-key are required")
             if not api_key:
-                if machine or context.obj["non_interactive"]:
-                    raise click.UsageError("--base-url, --model, and --api-key are required")
-                api_key = click.prompt("Azure OpenAI API key", hide_input=True)
-            result = configure_azure_openai(base_url=base_url, model=model, api_key=api_key, auth_mode="api_key")
+                auth_osc.blocked_auth()
+                api_key = click.prompt(f"{provider_name} API key", hide_input=True)
+                auth_osc.working()
+            if not model:
+                models = discover(api_key=api_key)
+                if not models:
+                    raise ApplicationError(
+                        code=ApplicationErrorCode.PROVIDER_UNAVAILABLE,
+                        category=ApplicationErrorCategory.UNAVAILABLE,
+                        message=f"No eligible {provider_name} models are available.",
+                        action="Check model access or use another Provider.",
+                    )
+                choices = {str(index): item.id for index, item in enumerate(models, start=1)}
+                for index, item in enumerate(models, start=1):
+                    click.echo(f"{index}. {item.name}")
+                model = choices[click.prompt("Select model", type=click.Choice(list(choices)))]
+            result = configure(model=model, api_key=api_key)
+        else:
+            if region is not None:
+                raise click.UsageError("--region applies only to kimi")
+            if use_credential:
+                if not base_url:
+                    if machine or context.obj["non_interactive"]:
+                        raise click.UsageError("--base-url and --model are required when --credential is set")
+                    base_url = click.prompt("Azure OpenAI base URL")
+                if not model:
+                    if machine or context.obj["non_interactive"]:
+                        raise click.UsageError("--base-url and --model are required when --credential is set")
+                    model = click.prompt("Azure OpenAI model")
+                result = configure_azure_openai(base_url=base_url, model=model, auth_mode="credential")
+            else:
+                if not base_url:
+                    if machine or context.obj["non_interactive"]:
+                        raise click.UsageError("--base-url, --model, and --api-key are required")
+                    base_url = click.prompt("Azure OpenAI base URL")
+                if not model:
+                    if machine or context.obj["non_interactive"]:
+                        raise click.UsageError("--base-url, --model, and --api-key are required")
+                    model = click.prompt("Azure OpenAI model")
+                if not api_key:
+                    if machine or context.obj["non_interactive"]:
+                        raise click.UsageError("--base-url, --model, and --api-key are required")
+                    auth_osc.blocked_auth()
+                    api_key = click.prompt("Azure OpenAI API key", hide_input=True)
+                    auth_osc.working()
+                result = configure_azure_openai(base_url=base_url, model=model, api_key=api_key, auth_mode="api_key")
     _emit_terminal(context, result.model_dump(mode="json"))
 
 
@@ -1765,6 +1773,28 @@ def _validate_sandbox_suite_inputs(request: QuickTestSuiteReplayRequest) -> None
 def _stdout_is_tty() -> bool:
     isatty = getattr(sys.stdout, "isatty", None)
     return bool(callable(isatty) and isatty())
+
+
+class _InteractiveAuthOscGuard:
+    """Ensure interactive human auth OSC 7501 always terminates with done or error."""
+
+    def __init__(self, *, enabled: bool) -> None:
+        self._enabled = enabled
+        self._prompted = False
+
+    def blocked_auth(self) -> None:
+        self._prompted = True
+        emit_osc_7501("blocked", kind="auth", enabled=self._enabled)
+
+    def working(self) -> None:
+        emit_osc_7501("working", enabled=self._enabled)
+
+    def __enter__(self) -> "_InteractiveAuthOscGuard":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._prompted:
+            emit_osc_7501("done" if exc_type is None else "error", enabled=self._enabled)
 
 
 class _ExecutionProgress:
