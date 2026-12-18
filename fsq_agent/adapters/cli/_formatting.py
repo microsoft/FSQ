@@ -4,7 +4,8 @@
 import json
 import logging
 import re
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from fsq_agent.models import RunEvent, TaskResult
 

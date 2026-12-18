@@ -33,6 +33,7 @@ dependencies = [
     "aiofiles==25.1.0",
     "structlog==25.5.0",
     "click==8.3.3",
+    "rich==15.0.0",
     "pyyaml==6.0.3",
     "ruamel.yaml==0.18.16",
     "jinja2==3.1.6",

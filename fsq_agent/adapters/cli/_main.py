@@ -76,8 +76,10 @@ from fsq_agent.config import load_project_config, resolve_run_store_root
 from fsq_agent.models import ConfigurationError, ExternalPopupSettings
 
 from ._composition import create_case_agent
+from ._osc import emit_osc_7501
 from ._quick_test_spec import load_quick_test_spec, merge_quick_test_replay_inputs, merge_quick_test_run_inputs
 from ._sandbox_cli import make_sandbox_group
+from ._timeline import RichTimelineProgress
 from ._windows_sandbox import (
     SandboxCommandSpec,
     SandboxExecutionOutcome,
@@ -511,6 +513,7 @@ def quick_test_run(
                         action="Provide --save as <module>/<slug> or a project-relative *.fsq.yaml path.",
                     ) from None
             effective_app, app_source = resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
+            progress.start()
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
                     kind="case_create" if creating else "quick_test_run",
@@ -534,14 +537,18 @@ def quick_test_run(
                 event_callback=progress,
             )
         except (KeyboardInterrupt, asyncio.CancelledError):
+            progress.finish(ok=False)
             _application_error(
                 context, ApplicationError(code=ApplicationErrorCode.RUN_CANCELLED, category=ApplicationErrorCategory.INTERNAL, message="Quick Test interrupted before a terminal result was available.")
             )
         except click.exceptions.Exit:
+            progress.finish(ok=False)
             raise
         except ApplicationError as error:
+            progress.finish(ok=False)
             _application_error(context, error)
         except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
+            progress.finish(ok=False)
             _application_error(context, normalize_application_error(error))
         if request.save_case not in (None, False):
             outcome = _apply_host_sandbox_save_promotion(
@@ -551,6 +558,7 @@ def quick_test_run(
                 save_case=request.save_case,
                 project_root=project_root,
             )
+        progress.finish(ok=outcome.exit_code == 0)
         _emit_sandbox_outcome(context, outcome)
         return
 
@@ -560,15 +568,21 @@ def quick_test_run(
             raise asyncio.CancelledError
 
     try:
+        progress.start()
         result = asyncio.run(run_quick_test(request, agent_factory=create_case_agent, event_sink=progress, check_cancelled=check_cancelled))
+        run_ok = result.status == "success" and getattr(result, "save_case_outcome", None) not in {"conflict", "naming_failed", "failed"}
+        progress.finish(ok=run_ok)
         _emit_terminal(context, result.model_dump(mode="json"))
     except (KeyboardInterrupt, asyncio.CancelledError):
+        progress.finish(ok=False)
         _application_error(
             context, ApplicationError(code=ApplicationErrorCode.RUN_CANCELLED, category=ApplicationErrorCategory.INTERNAL, message="Quick Test interrupted before a terminal result was available.")
         )
     except ApplicationError as error:
+        progress.finish(ok=False)
         _application_error(context, error)
     except Exception as error:  # noqa: BLE001 -- normalize transport failures without leaking details.
+        progress.finish(ok=False)
         _application_error(context, normalize_application_error(error))
     if result.status != "success":
         raise click.exceptions.Exit(_case_exit_code(result.status))
@@ -771,6 +785,7 @@ def quick_test_replay(
             _validate_sandbox_suite_inputs(suite_request)
             effective_app, app_source = resolve_wsb_effective_app(resolved_app=resolved_app, project_cfg=project_cfg)
             resolved_case_paths = tuple(suite_request.case_paths)
+            progress.start()
             outcome = execute_in_windows_sandbox(
                 SandboxCommandSpec(
                     kind="case_test" if testing else "quick_test_replay",
@@ -797,6 +812,7 @@ def quick_test_replay(
                 event_callback=progress,
             )
         except (KeyboardInterrupt, asyncio.CancelledError):
+            progress.finish(ok=False)
             _application_error(
                 context,
                 ApplicationError(
@@ -806,18 +822,25 @@ def quick_test_replay(
                 ),
             )
         except (click.exceptions.Exit, click.ClickException):
+            progress.finish(ok=False)
             raise
         except ApplicationError as error:
+            progress.finish(ok=False)
             _application_error(context, error)
         except Exception as error:  # noqa: BLE001 -- normalize unexpected errors safely.
+            progress.finish(ok=False)
             _application_error(context, normalize_application_error(error))
+        progress.finish(ok=outcome.exit_code == 0)
         _emit_sandbox_outcome(context, outcome)
         return
 
     try:
+        progress.start()
         result = replay_quick_test_suite(suite_request, event_sink=progress)
+        progress.finish(ok=result.status == "success")
         _emit_terminal(context, result.model_dump(mode="json"))
     except (KeyboardInterrupt, asyncio.CancelledError):
+        progress.finish(ok=False)
         _application_error(
             context,
             ApplicationError(
@@ -827,8 +850,10 @@ def quick_test_replay(
             ),
         )
     except ApplicationError as error:
+        progress.finish(ok=False)
         _application_error(context, error)
     except Exception as error:  # noqa: BLE001 -- normalize unexpected errors safely.
+        progress.finish(ok=False)
         _application_error(context, normalize_application_error(error))
     if result.status != "success":
         raise click.exceptions.Exit(_case_exit_code(result.status))
@@ -1737,17 +1762,47 @@ def _validate_sandbox_suite_inputs(request: QuickTestSuiteReplayRequest) -> None
         raise click.UsageError("Suite report destinations must use distinct non-Case paths outside the internal Run store.")
 
 
-def _execution_progress(context: click.Context):
-    output = context.obj["output"]
-    operation = _context_operation(context)
+def _stdout_is_tty() -> bool:
+    isatty = getattr(sys.stdout, "isatty", None)
+    return bool(callable(isatty) and isatty())
 
-    def progress(event: dict[str, object]) -> None:
-        if output == "jsonl":
-            _echo_json(event_record(event, operation=operation), default=str)
-        elif output == "human":
+
+class _ExecutionProgress:
+    """Progress callback adapter selecting JSONL, interactive TTY Rich timeline, or plain human lines."""
+
+    def __init__(self, *, output: str, operation: str, interactive_tty: bool) -> None:
+        self._output = output
+        self._operation = operation
+        self._timeline = RichTimelineProgress(stream=sys.stdout, enable_osc=True) if output == "human" and interactive_tty else None
+
+    def start(self) -> None:
+        if self._timeline is not None:
+            self._timeline.start()
+
+    def __call__(self, event: dict[str, object]) -> None:
+        if self._output == "jsonl":
+            _echo_json(event_record(event, operation=self._operation), default=str)
+        elif self._timeline is not None:
+            self._timeline(event)
+        elif self._output == "human":
             _safe_echo(event.get("message") or event.get("title") or event.get("phase", ""))
 
-    return progress
+    def finish(self, *, ok: bool = True) -> None:
+        if self._timeline is not None:
+            self._timeline.finish(ok=ok)
+
+    def __enter__(self) -> "_ExecutionProgress":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.finish(ok=exc_type is None)
+
+
+def _execution_progress(context: click.Context) -> _ExecutionProgress:
+    output = context.obj["output"]
+    operation = _context_operation(context)
+    return _ExecutionProgress(output=output, operation=operation, interactive_tty=_stdout_is_tty())
 
 
 def _context_operation(context: click.Context) -> str:
