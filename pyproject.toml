@@ -44,9 +44,9 @@ dependencies = [
 ]
 
 [project.urls]
-Documentation = "https://github.com/FSQ-lab/FSQ#readme"
-Issues = "https://github.com/FSQ-lab/FSQ/issues"
-Repository = "https://github.com/FSQ-lab/FSQ"
+Documentation = "https://github.com/microsoft/FSQ#readme"
+Issues = "https://github.com/microsoft/FSQ/issues"
+Repository = "https://github.com/microsoft/FSQ"
  
 [project.optional-dependencies]
 dev = [
