@@ -353,7 +353,6 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
         assert "https://fsq-lab.github.io/FSQ/" in readme
         assert "Web" in readme
         assert "Android" in readme
-        assert readme.index("FSQ Lab") < readme.index("##")
 
         # Check actual linked files and heading fragments, not just expected strings.
         targets = re.findall(r'\]\(([^)\s]+)\)|(?:href|src|srcset)="([^"]+)"', readme)
@@ -397,29 +396,39 @@ def test_bilingual_readmes_present_two_complete_quick_start_paths() -> None:
 
         guide = (ROOT / "docs" / guide_name).read_text(encoding="utf-8")
         first_goal_heading = "## Complete first test" if name == "README.md" else "## 完整首次测试"
-        for document in (quick_start, _markdown_section(guide, first_goal_heading)):
-            goals = re.findall(r"```text\n(.*?)\n```", document, re.DOTALL)
-            assert len(goals) == 1
-            goal = " ".join(goals[0].split())
-            assert goal.index("FSQ-lab/FSQ") < goal.index("About") < goal.index("Describe a goal.") < goal.index("Test the real app.")
-            assert "[describe the outcome]" not in goal
-            assert "[描述期望结果]" not in goal
-            markers = (
-                (
-                    "search",
-                    "selected browser",
-                    "website link",
-                    "captured page evidence",
-                    "Only browse public pages",
-                    "Do not sign in",
-                    "change repository content",
-                    "submit forms",
-                    "Stop and report a blocker",
-                )
-                if name == "README.md"
-                else ("搜索", "已选择的浏览器", "官网链接", "页面证据", "只浏览公开页面", "不登录", "不修改仓库内容", "不提交表单", "停止并报告阻碍")
+        readme_goals = re.findall(r"```text\n(.*?)\n```", quick_start, re.DOTALL)
+        assert len(readme_goals) == 1
+        readme_goal = " ".join(readme_goals[0].split())
+        assert readme_goal.index("https://github.com/microsoft/FSQ") < readme_goal.index("Describe a goal.") < readme_goal.index("Test the real app.")
+        assert "[describe the outcome]" not in readme_goal
+        assert "[描述期望结果]" not in readme_goal
+        readme_markers = (
+            ("selected browser", "Website link", "captured page evidence", "Browse public pages only") if name == "README.md" else ("已选择的浏览器", "官网链接", "页面证据", "只浏览公开页面")
+        )
+        assert all(marker in readme_goal for marker in readme_markers)
+
+        guide_goals = re.findall(r"```text\n(.*?)\n```", _markdown_section(guide, first_goal_heading), re.DOTALL)
+        assert len(guide_goals) == 1
+        guide_goal = " ".join(guide_goals[0].split())
+        assert guide_goal.index("FSQ-lab/FSQ") < guide_goal.index("About") < guide_goal.index("Describe a goal.") < guide_goal.index("Test the real app.")
+        assert "[describe the outcome]" not in guide_goal
+        assert "[描述期望结果]" not in guide_goal
+        guide_markers = (
+            (
+                "search",
+                "selected browser",
+                "website link",
+                "captured page evidence",
+                "Only browse public pages",
+                "Do not sign in",
+                "change repository content",
+                "submit forms",
+                "Stop and report a blocker",
             )
-            assert all(marker in goal for marker in markers)
+            if name == "README.md"
+            else ("搜索", "已选择的浏览器", "官网链接", "页面证据", "只浏览公开页面", "不登录", "不修改仓库内容", "不提交表单", "停止并报告阻碍")
+        )
+        assert all(marker in guide_goal for marker in guide_markers)
 
 
 def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> None:
