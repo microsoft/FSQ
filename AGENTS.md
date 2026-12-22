@@ -22,8 +22,8 @@ Run repository workflow skills only through an explicit user-invoked slash comma
 
 ## Repository Hosting
 
-- `FSQ-lab/FSQ` is the canonical repository and the default target for development, fetch, push, pull requests, issues, releases, and GitHub Actions.
-- `microsoft/FSQ` is a compatibility synchronization remote only. Use it only for an explicitly requested or authorized sync; never treat it as the default development or publication target.
+- `microsoft/FSQ` is the canonical repository and the default target for development, fetch, push, pull requests, issues, releases, and GitHub Actions.
+- `FSQ-lab/FSQ` is a historical/compatibility repository reference only. Use it only when explicitly requested for an authorized sync or where preserved in historical records and recorded demonstration scenarios; never treat it as the default development or publication target.
 
 ## Shared Agent Team Protocol
 

@@ -80,7 +80,7 @@ def test_default_distribution_contract() -> None:
     metadata = project["project"]
 
     assert metadata["name"] == "fsq-agent"
-    assert metadata["version"] == "0.5.4"
+    assert metadata["version"] == "0.5.5"
     version = Version(metadata["version"])
     assert version.local is None
     dependencies = metadata["dependencies"]
@@ -97,9 +97,9 @@ def test_default_distribution_contract() -> None:
     assert metadata["license"] == "MIT"
     assert metadata["authors"] == [{"name": "Microsoft Corporation"}]
     assert metadata["urls"] == {
-        "Documentation": "https://github.com/FSQ-lab/FSQ#readme",
-        "Issues": "https://github.com/FSQ-lab/FSQ/issues",
-        "Repository": "https://github.com/FSQ-lab/FSQ",
+        "Documentation": "https://github.com/microsoft/FSQ#readme",
+        "Issues": "https://github.com/microsoft/FSQ/issues",
+        "Repository": "https://github.com/microsoft/FSQ",
     }
     classifiers = set(metadata["classifiers"])
     assert "Operating System :: OS Independent" in classifiers
@@ -148,14 +148,23 @@ def test_release_workflow_is_manual_safe_and_uses_oidc_trusted_publishing() -> N
     assert publish["needs"] == ["verify", "install-smoke"]
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"contents": "read", "id-token": "write"}
+    assert all(re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", step["uses"]) for job in workflow["jobs"].values() for step in job["steps"] if "uses" in step)
     assert any(step.get("uses", "").startswith("actions/download-artifact@") for step in publish["steps"])
     guard_step = _workflow_step(workflow, "publish", "Verify PyPI-compatible dependency metadata")
     assert guard_step["shell"] == "python"
     assert "Requires-Dist" in guard_step["run"]
     assert "PyPI publication blocked: wheel metadata contains a direct URL dependency" in guard_step["run"]
+    attest_step = _workflow_step(workflow, "publish", "Generate PyPI publish attestations")
+    assert attest_step["uses"] == "astral-sh/attest-action@feb3cb0c981e24ce823147a4d0027be06c8276d5"
     step_names = [step.get("name") for step in publish["steps"]]
-    assert step_names.index("Download verified distributions") < step_names.index("Verify PyPI-compatible dependency metadata") < step_names.index("Publish with PyPI Trusted Publishing")
-    assert publish["steps"][-1]["run"] == "uv publish --trusted-publishing always dist/*"
+    assert (
+        step_names.index("Download verified distributions")
+        < step_names.index("Verify PyPI-compatible dependency metadata")
+        < step_names.index("Set up uv")
+        < step_names.index("Generate PyPI publish attestations")
+        < step_names.index("Publish with PyPI Trusted Publishing")
+    )
+    assert publish["steps"][-1]["run"] == "uv publish --trusted-publishing always"
     install_smoke = workflow["jobs"]["install-smoke"]
     assert install_smoke["needs"] == "verify"
     assert set(install_smoke["strategy"]["matrix"]["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
@@ -439,6 +448,7 @@ def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> 
         assert no_project_setup in first_use
         assert "<project-root>/fsq_workspace" not in first_use
         agent = _markdown_section(guide, "## Coding Agent")
+        assert "https://github.com/microsoft/FSQ" in agent
         assert agent.index("fsq init --agent skill") < agent.index(".agents/skills/fsq/")
         assert agent.index("fsq doctor") < agent.index("JSONL")
         assert no_retry in agent
@@ -450,6 +460,9 @@ def test_bilingual_getting_started_guides_follow_the_guided_skill_protocol() -> 
         fallback = " ".join(_markdown_section(guide, fallback_heading).split())
         assert "assets/getting-started.web.fsq.yaml" in fallback
         assert fallback_boundary in fallback
+        assert "https://raw.githubusercontent.com/microsoft/FSQ/main/examples/web/example-domain.fsq.yaml" in guide
+        assert "https://github.com/FSQ-lab/FSQ" not in guide
+        assert "https://raw.githubusercontent.com/FSQ-lab/FSQ" not in guide
         assert "fsq quick-test" not in guide
 
 
@@ -549,7 +562,12 @@ def test_readme_uses_current_installation_and_cli_contract(name: str, quick_head
     advanced = " ".join(_markdown_section(readme, advanced_heading).split())
     assert all(marker in advanced for marker in ("fsq case create", "fsq case test", "**Cases**", "**Runs**", "#managed-windows-sandbox"))
     assert readme.index(quick_heading) < readme.index(advanced_heading) < readme.index(feedback_heading)
-    assert "https://github.com/FSQ-lab/FSQ/issues/new/choose" in _markdown_section(readme, feedback_heading)
+    assert "https://github.com/microsoft/FSQ/actions/workflows/ci.yml" in readme
+    assert "https://github.com/microsoft/FSQ/actions/workflows/ci.yml/badge.svg" in readme
+    feedback = _markdown_section(readme, feedback_heading)
+    assert "https://github.com/microsoft/FSQ" in feedback
+    assert "https://github.com/microsoft/FSQ/issues/new/choose" in feedback
+    assert "https://github.com/FSQ-lab/FSQ" not in readme
     for link in (
         "README.md" if "zh-CN" in name else "README.zh-CN.md",
         "docs/getting-started.zh-CN.md" if "zh-CN" in name else "docs/getting-started.md",
@@ -576,6 +594,20 @@ def test_readme_uses_current_installation_and_cli_contract(name: str, quick_head
         "fsq-agent[macos]",
     ):
         assert obsolete not in readme
+
+
+def test_issue_templates_reference_canonical_repository() -> None:
+    bug_report = (ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml").read_text(encoding="utf-8")
+    config_text = (ROOT / ".github" / "ISSUE_TEMPLATE" / "config.yml").read_text(encoding="utf-8")
+    config = yaml.safe_load(config_text)
+
+    assert "https://github.com/microsoft/FSQ/security/policy" in bug_report
+    assert "FSQ-lab/FSQ" not in bug_report
+    assert "FSQ-lab/FSQ" not in config_text
+    assert {item["url"] for item in config["contact_links"]} == {
+        "https://github.com/microsoft/FSQ#readme",
+        "https://github.com/microsoft/FSQ/security/policy",
+    }
 
 
 def test_release_demo_gif_is_lightweight_and_committed() -> None:

@@ -4,6 +4,11 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-22
+
+- Update canonical repository URLs (`pyproject.toml` `[project.urls]`, `README.md`, `README.zh-CN.md`, `docs/getting-started.md`, `docs/getting-started.zh-CN.md`, and `.github/ISSUE_TEMPLATE/`) to `https://github.com/microsoft/FSQ`, and add PEP 740 PyPI publish provenance attestations (`astral-sh/attest-action` with `uv publish --trusted-publishing always`) to `.github/workflows/release.yml`.
+- Add borderless Rich TTY live timeline rendering and OSC 7501 terminal status notifications to CLI human output while preserving plain non-TTY and `--output json|jsonl` contracts (#121).
+
 ## [0.5.4] - 2026-12-17
 
 - Support cross-process external auth popups (`ExternalPopupSettings` with `system_auth` and `file_dialog` presets), Z-ordered bounded union-canvas screenshot compositing, pywinauto metacharacter escaping, XAML bounds-settle stabilization, runtime secrets CLI/WSB passthrough (`fsq secrets set/list/delete`, `--secret-env`, single-use `_runtime_secrets.json`), and WSB guest WebView2 EdgeUpdate registry alignment (#186).
@@ -287,7 +292,8 @@ Release preparation; this entry does not establish a published package, tag, or 
 
 - This is an alpha release. Public APIs and Case authoring details may evolve before 1.0.
 
-[Unreleased]: https://github.com/FSQ-lab/FSQ/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/microsoft/FSQ/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/microsoft/FSQ/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/FSQ-lab/FSQ/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/FSQ-lab/FSQ/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/FSQ-lab/FSQ/compare/v0.5.1...v0.5.2

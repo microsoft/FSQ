@@ -9,7 +9,7 @@ body:
       value: |
         Thanks for helping improve FSQ.
 
-        Do not report security vulnerabilities here. Follow the [Security Policy](https://github.com/FSQ-lab/FSQ/security/policy) instead. Remove credentials, tokens, account data, personal data, and other sensitive values from everything you submit.
+        Do not report security vulnerabilities here. Follow the [Security Policy](https://github.com/microsoft/FSQ/security/policy) instead. Remove credentials, tokens, account data, personal data, and other sensitive values from everything you submit.
 
   - type: textarea
     id: what-happened
