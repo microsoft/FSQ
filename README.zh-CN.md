@@ -13,7 +13,7 @@
 <p align="center">来自 <a href="https://github.com/FSQ-lab">FSQ Lab</a> 的开源项目。</p>
 
 <p align="center">
-  <a href="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml"><img src="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
+  <a href="https://github.com/microsoft/FSQ/actions/workflows/ci.yml"><img src="https://github.com/microsoft/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 或更高版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT 许可证"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha 状态">
@@ -106,7 +106,7 @@ fsq ui
 
 ## 一起完善 FSQ
 
-如果有帮助，欢迎[点击 Star](https://github.com/FSQ-lab/FSQ)，或试用后[反馈体验](https://github.com/FSQ-lab/FSQ/issues/new/choose)；两者均非试用前提。
+如果有帮助，欢迎[点击 Star](https://github.com/microsoft/FSQ)，或试用后[反馈体验](https://github.com/microsoft/FSQ/issues/new/choose)；两者均非试用前提。
 反馈请附版本、平台、脱敏目标、预期与实际结果及少量诊断信息；分享前移除凭据、个人数据、私有网址、路径和设备标识。安全问题使用 [Security](SECURITY.md) 渠道。
 
 > [!IMPORTANT]

@@ -13,7 +13,7 @@
 <p align="center">An open-source project from <a href="https://github.com/FSQ-lab">FSQ Lab</a>.</p>
 
 <p align="center">
-  <a href="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml"><img src="https://github.com/FSQ-lab/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/microsoft/FSQ/actions/workflows/ci.yml"><img src="https://github.com/microsoft/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha status">
@@ -102,7 +102,7 @@ failed, inconclusive, or preparation-error outcomes do not mean the checks passe
 
 ## Help shape FSQ
 
-If useful, [Star FSQ](https://github.com/FSQ-lab/FSQ) or [share your experience](https://github.com/FSQ-lab/FSQ/issues/new/choose)—neither is required to try it.
+If useful, [Star FSQ](https://github.com/microsoft/FSQ) or [share your experience](https://github.com/microsoft/FSQ/issues/new/choose)—neither is required to try it.
 Include version, platform, sanitized goal, expected/actual outcome, and reviewed diagnostic excerpts only.
 Remove credentials, personal data, private URLs, paths, and device identifiers from screenshots/logs; use [Security](SECURITY.md) for security issues.
 
