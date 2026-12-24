@@ -6,7 +6,7 @@ Coordinate the shared transport-neutral Case, Quick Test, Run, Doctor, Provider,
 
 ## Dependencies
 
-Application may consume public APIs from `models`, `config`, `providers`, `ai_services`, `agent`, `execution`, `case_dsl`, `environments`, `core`, `knowledge`, and `report`. It must not import adapters, SDK objects, frontend code, Click, HTTP/SSE frameworks, terminal rendering, or concrete UI types. Lower-level modules must not import `application`.
+Application may consume public APIs from `models`, `config`, `providers`, `ai_services`, `agent`, `execution`, `case_dsl`, `environments`, `core`, `knowledge`, `report`, and `telemetry`. It must not import adapters, SDK objects, frontend code, Click, HTTP/SSE frameworks, terminal rendering, or concrete UI types. Lower-level modules must not import `application`.
 
 ## Public Interface
 
@@ -35,6 +35,8 @@ Canonical resource modules are:
 - `application.doctor`: host and target-context diagnostic orchestration.
 
 Strict Run operations (`case test` / Quick Test replay) accept an optional trusted in-process `(HarnessContext, capture_sequence) -> AndroidVisualAssertionPolicy | None` callback. This is not a request payload or Case field. When a caller supplies an explicit resolver, it governs every frame decision. When no resolver is supplied on CLI/application Strict runs and an active Provider evaluator is available, application supplies a default non-sensitive upload-enabled resolver (preserving `AssertionBudget` limits) so recorded `assertWithAI` steps replay without manual authorization prompts; when no Provider is available, visual assertions remain `inconclusive` (`provider_unavailable`).
+
+Strict replay (`execute_strict_replay_core`) wires an opt-in `TelemetryReporter` obtained from `telemetry.create_telemetry_reporter()` (using `NoOpTelemetryReporter` when `APPLICATIONINSIGHTS_CONNECTION_STRING` is unset). It forwards an `on_step_complete` hook to `run_strict_lifecycle_case` for synchronous Step-level `TestStepExecuted` reporting and invokes `report_case` after Run finalization for synchronous Case-level `TestCaseExecuted` reporting with `sandbox_backend="none"`. Telemetry failures never alter Run outcomes, persisted evidence, or exit status. Explore execution does not emit telemetry by default.
 
 `application.runs` resolves only `<user-config-root>/quick-test/.fsq/runs/`. It lists every recorded platform or an explicit platform, issues bounded results ordered by persisted facts, detects duplicate IDs, and supplies safe inputs to Report. No registry, current-directory selection, Provider, Driver, or target readiness authorizes history. Results contain validated platform/Run identity, bounded summaries or requested logs, relative artifact references, filters, counts and warnings. An absent history root lists empty; a missing Run is explicitly not found.
 

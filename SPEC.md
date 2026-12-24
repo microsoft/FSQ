@@ -297,6 +297,7 @@ Publication readiness distinguishes a prepared source change from an obtainable 
 | ai_services | fsq_agent/ai_services/SPEC.md | Owns visual assertion/inspection, completed-Case suggestion, Quick Test intent analysis, and Quick Test Case naming over neutral model calls. |
 | tools | fsq_agent/tools/SPEC.md | Provides dynamic-only AgentTool providers, scoped file/artifact helpers, and neutral agent-engine tool bindings. |
 | observation | fsq_agent/observation/SPEC.md | Persists run event timelines; screenshots, UI trees, and other observations are represented by platform evidence artifacts or AgentTool artifact refs. |
+| telemetry | fsq_agent/telemetry/SPEC.md | Owns opt-in synchronous Azure Application Insights telemetry reporting for Strict replay (`TestStepExecuted` and `TestCaseExecuted`) configured via tool-agnostic environment variables. |
 | knowledge | fsq_agent/knowledge/SPEC.md | Loads project-specific application knowledge and task-referenced knowledge assets. |
 | case_dsl | fsq_agent/case_dsl/SPEC.md | Owns canonical Case loading, static validation, normalization, YAML serialization, and deterministic-step adaptation. |
 | fsq | fsq_agent/fsq/SPEC.md | Preserves the documented legacy Case DSL public import surface by forwarding to canonical `case_dsl` objects. |
@@ -342,10 +343,12 @@ flowchart TD
     ControlPlane --> Application
     ControlPlane --> Execution[execution]
     CLI -->|guest Run provenance| Execution
+    CLI --> Telemetry[telemetry]
     CLI --> CodingAgent[adapters/coding_agent]
     ControlPlane --> CodingAgent
     Application --> Agent[agent]
     Application --> Execution
+    Application --> Telemetry
     Application --> Core[core]
     Application --> CaseDSL[case_dsl]
     Application --> Environments[environments]
@@ -393,6 +396,8 @@ flowchart TD
     Tools --> AgentEngine
     ControlPlane --> AIServices
     Observation --> Models
+    Telemetry --> Models
+    Telemetry --> HTTPX[private telemetry export transport]
     Knowledge --> Models
     CaseDSL --> Models
     Environments --> Models

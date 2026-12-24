@@ -44,8 +44,10 @@ from fsq_agent.config import (
     refresh_provider_settings,
     resolve_run_store_root,
 )
+from fsq_agent.execution import RunLifecycleService, load_run_metadata
 from fsq_agent.models import ConfigurationError, ExternalPopupSettings, RuntimeSecretSettings, validate_runtime_secret_name
 from fsq_agent.providers import refresh_model_provider_session
+from fsq_agent.telemetry import create_telemetry_reporter
 
 from ._wsb_artifacts import _ArtifactFinalizationError, _corroborated_run_id, _exception_facts, harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
 from ._wsb_lease import Lease, WsbSlot, _environment_ids, slot_lock, start_managed_slot
@@ -708,6 +710,7 @@ def _execute_in_locked_sandbox(
         if artifacts_recorded:
             suite_exports = _publish_suite_exports(spec, terminal_record, staging_dir, path_rebases)
             harvest_artifacts(staging_root, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports)
+            _emit_sandbox_strict_telemetry(spec, terminal_record, host_user_root=host_user_root)
         if spec.recover_candidate or spec.save_case not in (None, False):
             recovered_candidate = _recover_sandbox_recorded_case(
                 host_mount_root=host_mount_root,
@@ -722,6 +725,63 @@ def _execute_in_locked_sandbox(
         stderr_text=stderr_text,
         recovered_candidate=recovered_candidate,
     )
+
+
+def _extract_sandbox_run_ids(terminal_record: dict[str, object] | None) -> list[str]:
+    if not isinstance(terminal_record, dict):
+        return []
+    run_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: object) -> None:
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                run_ids.append(cleaned)
+
+    result_payload = terminal_record.get("result")
+    if isinstance(result_payload, dict):
+        _add(result_payload.get("run_id"))
+        cases_list = result_payload.get("cases")
+        if isinstance(cases_list, list):
+            for entry in cases_list:
+                if isinstance(entry, dict):
+                    _add(entry.get("run_id"))
+    error_payload = terminal_record.get("error")
+    if isinstance(error_payload, dict):
+        details = error_payload.get("details")
+        if isinstance(details, dict):
+            _add(details.get("run_id"))
+    return run_ids
+
+
+def _emit_sandbox_strict_telemetry(
+    spec: SandboxCommandSpec,
+    terminal_record: dict[str, object] | None,
+    *,
+    host_user_root: Path,
+) -> None:
+    if spec.kind not in {"case_test", "quick_test_replay"}:
+        return
+    run_ids = _extract_sandbox_run_ids(terminal_record)
+    if not run_ids:
+        return
+    reporter = create_telemetry_reporter()
+    runs_root = resolve_run_store_root(host_user_root) / ".fsq" / "runs" / "windows"
+    try:
+        for run_id in run_ids:
+            run_dir = runs_root / run_id
+            if not (run_dir / "run.json").is_file() or not (run_dir / "execution-result.json").is_file():
+                continue
+            try:
+                metadata = load_run_metadata(run_dir)
+                execution_result = RunLifecycleService.load_result(run_dir)
+                reporter.report_persisted_run(metadata, execution_result, sandbox_backend="wsb")
+            except Exception:  # noqa: BLE001, S112 - telemetry must never affect sandbox outcomes.
+                continue
+    finally:
+        reporter.close()
 
 
 def _require_wsb_executable() -> Path:
@@ -1035,6 +1095,7 @@ def _execute_attached(
                 # The mirror is quiescent now but harvesting may clear it before reporting a failure.
                 diagnostic_run_id = _corroborated_run_id(mirror, last_run_id)
                 harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports, diagnose_io=True)
+                _emit_sandbox_strict_telemetry(spec, status_result, host_user_root=host_user_root)
             if healthy and sys.exception() is not None:
                 _cleanup_staging_dir_best_effort(staging_dir)
         except _ArtifactFinalizationError as exc:

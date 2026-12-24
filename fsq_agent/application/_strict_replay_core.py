@@ -28,6 +28,7 @@ from fsq_agent.execution import (
 )
 from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, FsqCase, HarnessContext, IOSDevice, ReportArtifact, RunnerEvent, RunnerStepResult
 from fsq_agent.report import generate_static_run_report
+from fsq_agent.telemetry import create_telemetry_reporter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -230,6 +231,36 @@ def execute_strict_replay_core(
     harness = None
     execution_failed = False
     secret_values = collect_strict_secret_values(settings)
+    telemetry = create_telemetry_reporter()
+    case_telemetry_reported = False
+
+    def emit_case_telemetry() -> None:
+        nonlocal case_telemetry_reported
+        if case_telemetry_reported:
+            return
+        case_telemetry_reported = True
+        try:
+            finalized_metadata = load_run_metadata(run_dir) if (run_dir / "run.json").is_file() else metadata
+            frozen_result = RunLifecycleService.load_result(run_dir)
+        except Exception:  # noqa: BLE001 - missing/unreadable artifacts must not fail replay.
+            return
+        primary_category = None
+        if isinstance(frozen_result.primary_failure, dict):
+            raw_category = frozen_result.primary_failure.get("category")
+            if isinstance(raw_category, str) and raw_category:
+                primary_category = raw_category
+        telemetry.report_case(
+            case_name=case.id,
+            platform=finalized_metadata.platform,
+            execution_mode=finalized_metadata.mode,
+            sandbox_backend="none",
+            status=frozen_result.outcome,
+            failure_category=primary_category,
+            duration_ms=frozen_result.duration_ms,
+            step_count=frozen_result.counts.total,
+            passed_step_count=frozen_result.counts.passed,
+            failed_step_count=frozen_result.counts.failed,
+        )
 
     def relay_event(payload: dict[str, object]) -> None:
         if event_callback is not None:
@@ -300,6 +331,12 @@ def execute_strict_replay_core(
             cases_by_path={path.resolve(): item for path, item in lifecycle_cases},
             recorder=recorder,
             cancellation_check=check_cancelled if cancel_check is not None else None,
+            on_step_complete=lambda step_result: telemetry.report_step(
+                step_result,
+                case_name=case.id,
+                platform=platform,
+                execution_mode="strict",
+            ),
         )
     except BaseException as exc:
         execution_failed = True
@@ -335,6 +372,10 @@ def execute_strict_replay_core(
             ) from exc
         artifact = ReportArtifact(run_id=run_id, path=run_dir / "execution-result.json")
     finally:
+        try:
+            emit_case_telemetry()
+        finally:
+            telemetry.close()
         close_harness = getattr(harness, "close", None)
         if callable(close_harness):
             try:
