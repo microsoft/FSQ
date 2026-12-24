@@ -102,7 +102,7 @@ class _FakeInteractiveWindow:
         return _FakeControlSpec(self._wrapper)
 
     def type_keys(self, key: str, **kwargs: object) -> None:
-        assert kwargs["set_foreground"] is False
+        assert isinstance(kwargs["set_foreground"], bool)
         self._events.append(f"window_type_keys:{key}:iconic={self._state['iconic']}:focused={self._state['focused']}")
 
 
@@ -4339,5 +4339,41 @@ def test_resolve_main_window_timeout_diagnostics_failure_never_masks_timeout(mon
         assert "started_pid=5100 (unknown)" in message
         assert "matching_pids=unavailable" in message
         assert "windows=unavailable" in message
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    ("bound_hwnd", "foreground_hwnd", "expected_set_foreground"),
+    [
+        pytest.param(101, 101, True, id="main-window-foreground"),
+        pytest.param(101, 202, False, id="same-process-popup-foreground"),
+        pytest.param(None, None, True, id="no-hwnd"),
+    ],
+)
+def test_press_key_set_foreground_preserves_same_process_popups_and_focuses_main_window(
+    monkeypatch: pytest.MonkeyPatch,
+    bound_hwnd: int | None,
+    foreground_hwnd: int | None,
+    expected_set_foreground: bool,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _RecordingWindow:
+        def type_keys(self, key: str, **kwargs: object) -> None:
+            calls.append({"key": key, **kwargs})
+
+    driver = PywinautoWindowsDriver(app_path=r"C:\Program Files\Example\app.exe", window_title_re=".*Example")
+    monkeypatch.setattr(driver, "_ensure_window_foreground", lambda: (_RecordingWindow(), bound_hwnd))
+    monkeypatch.setattr(driver, "_require_foreground", lambda _hwnd: None)
+    monkeypatch.setattr(driver, "_foreground_window_handle", lambda: foreground_hwnd)
+    monkeypatch.setattr(driver, "_window_process_id", lambda _hwnd: 7000)
+    monkeypatch.setattr(driver, "_is_external_popup", lambda *_args: False)
+    monkeypatch.setattr(driver, "_is_win32_window_enabled", lambda _hwnd: True)
+
+    try:
+        result = driver.press_key(WindowsPressKeyParams(key="^t"))
+        assert result["status"] == "passed"
+        assert calls == [{"key": "^t", "with_spaces": True, "set_foreground": expected_set_foreground}]
     finally:
         driver.close()
