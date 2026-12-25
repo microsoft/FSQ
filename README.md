@@ -22,7 +22,8 @@
 </p>
 
 <p align="center">
-  <a href="https://fsq-lab.github.io/FSQ/">Website</a> ·
+  <a href="https://microsoft.github.io/FSQ/">Website</a> ·
+  <a href="#showcase">Showcase</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="README.zh-CN.md">中文</a> ·
@@ -30,42 +31,194 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-## See a complete test
+## Showcase
 
-https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f
+Both Cases below are checked into this repository and were replayed on real targets with `fsq case test` in strict mode (**zero LLM calls**).
 
-[YouTube](https://youtu.be/f1sobvVHNg0) · [English captions](docs/media/quick-test.en.srt) · [Media provenance](docs/media/quick-test-demo-provenance.md)
+### Showcase 1: Windows Managed Sandbox — Edge Toolbar Persistence
 
-A real Android Quick Test, from goal to evidence. Try Web below; setup and execution differ across platforms,
-and search results and outcomes can vary. This recording is an observation, not a success guarantee.
+**Goal:** Launch Microsoft Edge in a clean Windows Sandbox, navigate to `edge://settings/appearance`, enable both the Home and History toolbar switches, assert both are checked via UI Automation, restart Edge completely, and assert both switches persist after relaunch.
 
-## Explore once, replay strictly with zero LLM
-
-- **`fsq case create`** lets AI explore the real app from a natural-language goal, verify the outcome, and emit a reviewable `.fsq.yaml` Case.
-- **`fsq case test`** replays that unchanged Case strictly step-by-step in CI with **zero LLM calls** and captures offline evidence.
+Key steps from [`examples/windows/settings-toolbar-persistence.fsq.yaml`](examples/windows/settings-toolbar-persistence.fsq.yaml):
 
 ```yaml
 schemaVersion: fsq.ai-test/v1
-name: TodoMVC smoke test
-platform: web
+name: settings-toolbar-persistence
+platform: windows
+appId: edge
 ---
-- startBrowser
-- navigateTo:
-    url: https://todomvc.com/examples/react/dist/
-- assertVisible:
-    target: TodoMVC heading
-    locator:
-      role: heading
-      name: todos
-    optional: false
-- closeBrowser
+- launchApp: {}
+- typeText:
+    target: Edge address bar
+    locator: { control_type: Edit, automation_id: view_1017, class_name: OmniboxViewViews }
+    text: edge://settings/appearance
+    textType: literal
+    clear: true
+- clickOn: { target: Turn on Home, locator: { title: Home, control_type: Button, parent_title: Home, parent_control_type: Group } }
+- clickOn: { target: Turn on History, locator: { title: History, control_type: Button, parent_title: History, parent_control_type: Group } }
+- assertState: { target: Home switch before restart, locator: { title: Home, control_type: Button, parent_title: Home, parent_control_type: Group }, checked: true }
+- killApp: {}
+- launchApp: {}
+- assertState: { target: Home switch after restart, locator: { title: Home, control_type: Button, parent_title: Home, parent_control_type: Group }, checked: true }
+- assertState: { target: History switch after restart, locator: { title: History, control_type: Button, parent_title: History, parent_control_type: Group }, checked: true }
 ```
-
-Try zero-LLM replay on the separate full recorded TodoMVC fixture included in this repo:
 
 ```bash
+fsq case test examples/windows/settings-toolbar-persistence.fsq.yaml --sandbox wsb
+```
+
+**Observed run (v0.5.5):** **16/16** deterministic UIA steps passed · **0 LLM calls** · **37.6s** case execution / **88.2s** total (including Windows Sandbox lifecycle).
+
+![Microsoft Edge running in Windows Sandbox with Home and History toolbar switches persisted after relaunch](docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png)
+
+![FSQ v0.5.5 Strict evidence report overview for settings-toolbar-persistence](docs/media/v0.5.5-run-report-overview.png)
+
+### Showcase 2: Android Bidirectional Cross-App — Markor ↔ Pro Expense
+
+**Goal:** Open `trip-receipt.md` in Markor (`net.gsantner.markor`) and verify its fields (`Team Lunch`, `28.50`, `Food`, `Q4 Sprint Sync`); switch to Pro Expense (`com.arduia.expense`) to add and verify the expense; switch back to Markor to append and verify `- Status: Logged in Pro Expense`; return to Pro Expense and assert `"Team Lunch"` remains persisted.
+
+Key steps from [`examples/android/cross-app-receipt-to-expense.fsq.yaml`](examples/android/cross-app-receipt-to-expense.fsq.yaml):
+
+```yaml
+schemaVersion: fsq.ai-test/v1
+name: cross-app-receipt-to-expense
+platform: android
+appId: net.gsantner.markor
+---
+- launchApp: { app_id: net.gsantner.markor }
+- tapOn: { target: trip-receipt.md }
+- assert:
+    element: { resourceId: document__fragment__edit__highlighting_editor }
+    text: { equals: "# Trip Receipt\n- Item: Team Lunch\n- Amount: 28.50\n- Category: Food\n- Note: Q4 Sprint Sync\n" }
+    optional: false
+- launchApp: { app_id: com.arduia.expense }
+- inputText: { locator: { resourceId: edt_name }, text: Team Lunch, textType: literal }
+- inputText: { locator: { resourceId: edt_amount }, text: "28.50", textType: literal }
+- assertVisible: { locator: { resourceId: com.arduia.expense:id/tv_name, text: Team Lunch }, optional: false }
+- launchApp: { app_id: net.gsantner.markor }
+- tapOn: { locator: { resourceId: action_save } }
+- launchApp: { app_id: com.arduia.expense }
+- assertVisible: { locator: { resourceId: com.arduia.expense:id/tv_name, text: Team Lunch }, optional: false }
+```
+
+```bash
+fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
+```
+
+**Observed run (v0.5.5):** **26/26** steps passed (**5** explicit assertions) · **0 LLM calls** · **57.55s** ([Markor persisted status note screenshot](docs/media/v0.5.5-android-markor-status-persisted.png)).
+
+![Pro Expense on Android showing the persisted Team Lunch 28.5 USD entry](docs/media/v0.5.5-android-pro-expense-persisted.png)
+
+![FSQ v0.5.5 Strict evidence report overview for cross-app-receipt-to-expense](docs/media/v0.5.5-android-run-report-overview.png)
+
+## Why FSQ
+
+- **Explore and record once (`fsq case create`):** Describe a test goal in natural language, let AI operate the real app, verify the outcome, and emit a reviewable `.fsq.yaml` Case.
+- **Reviewable Case contract (`fsq case format --check`):** Deterministic actions, locators, and assertions live in plain YAML under version control rather than opaque prompt runs.
+- **Zero-LLM strict replay in CI (`fsq case test`):** Replay unchanged Cases step-by-step with zero model calls (unless a Case explicitly authors `assertWithAI`).
+- **Offline inspectable evidence (`fsq.report/v1`):** Every Run persists screenshots, UI state, events, and standalone HTML/JSON/JUnit/bundle reports that separate execution, verification, and evidence completeness.
+
+## Quick start
+
+Requires **Python 3.11+** and [platform prerequisites](docs/platform-prerequisites.md) for your target platform.
+
+```bash
+uv tool install fsq-agent
+```
+
+Upgrade with `uv tool upgrade fsq-agent`. Alternative: `python -m pip install --upgrade fsq-agent`.
+
+### Step 1: Zero-LLM strict replay (no API key required)
+
+Provider-free strict replay needs no API key or model configuration—only the target platform prerequisite (a Chromium-family browser for Web). Clone this repository to run the recorded 10-step TodoMVC Case in [`examples/web/example-domain.fsq.yaml`](examples/web/example-domain.fsq.yaml) (opens `https://todomvc.com/examples/react/dist/`, adds two items, completes the first, filters to Active, and asserts the remaining item):
+
+```bash
+git clone https://github.com/microsoft/FSQ.git
+cd FSQ
 fsq case test examples/web/example-domain.fsq.yaml
 ```
+
+You can also replay the Windows Sandbox or Android showcase Cases above once their host prerequisites are ready. In FSQ UI, **Cases** browses the current project's `fsq-tests/` and **Runs** opens persisted reports; on Windows, use [managed Sandbox](docs/cli-reference.md#managed-windows-sandbox) for isolated repeated tests.
+
+### Step 2: Record new Cases with AI
+
+AI exploration (`fsq case create`) requires a supported configured Provider and an **explicitly selected model**. Enter API keys and credentials privately in local FSQ **Settings** (or `fsq providers configure`), never in Coding Agent chat.
+
+Choose **FSQ UI** or **Coding Agent**—both are equal paths to running a test and inspecting evidence:
+
+- **FSQ UI:** run `fsq ui`, configure Provider and model in **Settings**, then open **Create / Run**, select Web and a browser, paste the goal below, and start. [UI guide](docs/getting-started.md#fsq-ui).
+- **Coding Agent:** run `fsq init --agent skill` ([Skill setup guide](docs/getting-started.md#coding-agent)), reload your agent, and ask it to run `fsq case create` with the goal below (without publishing a Case for the trial).
+
+```text
+Open https://github.com/microsoft/FSQ in the selected browser, follow the Website link, and verify that the page displays both "Describe a goal." and "Test the real app." Report the outcome with captured page evidence. Browse public pages only.
+```
+
+No project registration or platform initialization is needed. Inspect the generated report and evidence: failed, inconclusive, or preparation-error outcomes do not mean the checks passed.
+
+**Supported Providers** (configured via **Settings** or `fsq providers configure <id>`):
+
+| Provider | CLI ID | Authentication |
+|---|---|---|
+| OpenAI | `openai` | Official API key (Responses API) |
+| Azure OpenAI | `azure_openai` | API key or Microsoft Entra ID (`--credential`) |
+| GitHub Copilot | `github_copilot` | GitHub Device Flow or `gh` CLI (`--gh`) |
+| Google Gemini | `google_gemini` | AI Studio API key (Interactions API) |
+| DeepSeek | `deepseek` | Official API key (Responses API) |
+| Kimi | `kimi` | Region-specific API key (`--region cn\|global`) |
+
+## CI integration
+
+`fsq case test` runs provider-free Cases with zero LLM calls, exports suite-level JUnit XML and Markdown summaries directly, and exits `0` on pass (`1` failed/inconclusive, `2` validation, `3` configuration, `4` environment/Provider unavailable, `5` infrastructure, `130` interrupted).
+
+```yaml
+name: FSQ Strict Replay
+
+on:
+  pull_request:
+
+jobs:
+  web-replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FSQ
+        run: python -m pip install --upgrade fsq-agent
+
+      - name: Replay Web Case (zero LLM)
+        run: |
+          mkdir -p ci-evidence
+          fsq case test examples/web/example-domain.fsq.yaml \
+            --device chrome \
+            --junit-xml ci-evidence/junit.xml \
+            --markdown-summary ci-evidence/summary.md
+
+      - name: Upload CI reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fsq-ci-evidence
+          path: ci-evidence
+          if-no-files-found: warn
+```
+
+Need standalone offline HTML reports or full evidence bundles per Case in CI? Use `scripts/run-case-with-evidence.py` or `fsq runs export RUN_ID --format html|bundle`—see the [CI evidence guide](docs/ci-evidence.md).
+
+## Platform support
+
+Run `fsq doctor --platform <platform>` to diagnose host readiness without modifying the machine. Full details: [Platform prerequisites](docs/platform-prerequisites.md).
+
+| Platform | Host OS | Driver / Runtime | Key Prerequisites | Scope & Boundaries |
+|---|---|---|---|---|
+| **Web** | Linux, macOS, Windows | Playwright | Chromium-family browser (`chromium`, Chrome/Edge stable/beta/dev/canary) | Firefox and WebKit are outside the current contract |
+| **Android** | Linux, macOS, Windows | Managed Appium 3.7.0 + UiAutomator2 8.7.0 | ADB, Node.js (`^20.19.0 \|\| ^22.12.0 \|\| >=24.0.0`), JDK (`JAVA_HOME`), Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT`), authorized device/emulator | Target app must already be installed; FSQ does not authorize devices or install apps |
+| **iOS** | macOS only | Managed Appium + XCUITest | Full Xcode, Node.js, booted Simulator or connected device | Physical devices require operator-local `~/.fsq/ios-signing.yaml`; Simulator uses installed app or `.app` path |
+| **Windows** | Windows | pywinauto (+ optional `--sandbox wsb`) | Unlocked interactive desktop session, existing target app; WSB needs Windows 11 24H2+, Windows Sandbox enabled, and VC++/MFC host DLLs | Managed WSB uses one host slot; unmanaged WSB instances block attachment and are never closed |
+| **macOS** | macOS | Managed Appium 3.7.0 + Mac2 | Full Xcode (Command Line Tools alone insufficient), Node.js, installed app path or bundle ID | Accessibility and Automation permissions remain operator-granted |
 
 ## Benchmarks
 
@@ -74,6 +227,8 @@ fsq case test examples/web/example-domain.fsq.yaml
 <p align="center"><a href="frontend/website/public/benchmarks/androidworld-leaderboard.png"><img src="frontend/website/public/benchmarks/androidworld-leaderboard.png" width="100%" alt="AndroidWorld Benchmark Leaderboard Comparison — selected open-source and source-available projects, with a human reference baseline"></a></p>
 
 [Full report](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/README.md) · [METHOD: frozen versions, budgets and audit limits](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/METHOD.md) · [Comparison provenance](frontend/website/public/benchmarks/leaderboard.json)
+
+For a concrete historical **Explore benchmark** example from this campaign (not a zero-LLM strict replay), see `013-ExpenseAddMultipleFromGallery` in [`frontend/website/public/benchmarks/cases.json`](frontend/website/public/benchmarks/cases.json), where single-model AI exploration read three expenses from Simple Gallery Pro, entered them into Pro Expense, and verified the saved records.
 
 <details>
 <summary>Protocol & comparison disclosures (111/116*, mode B, leaderboard notes)</summary>
@@ -90,64 +245,19 @@ or stock-strict grading. The image rounds 95.69% to **95.7%**; `111/116*` refers
 
 </details>
 
-## Quick start
-
-Choose **Coding Agent** or **FSQ UI**—equal paths to one test and evidence review. You need **Python 3.11+**,
-a supported configured Provider, an **explicitly selected model**, and [platform prerequisites](docs/platform-prerequisites.md) for Web, Android, Windows, or macOS.
-Enter credentials privately in local FSQ **Settings**, never in Coding Agent chat.
-
-```bash
-uv tool install fsq-agent
-fsq ui
-```
-
-Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agent`). Alternative: `python -m pip install --upgrade fsq-agent`.
-
-- **Coding Agent:** follow the [Skill setup guide](docs/getting-started.md#coding-agent), then reload your agent.
-  Ask it to verify the goal below with `fsq case create` using Web and your selected browser, without publishing a Case for the trial.
-- **FSQ UI:** install and launch above, configure Provider/model in **Settings**, then return to **Create / Run**,
-  select Web and a browser, paste the goal, and start. [UI guide](docs/getting-started.md#fsq-ui).
-
-```text
-Open https://github.com/microsoft/FSQ in the selected browser, follow the Website link, and verify that the page displays both "Describe a goal." and "Test the real app." Report the outcome with captured page evidence. Browse public pages only.
-```
-
-No project registration or platform initialization is needed. Open the report and inspect captured evidence:
-failed, inconclusive, or preparation-error outcomes do not mean the checks passed.
-
-## From goal to evidence
-
-**Describe the journey and checks.** This editorial task card explains the recorded goal; its annotations are not product UI.
-
-![Editorial task card explaining the recorded Quick Test goal](docs/media/quick-test-task.png)
-
-**Watch the real app.** The Android browser and FSQ action timeline connect actions with screenshots and interface state.
-
-![Real FSQ execution capture with action timeline and Android browser](docs/media/quick-test-execution.png)
-
-**Inspect the result.** Real page and same-Run report captures separate execution, verification, and evidence completeness; surrounding explanations are editorial, not product UI.
-
-![Editorial result card pairing real page evidence and the same Run report](docs/media/quick-test-result.png)
-
-## Go further when you need to
-
-- **Inspect:** compare screenshots, interface state, events, and reports with your expectations.
-- **Manage Cases:** publish with `fsq case create` or choose **Save Case** after a passing browser run with a valid recording. **Cases** opens the current project's `fsq-tests/`; **Runs** opens persisted reports.
-- **Replay separately:** review the unchanged Case before running `fsq case test` on a file or directory. It operates the target again; check prerequisites and repeated effects first. On Windows, use [managed Sandbox](docs/cli-reference.md#managed-windows-sandbox) for repeated tests.
-
 ## Help shape FSQ
 
-If useful, [Star FSQ](https://github.com/microsoft/FSQ) or [share your experience](https://github.com/microsoft/FSQ/issues/new/choose)—neither is required to try it.
+If useful, [Star FSQ](https://github.com/microsoft/FSQ) or [share your experience](https://github.com/microsoft/FSQ/issues/new/choose)—neither is required to try it. See [Contributing](CONTRIBUTING.md) to participate in development.
 Include version, platform, sanitized goal, expected/actual outcome, and reviewed diagnostic excerpts only.
 Remove credentials, personal data, private URLs, paths, and device identifiers from screenshots/logs; use [Security](SECURITY.md) for security issues.
 
-> **Alpha:** for evaluation and contribution; interfaces may evolve before 1.0. Evidence stays local and may contain
+> **Alpha & Privacy:** FSQ is alpha software for evaluation and contribution; interfaces may evolve before 1.0. Evidence stays local and may contain
 > private app data: review before sharing, and never commit evidence or credentials. AI operations send necessary
 > provider-bound inputs to your configured Provider. See [support and stability](docs/support-and-stability.md).
 
 ## Documentation
 
-[CLI reference](docs/cli-reference.md) · [Case format](docs/case-format.md)
+[Getting started](docs/getting-started.md) · [CLI reference](docs/cli-reference.md) · [Case format](docs/case-format.md) · [CI evidence](docs/ci-evidence.md) · [Platform prerequisites](docs/platform-prerequisites.md) · [Support and stability](docs/support-and-stability.md)
 
 ## License
 

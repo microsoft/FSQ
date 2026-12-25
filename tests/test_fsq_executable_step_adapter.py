@@ -106,6 +106,45 @@ def test_public_web_example_matches_current_executable_contract() -> None:
     }
 
 
+def test_public_windows_showcase_example_matches_current_executable_contract() -> None:
+    case = FsqCaseLoader().load_case(ROOT / "examples" / "windows" / "settings-toolbar-persistence.fsq.yaml")
+
+    steps = _windows_adapter().to_executable_steps(case)
+
+    assert case.config.platform == "windows"
+    assert case.config.app_id == "edge"
+    assert len(steps) == 16
+    assert [step.action_name for step in steps] == [
+        "launch_app",
+        "type_text",
+        "press_key",
+        "click_on",
+        "click_on",
+        "click_on",
+        "assert_state",
+        "assert_state",
+        "click_on",
+        "kill_app",
+        "launch_app",
+        "type_text",
+        "press_key",
+        "click_on",
+        "assert_state",
+        "assert_state",
+    ]
+
+
+def test_public_android_showcase_example_matches_current_executable_contract() -> None:
+    case = FsqCaseLoader().load_case(ROOT / "examples" / "android" / "cross-app-receipt-to-expense.fsq.yaml")
+
+    steps = _adapter().to_executable_steps(case)
+
+    assert case.config.platform == "android"
+    assert case.config.app_id == "net.gsantner.markor"
+    assert len(steps) == 26
+    assert sum(1 for step in steps if step.action_name.startswith("assert")) == 5
+
+
 def test_windows_strict_replay_allows_null_targets(tmp_path: Path) -> None:
     case_path = tmp_path / "null-targets.fsq.yaml"
     case_path.write_text(
