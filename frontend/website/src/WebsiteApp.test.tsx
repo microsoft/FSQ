@@ -17,6 +17,8 @@ describe('WebsiteApp', () => {
     render(<WebsiteApp />);
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Describe a goal. Test the real app.');
+    expect(screen.getByText('Record once with AI. Replay strictly with zero LLM in CI')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'FSQ website home' })).toHaveAttribute('href', 'https://microsoft.github.io/FSQ/');
     const cards = within(screen.getByTestId('setup-choices')).getAllByRole('article');
     expect(cards).toHaveLength(2);
     for (const [index, title] of ['Coding Agent', 'FSQ UI'].entries()) {
@@ -77,15 +79,15 @@ describe('WebsiteApp', () => {
     const writeText = clipboard();
     render(<WebsiteApp />);
     const scenario = screen.getByLabelText('First test goal');
-    for (const text of ['FSQ-lab/FSQ', 'About', 'Describe a goal.', 'Test the real app.', 'Do not sign in']) expect(scenario).toHaveTextContent(text);
+    for (const text of ['microsoft/FSQ', 'About', 'Describe a goal.', 'Test the real app.', 'Do not sign in']) expect(scenario).toHaveTextContent(text);
     await userEvent.click(screen.getByRole('button', { name: 'Copy test goal' }));
     expect(writeText).toHaveBeenCalledWith(scenario.textContent);
     expect(screen.getByText('Test goal copied.')).toBeInTheDocument();
     expect(screen.queryByText('Commands copied.')).toBeNull();
     expect(screen.getByText(/recorded demonstration uses Android/)).toBeInTheDocument();
     expect(screen.getByText(/replay is always a separate action/i)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Star FSQ/ })).toHaveAttribute('href', 'https://github.com/FSQ-lab/FSQ');
-    expect(screen.getByRole('link', { name: /Share your experience/ })).toHaveAttribute('href', 'https://github.com/FSQ-lab/FSQ/issues/new/choose');
+    expect(screen.getByRole('link', { name: /Star FSQ/ })).toHaveAttribute('href', 'https://github.com/microsoft/FSQ');
+    expect(screen.getByRole('link', { name: /Share your experience/ })).toHaveAttribute('href', 'https://github.com/microsoft/FSQ/issues/new/choose');
     expect(screen.getByRole('link', { name: /中文快速开始/ })).toBeInTheDocument();
   });
   it('preserves selectable text and explicit feedback when copying fails', async () => {
@@ -98,9 +100,17 @@ describe('WebsiteApp', () => {
     clipboard(vi.fn().mockRejectedValue(new Error('denied')));
     await userEvent.click(screen.getByRole('button', { name: 'Copy test goal' }));
     expect(screen.getByText('Could not copy automatically. Select and copy the test goal above.')).toBeInTheDocument();
-    expect(screen.getByLabelText('First test goal')).toHaveTextContent('FSQ-lab/FSQ');
+    expect(screen.getByLabelText('First test goal')).toHaveTextContent('microsoft/FSQ');
   });
   it('keeps essential guidance and current demo without JavaScript or automatic embeds', () => {
+    const document = new DOMParser().parseFromString(indexHtml, 'text/html');
+    expect(document.querySelector('link[rel="canonical"]')?.getAttribute('href')).toBe('https://microsoft.github.io/FSQ/');
+    expect(document.querySelector('meta[property="og:url"]')?.getAttribute('content')).toBe('https://microsoft.github.io/FSQ/');
+    for (const selector of ['meta[property="og:image"]', 'meta[name="twitter:image"]']) {
+      expect(document.querySelector(selector)?.getAttribute('content')).toBe('https://microsoft.github.io/FSQ/social-preview.png');
+    }
+    expect(document.body.textContent).toContain('Record once with AI. Replay strictly with zero LLM in CI');
+    expect(document.querySelector('a[href$="getting-started.md#coding-agent"]')?.getAttribute('href')).toBe('https://github.com/microsoft/FSQ/blob/main/docs/getting-started.md#coding-agent');
     for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'fsq case create', 'Create / Run', 'Alpha and privacy', '中文快速开始', youtube]) expect(indexHtml).toContain(text);
     expect(indexHtml).not.toMatch(/<iframe|autoplay|preconnect|localStorage|sessionStorage|google-analytics/i);
     const { container } = render(<WebsiteApp />);

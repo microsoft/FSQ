@@ -5,7 +5,7 @@ import executionUrl from '../../../docs/media/quick-test-execution.png';
 import resultUrl from '../../../docs/media/quick-test-result.png';
 import captionsUrl from '../../../docs/media/quick-test.en.vtt?url&no-inline';
 
-const repository = 'https://github.com/FSQ-lab/FSQ';
+const repository = 'https://github.com/microsoft/FSQ';
 const repositoryFile = repository + '/blob/main';
 
 export type WebsiteMedia = Readonly<{
@@ -23,7 +23,7 @@ export type WebsiteMedia = Readonly<{
 }>;
 
 export const websiteContent = {
-  canonicalUrl: 'https://fsq-lab.github.io/FSQ/',
+  canonicalUrl: 'https://microsoft.github.io/FSQ/',
   logo: { source: logoUrl, alt: 'FSQ — Fully Self Quality' },
   navigation: {
     label: 'Main navigation', home: 'FSQ website home', workflow: 'How it works',
@@ -34,7 +34,7 @@ export const websiteContent = {
   hero: {
     eyebrow: 'Open source · Alpha · Human in control',
     title: 'Describe a goal. Test the real app.',
-    description: 'Describe what to do and what should happen. Let AI operate the real app and verify the outcome. Inspect screenshots, actions, and results to see what happened.',
+    description: 'Record once with AI. Replay strictly with zero LLM in CI',
     setupAction: 'Try FSQ locally', mediaAction: 'Watch the demo',
   },
   workflow: {
@@ -43,7 +43,7 @@ export const websiteContent = {
     steps: [
       {
         title: 'Describe the journey and the checks.',
-        body: 'Search for FSQ-lab/FSQ on GitHub, open the website linked in About, and verify “Describe a goal.” and “Test the real app.” on the destination page.',
+        body: 'Search for microsoft/FSQ on GitHub, open the website linked in About, and verify “Describe a goal.” and “Test the real app.” on the destination page.',
         image: taskUrl, width: 1800, height: 1040,
         alt: 'Editorial task card with a real Quick Test goal: find the FSQ repository, follow About to its website, and verify both homepage headlines.',
         caption: 'Task explanation around a recorded Quick Test goal. Define the outcome before execution.',
@@ -96,7 +96,7 @@ export const websiteContent = {
   example: {
     title: 'Try a complete user journey.',
     introduction: 'Start with Web in your selected browser. The recorded demonstration uses Android; platform setup and execution differ. Search results and outcomes can vary.',
-    goal: 'Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.',
+    goal: 'Use the selected browser to search for the microsoft/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.',
     label: 'First test goal', copyAction: 'Copy test goal', copiedAction: 'Copied test goal',
     success: 'Test goal copied.', failure: 'Could not copy automatically. Select and copy the test goal above.',
   },
