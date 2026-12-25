@@ -105,7 +105,9 @@ appId: net.gsantner.markor
 fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
 ```
 
-**Observed run (v0.5.5):** **26/26** steps passed (**5** explicit assertions) · **0 LLM calls** · **57.55s** ([Markor persisted status note screenshot](docs/media/v0.5.5-android-markor-status-persisted.png)).
+**Observed run (v0.5.5):** **26/26** steps passed (**5** explicit assertions) · **0 LLM calls** · **70.50s** on `AndroidWorldAvd` ([Watch 0:42 HD MP4 demo](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [English captions (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [Provenance](docs/media/v0.5.5-android-demo-provenance.md) · [Markor persisted status note screenshot](docs/media/v0.5.5-android-markor-status-persisted.png)).
+
+[![Watch FSQ v0.5.5 Android strict replay demo (0:42, 26/26 steps, 0 LLM calls)](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
 
 ![Pro Expense on Android showing the persisted Team Lunch 28.5 USD entry](docs/media/v0.5.5-android-pro-expense-persisted.png)
 

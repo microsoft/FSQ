@@ -1,0 +1,35 @@
+1
+00:00:00,000 --> 00:00:03,000
+FSQ v0.5.5: Describe a goal, record once with AI, and replay strictly with zero LLM in CI.
+
+2
+00:00:03,000 --> 00:00:07,600
+Running fsq case test on examples/android/cross-app-receipt-to-expense.fsq.yaml in strict mode with zero LLM calls.
+
+3
+00:00:07,600 --> 00:00:12,500
+Step 1 in Markor: open trip-receipt.md and assert Team Lunch, 28.50, Food, and Q4 Sprint Sync.
+
+4
+00:00:12,500 --> 00:00:19,400
+Step 2 in Pro Expense: complete welcome onboarding, add the Team Lunch 28.50 USD expense, and assert it is visible.
+
+5
+00:00:19,400 --> 00:00:26,000
+Step 3 back in Markor: append "- Status: Logged in Pro Expense" to trip-receipt.md and save the note.
+
+6
+00:00:26,000 --> 00:00:30,400
+Markor verifies the appended status line persists after saving and reopening the file.
+
+7
+00:00:30,400 --> 00:00:33,500
+Step 4 back in Pro Expense: assert Team Lunch remains persisted. All 26 of 26 steps pass with 0 LLM calls in 70.50 seconds.
+
+8
+00:00:33,500 --> 00:00:39,000
+FSQ writes an offline fsq.report/v1 HTML evidence report with run outcomes, step timeline, and inspectable artifacts.
+
+9
+00:00:39,000 --> 00:00:41,667
+Install FSQ with uv tool install fsq-agent. Source and docs at github.com/microsoft/FSQ.

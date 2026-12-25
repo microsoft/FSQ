@@ -42,7 +42,7 @@ fsq ui
 
 ## 完整首次测试
 
-Web 便于开始；[当前视频](https://youtu.be/f1sobvVHNg0) 展示 Android。两者设置和执行不同，搜索结果和测试结果可能变化。
+Web 便于开始；[当前 v0.5.5 视频](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) 展示 Android 严格回放。两者设置和执行不同，搜索结果和测试结果可能变化。
 
 ```text
 使用已选择的浏览器搜索 FSQ-lab/FSQ GitHub 仓库。打开该仓库，访问 About 区域中的官网链接，验证目标页面同时显示 “Describe a goal.” 和 “Test the real app.”，并结合捕获的页面证据报告结果。只浏览公开页面，不登录、不修改仓库内容、不提交表单。如果无法识别仓库或 About 官网链接，停止并报告阻碍。
