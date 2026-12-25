@@ -88,7 +88,7 @@
       "score_percent": 95.7,
       "display_score": "95.7%",
       "annotation": "MIT · Single Model · Strict Budget · 0 App Skills",
-      "repository": "https://github.com/FSQ-lab/FSQ",
+      "repository": "https://github.com/microsoft/FSQ",
       "license": "MIT",
       "openness": "open-source-agent",
       "disclosure": "Frozen agent revision 33113e4594ad976e6235f2e9c4f19a444b489c0e is public. Mode B outer_single_settlement; three disclosed task-contract fixes, not stock-strict.",

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Own the public English FSQ introduction website at `https://fsq-lab.github.io/FSQ/`. The single-page site helps developers, QA engineers, open-source evaluators, and potential contributors understand FSQ's evidence-first alpha workflow and choose either a Coding Agent or the FSQ UI as an equal way to begin.
+Own the public English FSQ introduction website at `https://microsoft.github.io/FSQ/`. The single-page site helps developers, QA engineers, open-source evaluators, and potential contributors understand FSQ's evidence-first alpha workflow and choose either a Coding Agent or the FSQ UI as an equal way to begin.
 
 The Website does not execute FSQ, collect credentials or visitor input, replace project documentation, serve the Control Plane, or own product runtime behavior.
 
@@ -18,20 +18,20 @@ The Website does not execute FSQ, collect credentials or visitor input, replace 
 ## Public Interface
 
 - `index.html` is the English GitHub Pages entry below the `/FSQ/` project-site base path.
-- The canonical URL is `https://fsq-lab.github.io/FSQ/`.
+- The canonical URL is `https://microsoft.github.io/FSQ/`.
 - The page presents FSQ as open-source alpha software for goal-driven real-UI testing that records inspectable evidence. It states that a run may produce a Case, that users review results and any returned Case, and that deterministic replay is a separate user choice.
-- The page retains its light white-and-green visual system and the hero headline `Describe a goal. Test the real app.`. Its concise description leads with natural-language goals, real-UI execution and verification, and inspectable screenshots, actions, and results.
+- The page retains its light white-and-green visual system and the hero headline `Describe a goal. Test the real app.`. Its hero subtitle is `Record once with AI. Replay strictly with zero LLM in CI`. Supporting copy describes natural-language goals, real-UI execution and verification, and inspectable screenshots, actions, and results.
 - The page contains an approved replaceable demonstration-media area, a three-part workflow explanation with contextualized real screenshots, supported-platform context, two equal setup paths, a shared complete first-test example, progressive capability descriptions, alpha/privacy guidance, and project/documentation links.
 - The two setup paths are titled `Coding Agent` and `FSQ UI`. They use the same semantic heading level, typography, visual weight, container treatment, and action prominence. They are alternatives, carry no sequential numbering or progression language, and remain visibly equal when stacked at narrow widths.
 - The Coding Agent path links to the authoritative approval-aware Coding Agent setup and states that Provider credentials must not be pasted into Coding Agent chat.
 - The FSQ UI path links to the authoritative UI setup, may offer the documented installation and launch commands for copying, and states that Provider and model configuration occurs in the local UI. Copy failure leaves selectable command text and exposes an explicit nearby failure message.
 - Both setup paths lead to one real-UI Explore test and result/evidence review. Coding Agent uses `fsq case create`; FSQ UI opens `Create / Run`. Short summaries precede setup details; Python 3.11+, configured Provider/model and platform prerequisites remain visible. Neither path requires Workspace initialization or automatically starts Strict replay.
-- A shared copyable first-test example searches for `FSQ-lab/FSQ`, follows the repository About website link, and checks both homepage headlines. It distinguishes the Web first-use option from the recorded Android run. Copy feedback is local to the owning control and preserves selectable text on failure.
+- A shared copyable first-test example searches for `microsoft/FSQ`, follows the repository About website link, and checks both homepage headlines. It distinguishes the Web first-use option from the recorded Android run. Copy feedback is local to the owning control and preserves selectable text on failure.
 - Case publication and Strict replay are presented separately from the result/evidence review. Star and experience-feedback links appear after trial guidance and navigate to the canonical GitHub repository without automatic submission or tracking. A visible link leads to the Chinese getting-started guide.
 - Web, Android, Windows, and macOS are presented as supported target platforms subject to platform-specific prerequisites.
 - The demonstration initially shows a repository-owned 16:9 real-device/execution poster, an accessible play button, and a duration label. Activating the button replaces the poster in place with native HTML video controls for playback, pause, seeking, and fullscreen where supported. The player uses the approved external GitHub video attachment and same-origin captions; no external video URL is assigned to a loading element before activation, and there is no page-load autoplay or third-party iframe/player library.
 - Explicit GitHub-video and YouTube links remain available independently of playback. Loading and playback errors expose nearby status or fallback guidance without hiding those links or the rest of the page. Playback start is claimed only after the browser confirms playback; rejected playback leaves native/manual controls usable.
-- Primary project links use `FSQ-lab/FSQ`; `microsoft/FSQ` is not presented as the canonical project.
+- Primary project links use the canonical repository `https://github.com/microsoft/FSQ`. External benchmark evidence links remain at `https://github.com/FSQ-lab/benchmarks`.
 - Navigation includes `Benchmarks` linking to `#benchmarks`. The AndroidWorld benchmark section follows `How it works` and precedes `Try FSQ`, retaining the warm-white, pale-green, deep-green visual system and the Explore onboarding journey.
 - The benchmark result is `95.69% (111 / 116 tasks, pass@1)` with `0 invalid · 0 task retries`. Its frozen experiment identifies FSQ `33113e4`, appium-connect-agent `9d197f1`, AndroidWorld `668267e`, `seed=30`, and client-selected `gpt-6.1-sol`.
 - Four evidence-linked explanations cover Single-Model Architecture (Not Multi-Model), Zero App-Specific Skills, Strict Step Budget & True `pass@1`, and Transparent Upstream Grading. Planning, execution, internal verification, and `inspect_with_ai` use the same configured model without a dedicated grounding or verification model. Two generic skills, not app-specific cards or scripts, are loaded. Each task has the `int(10 × complexity)` admitted Harness write-action cap; admitted writes remain charged on failure, denied dispatches consume no admission, reads/assertions are excluded, and composite text entry is one dispatch. Separate task Workspaces load no cross-task knowledge; they share the emulator and host identity. These statements do not claim no benchmark-informed generic guidance or one inference call.
@@ -81,7 +81,7 @@ The Website does not execute FSQ, collect credentials or visitor input, replace 
 - `index.html`: English document metadata and browser entry.
 - `src/main.tsx`: React root creation and global style entry.
 - `src/WebsiteApp.tsx`: Semantic single-page composition and user-visible workflows.
-- `src/content.ts`: Typed copy, canonical destinations, and replaceable media metadata.
+- `src/content.ts`: Typed copy, canonical destinations, and replaceable media metadata, importing repository-owned workflow screenshots (including sanitized FSQ v0.5.5 Windows Sandbox execution `docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png` and Strict evidence report `docs/media/v0.5.5-run-report-overview.png`) bundled below `/FSQ/`.
 - `src/styles.css`: Light visual system, responsive layout, focus, reduced-motion, and print-safe rules.
 - `src/WebsiteApp.test.tsx`: Focused content, hierarchy, navigation, copy-feedback, and no-tracking contract tests.
 - `public/benchmarks/`: Reviewed WebP case observations and their `cases.json` provenance, copied from the approved evaluation handoff; assets resolve under the configured `/FSQ/` base path.

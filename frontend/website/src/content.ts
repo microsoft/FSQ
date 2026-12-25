@@ -1,11 +1,11 @@
 import logoUrl from '../../../docs/assets/logo-light.svg';
 import mediaPosterUrl from '../../../docs/media/quick-test-poster.png';
 import taskUrl from '../../../docs/media/quick-test-task.png';
-import executionUrl from '../../../docs/media/quick-test-execution.png';
-import resultUrl from '../../../docs/media/quick-test-result.png';
+import executionUrl from '../../../docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png';
+import resultUrl from '../../../docs/media/v0.5.5-run-report-overview.png';
 import captionsUrl from '../../../docs/media/quick-test.en.vtt?url&no-inline';
 
-const repository = 'https://github.com/FSQ-lab/FSQ';
+const repository = 'https://github.com/microsoft/FSQ';
 const repositoryFile = repository + '/blob/main';
 
 export type WebsiteMedia = Readonly<{
@@ -23,7 +23,7 @@ export type WebsiteMedia = Readonly<{
 }>;
 
 export const websiteContent = {
-  canonicalUrl: 'https://fsq-lab.github.io/FSQ/',
+  canonicalUrl: 'https://microsoft.github.io/FSQ/',
   logo: { source: logoUrl, alt: 'FSQ — Fully Self Quality' },
   navigation: {
     label: 'Main navigation', home: 'FSQ website home', workflow: 'How it works',
@@ -34,33 +34,33 @@ export const websiteContent = {
   hero: {
     eyebrow: 'Open source · Alpha · Human in control',
     title: 'Describe a goal. Test the real app.',
-    description: 'Describe what to do and what should happen. Let AI operate the real app and verify the outcome. Inspect screenshots, actions, and results to see what happened.',
+    description: 'Record once with AI. Replay strictly with zero LLM in CI',
     setupAction: 'Try FSQ locally', mediaAction: 'Watch the demo',
   },
   workflow: {
     title: 'From goal to evidence.',
-    introduction: 'One journey: find the FSQ repository, follow its website link, and check the homepage. These recorded Android screens show the task, execution, and result; the surrounding explanations are editorial.',
+    introduction: 'Define a natural-language goal, record real-app execution with inspectable evidence, and replay validated Cases strictly with zero LLM. Below: a recorded goal definition alongside FSQ v0.5.5 real-app execution in Windows Sandbox and its Strict evidence report.',
     steps: [
       {
         title: 'Describe the journey and the checks.',
-        body: 'Search for FSQ-lab/FSQ on GitHub, open the website linked in About, and verify “Describe a goal.” and “Test the real app.” on the destination page.',
+        body: 'Search for microsoft/FSQ on GitHub, open the website linked in About, and verify “Describe a goal.” and “Test the real app.” on the destination page.',
         image: taskUrl, width: 1800, height: 1040,
         alt: 'Editorial task card with a real Quick Test goal: find the FSQ repository, follow About to its website, and verify both homepage headlines.',
         caption: 'Task explanation around a recorded Quick Test goal. Define the outcome before execution.',
       },
       {
         title: 'Watch AI operate the real app.',
-        body: 'The recorded Android run navigates the browser while FSQ captures actions and screen evidence. The execution view connects the live device screen with the action timeline.',
-        image: executionUrl, width: 1593, height: 705,
-        alt: 'Recorded FSQ execution view showing the Android browser beside the test action timeline.',
-        caption: 'Real execution capture from the Android demonstration.',
+        body: 'FSQ drives real desktop, mobile, and web interfaces while capturing actions and screen evidence. Here, Microsoft Edge runs in a clean Windows Sandbox, enables both Home and History toolbar buttons, restarts completely, and verifies that both settings persist.',
+        image: executionUrl, width: 2100, height: 1518,
+        alt: 'Microsoft Edge running in Windows Sandbox showing Home and History buttons enabled on the toolbar and toggled on in Appearance / Toolbar settings after restart.',
+        caption: 'FSQ v0.5.5 real-app execution in Windows Sandbox: Edge toolbar persistence verified after restart.',
       },
       {
         title: 'Check the result against the evidence.',
-        body: 'The captured destination shows both required headlines. The Run report separately shows execution success, verification success, and complete evidence. Review the recorded page as well as the reported outcome.',
-        image: resultUrl, width: 1800, height: 1040,
-        alt: 'Editorial result card pairing the captured FSQ homepage headlines with the same test’s Run report showing execution and verification success.',
-        caption: 'Recorded page and Run report, with editorial explanation. A result remains inspectable.',
+        body: 'The FSQ v0.5.5 Strict evidence report separates execution status, verification status, evidence completeness, and every deterministic step with inspectable artifacts. Replay verified Cases strictly with zero LLM calls in CI.',
+        image: resultUrl, width: 2880, height: 1800,
+        alt: 'FSQ v0.5.5 Strict evidence report showing PASSED status, complete evidence, run outcomes, and the step timeline for settings-toolbar-persistence.',
+        caption: 'FSQ v0.5.5 Strict evidence report (fsq.report/v1) from zero-LLM deterministic replay.',
       },
     ],
   },
@@ -96,7 +96,7 @@ export const websiteContent = {
   example: {
     title: 'Try a complete user journey.',
     introduction: 'Start with Web in your selected browser. The recorded demonstration uses Android; platform setup and execution differ. Search results and outcomes can vary.',
-    goal: 'Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.',
+    goal: 'Use the selected browser to search for the microsoft/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.',
     label: 'First test goal', copyAction: 'Copy test goal', copiedAction: 'Copied test goal',
     success: 'Test goal copied.', failure: 'Could not copy automatically. Select and copy the test goal above.',
   },
