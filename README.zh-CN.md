@@ -6,18 +6,19 @@
   </picture>
 </p>
 
-<h3 align="center">描述测试目标，让 AI 测试真实应用。</h3>
+<h3 align="center">描述测试目标，AI 录制一次，CI 零 LLM 严格回放。</h3>
 
-<p align="center">用自然语言描述要做什么、应该发生什么。AI 操作真实应用并验证结果，FSQ 保留截图、操作和结果，供你检查。</p>
-
-<p align="center">来自 <a href="https://github.com/FSQ-lab">FSQ Lab</a> 的开源项目。</p>
+<p align="center">
+  面向 <strong>Web、Android、iOS、Windows（含托管沙盒）与 macOS</strong> 的证据优先 AI UI 测试。
+  让 AI 操作真实应用并验证结果，生成可审查的 <code>.fsq.yaml</code> Case 与可离线检查的执行证据。
+</p>
 
 <p align="center">
   <a href="https://github.com/microsoft/FSQ/actions/workflows/ci.yml"><img src="https://github.com/microsoft/FSQ/actions/workflows/ci.yml/badge.svg" alt="CI 状态"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 或更高版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT 许可证"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha 状态">
-  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116%29-brightgreen" alt="AndroidWorld：95.69%（111/116）"></a>
+  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116*%29-brightgreen" alt="AndroidWorld：95.69%（111/116*）"></a>
 </p>
 
 <p align="center">
@@ -37,11 +38,44 @@ https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f
 
 视频展示 Android 上的一次真实 Quick Test；下方可先用 Web 试用。两者环境和执行过程不同，搜索结果与测试结果不作保证。
 
+## 一次 AI 探索，CI 零 LLM 严格回放
+
+- **`fsq case create`** 让 AI 按自然语言目标探索真实应用、验证结果，并产出可审查的 `.fsq.yaml` Case。
+- **`fsq case test`** 在 CI 中以**零 LLM 调用**按步骤严格回放原样 Case，并保存离线可检查的证据。
+
+```yaml
+schemaVersion: fsq.ai-test/v1
+name: TodoMVC smoke test
+platform: web
+---
+- startBrowser
+- navigateTo:
+    url: https://todomvc.com/examples/react/dist/
+- assertVisible:
+    target: TodoMVC heading
+    locator:
+      role: heading
+      name: todos
+    optional: false
+- closeBrowser
+```
+
+可用仓库内置的另一份完整录制 TodoMVC 示例体验零 LLM 回放：
+
+```bash
+fsq case test examples/web/example-domain.fsq.yaml
+```
+
 ## 基准测评
 
-AndroidWorld **95.69%（111/116，pass@1）** · **Single Model · Strict Budget · 0 App Skills**。
+AndroidWorld **95.69%（111/116*，pass@1）** · **Single Model · Strict Budget · 0 App Skills**。
 
 <p align="center"><a href="frontend/website/public/benchmarks/androidworld-leaderboard.png"><img src="frontend/website/public/benchmarks/androidworld-leaderboard.png" width="100%" alt="AndroidWorld Benchmark Leaderboard Comparison — 开源与源码公开代表项目对比，含人类参考基线"></a></p>
+
+[完整中文报告](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/README.zh-CN.md) · [METHOD](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/METHOD.md) · [对比来源与公开范围](frontend/website/public/benchmarks/leaderboard.json) · [完整证据](https://github.com/FSQ-lab/benchmarks/releases/tag/androidworld-2026-11-19)
+
+<details>
+<summary>评测协议与对比口径说明（111/116*、Mode B、榜单说明）</summary>
 
 本图是代表性开源与源码公开项目的公开成绩快照，含人类参考，依据 Google Research 2026 年 11 月归档榜单及后续报告；
 **不是含闭源提交的完整总榜，也不是官方同协议排名**。各项目协议、步数预算及分数与代码 commit 的绑定程度不同，不能按行序宣称受控名次。
@@ -50,7 +84,8 @@ Phone Use 源码公开但许可证未核实；UI-Venus/UI-TARS 仅核实公开�
 
 FSQ 使用 **113 项原版任务 + 3 项披露的任务契约修正、mode B**，并非原版 stock-strict 成绩；图中 95.7% 为圆整值，`111/116*` 对应这些条件。
 单一模型指跨多次推理调用使用同一配置模型，0 App Skills 指不使用应用专属 Skill。冻结版本、预算计数和审计局限以 METHOD 为准。
-[完整中文报告](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/README.zh-CN.md) · [METHOD](https://github.com/FSQ-lab/benchmarks/blob/main/androidworld/METHOD.md) · [对比来源与公开范围](frontend/website/public/benchmarks/leaderboard.json) · [完整证据](https://github.com/FSQ-lab/benchmarks/releases/tag/androidworld-2026-11-19)
+
+</details>
 
 ## 快速开始
 
@@ -79,7 +114,7 @@ fsq ui
 将以下完整目标复制到任一入口，只浏览公开页面：
 
 ```text
-使用已选择的浏览器搜索 FSQ-lab/FSQ GitHub 仓库。打开该仓库，访问 About 区域中的官网链接，验证目标页面同时显示 “Describe a goal.” 和 “Test the real app.”，并结合捕获的页面证据报告结果。只浏览公开页面，不登录、不修改仓库内容、不提交表单。如果无法识别仓库或 About 官网链接，停止并报告阻碍。
+使用已选择的浏览器打开 https://github.com/microsoft/FSQ，访问官网链接，验证目标页面同时显示 "Describe a goal." 和 "Test the real app."，并结合捕获的页面证据报告结果。只浏览公开页面。
 ```
 
 运行后对照报告与页面证据；失败、无法确定或准备错误都不能当作检查通过。
