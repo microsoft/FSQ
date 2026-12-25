@@ -1,0 +1,131 @@
+schemaVersion: fsq.ai-test/v1
+name: cross-app-receipt-to-expense
+description: 'In Markor (net.gsantner.markor), open trip-receipt.md and verify it lists Item: Team Lunch, Amount: 28.50, Category: Food, Note: Q4 Sprint Sync. Then switch to Pro Expense (com.arduia.expense); if the welcome onboarding appears, complete it (select United States(English) and continue to the main screen). Add a new expense with Name "Team Lunch", Amount "28.50", Category "Food", and Note "Q4 Sprint Sync", then save it and verify "Team Lunch" appears in Pro Expense. Next, switch back to Markor (net.gsantner.markor), open trip-receipt.md, append "- Status: Logged in Pro Expense", save the note, and verify that line is visible. Finally, switch back to Pro Expense (com.arduia.expense) and assert that "Team Lunch" is still persisted.'
+platform: android
+appId: net.gsantner.markor
+tags:
+  - recorded
+  - dynamic-llm
+env: {}
+properties: {}
+onCaseStart: []
+onCaseComplete: []
+---
+- launchApp:
+    app_id: net.gsantner.markor
+- tapOn:
+    target: trip-receipt.md
+- assert:
+    element:
+      resourceId: document__fragment__edit__highlighting_editor
+    text:
+      equals: '# Trip Receipt
+
+        - Item: Team Lunch
+
+        - Amount: 28.50
+
+        - Category: Food
+
+        - Note: Q4 Sprint Sync
+
+        '
+    optional: false
+- launchApp:
+    app_id: com.arduia.expense
+- tapOn:
+    target: United States(English)
+- tapOn:
+    locator:
+      resourceId: btn_continue
+- tapOn:
+    locator:
+      resourceId: btn_continue
+- tapOn:
+    locator:
+      resourceId: fb_main_add
+- inputText:
+    locator:
+      resourceId: edt_name
+    text: Team Lunch
+    textType: literal
+- inputText:
+    locator:
+      resourceId: edt_amount
+    text: '28.50'
+    textType: literal
+- tapOn:
+    target: Food
+- inputText:
+    locator:
+      resourceId: edt_note
+    text: Q4 Sprint Sync
+    textType: literal
+- pressKey:
+    key: Back
+- tapOn:
+    locator:
+      resourceId: btn_save
+- assertVisible:
+    locator:
+      resourceId: com.arduia.expense:id/tv_name
+      text: Team Lunch
+    optional: false
+- launchApp:
+    app_id: net.gsantner.markor
+- tapOn:
+    target: trip-receipt.md
+- inputText:
+    locator:
+      resourceId: document__fragment__edit__highlighting_editor
+    text: '# Trip Receipt
+
+      - Item: Team Lunch
+
+      - Amount: 28.50
+
+      - Category: Food
+
+      - Note: Q4 Sprint Sync
+
+      - Status: Logged in Pro Expense
+
+      '
+    textType: literal
+- tapOn:
+    locator:
+      resourceId: action_save
+- pressKey:
+    key: Back
+- pressKey:
+    key: Back
+- assertVisible:
+    target: trip-receipt.md
+    optional: false
+- tapOn:
+    target: trip-receipt.md
+- assert:
+    element:
+      resourceId: document__fragment__edit__highlighting_editor
+    text:
+      equals: '# Trip Receipt
+
+        - Item: Team Lunch
+
+        - Amount: 28.50
+
+        - Category: Food
+
+        - Note: Q4 Sprint Sync
+
+        - Status: Logged in Pro Expense
+
+        '
+    optional: false
+- launchApp:
+    app_id: com.arduia.expense
+- assertVisible:
+    locator:
+      resourceId: com.arduia.expense:id/tv_name
+      text: Team Lunch
+    optional: false

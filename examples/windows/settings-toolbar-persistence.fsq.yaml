@@ -1,0 +1,105 @@
+schemaVersion: fsq.ai-test/v1
+name: settings-toolbar-persistence
+description: Launch Microsoft Edge in a clean Windows Sandbox, navigate to edge://settings/appearance, open Toolbar settings, enable both the Home and History toolbar button switches, verify both are checked via UI Automation, restart Edge completely, and verify both settings persist after relaunch.
+platform: windows
+appId: edge
+tags:
+  - recorded
+  - dynamic-llm
+env: {}
+properties: {}
+onCaseStart: []
+onCaseComplete: []
+---
+- launchApp: {}
+- typeText:
+    target: Edge address bar
+    locator:
+      control_type: Edit
+      automation_id: view_1017
+      class_name: OmniboxViewViews
+    text: edge://settings/appearance
+    textType: literal
+    clear: true
+- pressKey:
+    key: '{ENTER}'
+    scope: window
+- clickOn:
+    target: Home button shortcut on Appearance page
+    locator:
+      title: Home button
+      control_type: Button
+      automation_id: fluent-button
+- clickOn:
+    target: Turn on Home
+    locator:
+      title: Home
+      control_type: Button
+      parent_title: Home
+      parent_control_type: Group
+- clickOn:
+    target: Turn on History
+    locator:
+      title: History
+      control_type: Button
+      parent_title: History
+      parent_control_type: Group
+- assertState:
+    target: Home switch before restart
+    locator:
+      title: Home
+      control_type: Button
+      parent_title: Home
+      parent_control_type: Group
+    checked: true
+- assertState:
+    target: History switch before restart
+    locator:
+      title: History
+      control_type: Button
+      parent_title: History
+      parent_control_type: Group
+    checked: true
+- clickOn:
+    target: Close Edge normally
+    locator:
+      title: Close
+      control_type: Button
+      automation_id: view_7
+      class_name: EdgeWindowsCaptionButton
+- killApp: {}
+- launchApp: {}
+- typeText:
+    target: Edge address bar after relaunch
+    locator:
+      control_type: Edit
+      automation_id: view_1017
+      class_name: OmniboxViewViews
+    text: edge://settings/appearance
+    textType: literal
+    clear: true
+- pressKey:
+    key: '{ENTER}'
+    scope: window
+- clickOn:
+    target: Home button shortcut on Appearance page after relaunch
+    locator:
+      title: Home button
+      control_type: Button
+      automation_id: fluent-button
+- assertState:
+    target: Home switch after restart
+    locator:
+      title: Home
+      control_type: Button
+      parent_title: Home
+      parent_control_type: Group
+    checked: true
+- assertState:
+    target: History switch after restart
+    locator:
+      title: History
+      control_type: Button
+      parent_title: History
+      parent_control_type: Group
+    checked: true

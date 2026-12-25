@@ -327,32 +327,35 @@ def _markdown_section(document: str, heading: str) -> str:
 
 
 def test_readmes_share_current_media_and_resolvable_local_destinations() -> None:
-    current_video = "https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f"
-    current_youtube = "https://youtu.be/f1sobvVHNg0"
-    expected_images = {f"docs/media/quick-test-{name}.png" for name in ("task", "execution", "result")}
+    expected_images = {
+        "docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png",
+        "docs/media/v0.5.5-run-report-overview.png",
+        "docs/media/v0.5.5-android-pro-expense-persisted.png",
+        "docs/media/v0.5.5-android-run-report-overview.png",
+    }
     for name in ("README.md", "README.zh-CN.md"):
         path = ROOT / name
         readme = path.read_text(encoding="utf-8")
-        assert current_video in readme
-        assert current_youtube in readme
-        demo_heading = "## See a complete test" if name == "README.md" else "## 看一次完整测试"
-        demo = _markdown_section(readme, demo_heading)
-        assert demo.splitlines().count(current_video) == 1
-        assert re.search(rf"(?<!!)\[[^\]\n]+\]\({re.escape(current_youtube)}\)", demo)
-        assert "![" not in demo
-        assert "<img" not in demo.lower()
+        showcase_heading = "## Showcase" if name == "README.md" else "## 实机展示"
+        showcase = _markdown_section(readme, showcase_heading)
+        assert "examples/windows/settings-toolbar-persistence.fsq.yaml" in showcase
+        assert "examples/android/cross-app-receipt-to-expense.fsq.yaml" in showcase
+        assert "docs/media/v0.5.5-android-markor-status-persisted.png" in showcase
         assert "aa9d0a12-2f93-4894-8349-52a013424939" not in readme
         assert "QqCahxGDdS0" not in readme
+        assert "quick-test-task.png" not in readme
+        assert "quick-test-execution.png" not in readme
+        assert "quick-test-result.png" not in readme
         images = re.findall(r"!\[([^\]]+)\]\((docs/media/[^)]+)\)", readme)
         assert {target for _, target in images} == expected_images
         for alt, target in images:
             assert alt.strip()
             assert (ROOT / target).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-        assert "docs/media/quick-test.en.srt" in readme
-        assert "docs/media/quick-test-demo-provenance.md" in readme
-        assert "https://fsq-lab.github.io/FSQ/" in readme
-        assert "Web" in readme
-        assert "Android" in readme
+        assert (ROOT / "docs/media/v0.5.5-android-markor-status-persisted.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert "https://microsoft.github.io/FSQ/" in readme
+        assert "https://fsq-lab.github.io/FSQ/" not in readme
+        for platform_name in ("Web", "Android", "iOS", "Windows", "macOS"):
+            assert platform_name in readme
 
         # Check actual linked files and heading fragments, not just expected strings.
         targets = re.findall(r'\]\(([^)\s]+)\)|(?:href|src|srcset)="([^"]+)"', readme)
@@ -524,12 +527,16 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "quick_heading", "advanced_heading", "feedback_heading", "safety_patterns"),
+    ("name", "showcase_heading", "why_heading", "quick_heading", "ci_heading", "platform_heading", "benchmarks_heading", "feedback_heading", "safety_patterns"),
     [
         (
             "README.md",
+            "## Showcase",
+            "## Why FSQ",
             "## Quick start",
-            "## Go further when you need to",
+            "## CI integration",
+            "## Platform support",
+            "## Benchmarks",
             "## Help shape FSQ",
             (
                 r"supported[^\n]*Provider",
@@ -538,15 +545,19 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
                 r"never[^\n]*chat",
                 r"Evidence[^\n]*local",
                 r"private app data",
-                r"Review[^\n]*sharing",
+                r"review[^\n]*sharing",
                 r"alpha",
             ),
         ),
         (
             "README.zh-CN.md",
+            "## 实机展示",
+            "## 为什么选择 FSQ",
             "## 快速开始",
-            "## 需要时再进阶",
-            "## 一起完善 FSQ",
+            "## CI 集成示例",
+            "## 平台支持矩阵",
+            "## 基准测评",
+            "## 参与贡献与反馈",
             (
                 r"受支持[^\n]*Provider",
                 r"明确[^\n]*模型",
@@ -561,16 +572,43 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
     ],
     ids=("english", "chinese"),
 )
-def test_readme_uses_current_installation_and_cli_contract(name: str, quick_heading: str, advanced_heading: str, feedback_heading: str, safety_patterns: tuple[str, ...]) -> None:
+def test_readme_uses_current_installation_and_cli_contract(
+    name: str,
+    showcase_heading: str,
+    why_heading: str,
+    quick_heading: str,
+    ci_heading: str,
+    platform_heading: str,
+    benchmarks_heading: str,
+    feedback_heading: str,
+    safety_patterns: tuple[str, ...],
+) -> None:
     readme = (ROOT / name).read_text(encoding="utf-8")
-    assert "Python 3.11+" in _markdown_section(readme, quick_heading)
+    quick = " ".join(_markdown_section(readme, quick_heading).split())
+    assert "Python 3.11+" in quick
+    assert all(marker in quick for marker in ("fsq case create", "fsq case test", "**Cases**", "**Runs**", "#managed-windows-sandbox"))
+    for provider_id in ("openai", "azure_openai", "github_copilot", "google_gemini", "deepseek", "kimi"):
+        assert f"`{provider_id}`" in quick
     # Source wrapping is presentation, not a safety contract.
     safety_text = re.sub(r"(?<!\n)\n(?!\n)", " ", readme)
     for pattern in safety_patterns:
         assert re.search(pattern, safety_text, re.IGNORECASE), (name, pattern)
-    advanced = " ".join(_markdown_section(readme, advanced_heading).split())
-    assert all(marker in advanced for marker in ("fsq case create", "fsq case test", "**Cases**", "**Runs**", "#managed-windows-sandbox"))
-    assert readme.index(quick_heading) < readme.index(advanced_heading) < readme.index(feedback_heading)
+    ci_section = _markdown_section(readme, ci_heading)
+    assert "fsq case test" in ci_section
+    assert "--junit-xml" in ci_section
+    assert "actions/upload-artifact@v4" in ci_section
+    platform_section = _markdown_section(readme, platform_heading)
+    for platform_name in ("Web", "Android", "iOS", "Windows", "macOS"):
+        assert platform_name in platform_section
+    assert (
+        readme.index(showcase_heading)
+        < readme.index(why_heading)
+        < readme.index(quick_heading)
+        < readme.index(ci_heading)
+        < readme.index(platform_heading)
+        < readme.index(benchmarks_heading)
+        < readme.index(feedback_heading)
+    )
     assert "https://github.com/microsoft/FSQ/actions/workflows/ci.yml" in readme
     assert "https://github.com/microsoft/FSQ/actions/workflows/ci.yml/badge.svg" in readme
     feedback = _markdown_section(readme, feedback_heading)
@@ -582,6 +620,7 @@ def test_readme_uses_current_installation_and_cli_contract(name: str, quick_head
         "docs/getting-started.zh-CN.md" if "zh-CN" in name else "docs/getting-started.md",
         "docs/platform-prerequisites.md",
         "docs/support-and-stability.md",
+        "docs/ci-evidence.md",
         "SECURITY.md",
         "CONTRIBUTING.md",
         "LICENSE",
