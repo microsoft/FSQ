@@ -81,7 +81,7 @@ The Website does not execute FSQ, collect credentials or visitor input, replace 
 - `index.html`: English document metadata and browser entry.
 - `src/main.tsx`: React root creation and global style entry.
 - `src/WebsiteApp.tsx`: Semantic single-page composition and user-visible workflows.
-- `src/content.ts`: Typed copy, canonical destinations, and replaceable media metadata.
+- `src/content.ts`: Typed copy, canonical destinations, and replaceable media metadata, importing repository-owned workflow screenshots (including sanitized FSQ v0.5.5 Windows Sandbox execution `docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png` and Strict evidence report `docs/media/v0.5.5-run-report-overview.png`) bundled below `/FSQ/`.
 - `src/styles.css`: Light visual system, responsive layout, focus, reduced-motion, and print-safe rules.
 - `src/WebsiteApp.test.tsx`: Focused content, hierarchy, navigation, copy-feedback, and no-tracking contract tests.
 - `public/benchmarks/`: Reviewed WebP case observations and their `cases.json` provenance, copied from the approved evaluation handoff; assets resolve under the configured `/FSQ/` base path.

@@ -116,5 +116,7 @@ describe('WebsiteApp', () => {
     const { container } = render(<WebsiteApp />);
     expect(container.querySelector('iframe, form, input')).toBeNull();
     for (const img of container.querySelectorAll('img')) expect(img).toHaveAttribute('alt');
+    expect(screen.getByRole('img', { name: /Microsoft Edge running in Windows Sandbox/ })).toHaveAttribute('src', expect.stringContaining('v0.5.5-edge-toolbar-persisted-in-wsb'));
+    expect(screen.getByRole('img', { name: /FSQ v0\.5\.5 Strict evidence report/ })).toHaveAttribute('src', expect.stringContaining('v0.5.5-run-report-overview'));
   });
 });

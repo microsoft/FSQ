@@ -1,8 +1,8 @@
 import logoUrl from '../../../docs/assets/logo-light.svg';
 import mediaPosterUrl from '../../../docs/media/quick-test-poster.png';
 import taskUrl from '../../../docs/media/quick-test-task.png';
-import executionUrl from '../../../docs/media/quick-test-execution.png';
-import resultUrl from '../../../docs/media/quick-test-result.png';
+import executionUrl from '../../../docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png';
+import resultUrl from '../../../docs/media/v0.5.5-run-report-overview.png';
 import captionsUrl from '../../../docs/media/quick-test.en.vtt?url&no-inline';
 
 const repository = 'https://github.com/microsoft/FSQ';
@@ -39,7 +39,7 @@ export const websiteContent = {
   },
   workflow: {
     title: 'From goal to evidence.',
-    introduction: 'One journey: find the FSQ repository, follow its website link, and check the homepage. These recorded Android screens show the task, execution, and result; the surrounding explanations are editorial.',
+    introduction: 'Define a natural-language goal, record real-app execution with inspectable evidence, and replay validated Cases strictly with zero LLM. Below: a recorded goal definition alongside FSQ v0.5.5 real-app execution in Windows Sandbox and its Strict evidence report.',
     steps: [
       {
         title: 'Describe the journey and the checks.',
@@ -50,17 +50,17 @@ export const websiteContent = {
       },
       {
         title: 'Watch AI operate the real app.',
-        body: 'The recorded Android run navigates the browser while FSQ captures actions and screen evidence. The execution view connects the live device screen with the action timeline.',
-        image: executionUrl, width: 1593, height: 705,
-        alt: 'Recorded FSQ execution view showing the Android browser beside the test action timeline.',
-        caption: 'Real execution capture from the Android demonstration.',
+        body: 'FSQ drives real desktop, mobile, and web interfaces while capturing actions and screen evidence. Here, Microsoft Edge runs in a clean Windows Sandbox, enables both Home and History toolbar buttons, restarts completely, and verifies that both settings persist.',
+        image: executionUrl, width: 2100, height: 1518,
+        alt: 'Microsoft Edge running in Windows Sandbox showing Home and History buttons enabled on the toolbar and toggled on in Appearance / Toolbar settings after restart.',
+        caption: 'FSQ v0.5.5 real-app execution in Windows Sandbox: Edge toolbar persistence verified after restart.',
       },
       {
         title: 'Check the result against the evidence.',
-        body: 'The captured destination shows both required headlines. The Run report separately shows execution success, verification success, and complete evidence. Review the recorded page as well as the reported outcome.',
-        image: resultUrl, width: 1800, height: 1040,
-        alt: 'Editorial result card pairing the captured FSQ homepage headlines with the same test’s Run report showing execution and verification success.',
-        caption: 'Recorded page and Run report, with editorial explanation. A result remains inspectable.',
+        body: 'The FSQ v0.5.5 Strict evidence report separates execution status, verification status, evidence completeness, and every deterministic step with inspectable artifacts. Replay verified Cases strictly with zero LLM calls in CI.',
+        image: resultUrl, width: 2880, height: 1800,
+        alt: 'FSQ v0.5.5 Strict evidence report showing PASSED status, complete evidence, run outcomes, and the step timeline for settings-toolbar-persistence.',
+        caption: 'FSQ v0.5.5 Strict evidence report (fsq.report/v1) from zero-LLM deterministic replay.',
       },
     ],
   },
