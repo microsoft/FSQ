@@ -1176,6 +1176,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return self._passed({"key": params.key, "scope": params.scope})
         window, hwnd = self._ensure_window_foreground()
         self._require_foreground(hwnd)
+        fg_hwnd = None
         if hwnd is not None:
             fg_hwnd = self._observed_foreground_hwnd if self._observed_foreground_hwnd is not None else self._foreground_window_handle()
             if fg_hwnd and fg_hwnd != hwnd:
@@ -1186,7 +1187,8 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                         self._require_foreground(hwnd)
                     self._send_desktop_keys(params.key)
                     return self._passed({"key": params.key})
-        window.type_keys(params.key, with_spaces=True, set_foreground=hwnd is None)
+        set_foreground = hwnd is None or fg_hwnd == hwnd
+        window.type_keys(params.key, with_spaces=True, set_foreground=set_foreground)
         return self._passed({"key": params.key})
 
     @_windows_driver_tool("hoverOn", description="Move the mouse over a Windows control or explicit screen point.")
