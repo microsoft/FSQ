@@ -105,7 +105,9 @@ appId: net.gsantner.markor
 fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
 ```
 
-**实测结果（v0.5.5）：** **26/26** 步骤通过（含 **5** 个显式断言）· **0 LLM 调用** · **57.55s**（另附 [Markor 写回状态截图](docs/media/v0.5.5-android-markor-status-persisted.png)）。
+**实测结果（v0.5.5）：** **26/26** 步骤通过（含 **5** 个显式断言）· **0 LLM 调用** · `AndroidWorldAvd` 实测 **70.50s**（[观看 0:42 高清 MP4 演示](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [英文字幕 (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [录屏来源记录](docs/media/v0.5.5-android-demo-provenance.md) · [Markor 写回状态截图](docs/media/v0.5.5-android-markor-status-persisted.png)）。
+
+[![观看 FSQ v0.5.5 Android 跨应用零 LLM 严格回放高清演示（0:42，26/26 步骤通过）](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
 
 ![Android 端 Pro Expense 显示已持久化的 Team Lunch 28.5 USD 支出记录](docs/media/v0.5.5-android-pro-expense-persisted.png)
 

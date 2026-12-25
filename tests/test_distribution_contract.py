@@ -330,6 +330,7 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
     expected_images = {
         "docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png",
         "docs/media/v0.5.5-run-report-overview.png",
+        "docs/media/v0.5.5-android-demo-poster.png",
         "docs/media/v0.5.5-android-pro-expense-persisted.png",
         "docs/media/v0.5.5-android-run-report-overview.png",
     }
@@ -341,7 +342,12 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
         assert "examples/windows/settings-toolbar-persistence.fsq.yaml" in showcase
         assert "examples/android/cross-app-receipt-to-expense.fsq.yaml" in showcase
         assert "docs/media/v0.5.5-android-markor-status-persisted.png" in showcase
+        assert "https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4" in showcase
+        assert "docs/media/v0.5.5-android-strict-replay-demo.en.srt" in showcase
+        assert "docs/media/v0.5.5-android-demo-provenance.md" in showcase
         assert "aa9d0a12-2f93-4894-8349-52a013424939" not in readme
+        assert "3acfecf4-bf48-4c76-8245-2eeef0dedb1f" not in readme
+        assert "f1sobvVHNg0" not in readme
         assert "QqCahxGDdS0" not in readme
         assert "quick-test-task.png" not in readme
         assert "quick-test-execution.png" not in readme
@@ -372,10 +378,14 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
                 anchors = {re.sub(r"[^\w\s-]", "", heading).lower().replace(" ", "-") for heading in headings}
                 assert fragment in anchors, target
 
-    srt = (ROOT / "docs/media/quick-test.en.srt").read_text(encoding="utf-8")
-    assert re.search(r"\d{2}:\d{2}:\d{2},\d{3} --> ", srt)
-    expected_vtt = "WEBVTT\n\n" + re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt)
-    assert (ROOT / "docs/media/quick-test.en.vtt").read_text(encoding="utf-8") == expected_vtt
+    for stem in ("quick-test", "v0.5.5-android-strict-replay-demo"):
+        srt = (ROOT / f"docs/media/{stem}.en.srt").read_text(encoding="utf-8")
+        assert re.search(r"\d{2}:\d{2}:\d{2},\d{3} --> ", srt)
+        expected_vtt = "WEBVTT\n\n" + re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt)
+        assert (ROOT / f"docs/media/{stem}.en.vtt").read_text(encoding="utf-8") == expected_vtt
+    demo_mp4 = ROOT / "frontend" / "website" / "public" / "media" / "v0.5.5-android-strict-replay-demo.mp4"
+    assert demo_mp4.is_file()
+    assert demo_mp4.stat().st_size < 10_000_000
 
 
 def test_bilingual_readmes_present_two_complete_quick_start_paths() -> None:

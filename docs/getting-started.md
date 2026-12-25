@@ -42,7 +42,7 @@ Recommended: `uv tool install fsq-agent` (upgrade with `uv tool upgrade fsq-agen
 
 ## Complete first test
 
-Web is an accessible starting option; the [current video](https://youtu.be/f1sobvVHNg0) shows Android. Setup and execution differ, and search results and outcomes can vary.
+Web is an accessible starting option; the [current v0.5.5 video](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) shows Android strict replay. Setup and execution differ, and search results and outcomes can vary.
 
 ```text
 Use the selected browser to search for the FSQ-lab/FSQ GitHub repository. Open that repository, follow the website link in its About section, and verify that the destination page displays both “Describe a goal.” and “Test the real app.” Report the outcome with the captured page evidence. Only browse public pages. Do not sign in, change repository content, or submit forms. Stop and report a blocker if the repository or About website link cannot be identified.

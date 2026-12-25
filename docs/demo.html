@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FSQ — Android Quick Test demonstration</title>
-  <meta name="description" content="Describe a goal, test the real app, and inspect the evidence in this recorded Android Quick Test.">
+  <title>FSQ v0.5.5 — Android Strict Replay demonstration</title>
+  <meta name="description" content="Watch FSQ v0.5.5 replay a 26-step Android cross-app Case strictly with zero LLM calls and offline HTML evidence.">
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; background: #fafbf8; color: #20261e; font: 1rem/1.6 system-ui, sans-serif; }
@@ -26,19 +26,18 @@
 <body>
 <main>
   <h1>Describe a goal. Test the real app.</h1>
-  <p>One Android Quick Test: find FSQ-lab/FSQ, follow its About website link, and verify both homepage headlines. Review the recorded outcome and page evidence.</p>
+  <p>FSQ v0.5.5 Android strict replay: bidirectional Markor &harr; Pro Expense cross-app Case (26/26 steps passed, 0 LLM calls) with offline fsq.report/v1 HTML evidence.</p>
   <div class="player" id="player">
-    <button type="button" id="play" aria-label="Play Android Quick Test demonstration">
-      <img src="media/quick-test-poster.png" alt="Recorded Android browser and FSQ execution view" width="1920" height="1080">
-      <span>▶ Play demo · 2:11</span>
+    <button type="button" id="play" aria-label="Play FSQ v0.5.5 Android strict replay demonstration">
+      <img src="media/v0.5.5-android-demo-poster.png" alt="FSQ v0.5.5 Android strict replay cover showing Pro Expense and CLI completion summary" width="1920" height="1080">
+      <span>▶ Play demo · 0:42</span>
     </button>
   </div>
   <p id="status" role="status" aria-live="polite"></p>
   <nav aria-label="Demo links">
-    <a href="https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f">Open GitHub video</a>
-    <a href="https://youtu.be/f1sobvVHNg0">Watch on YouTube</a>
-    <a href="media/quick-test.en.srt">English captions</a>
-    <a href="media/quick-test-demo-provenance.md">Media sources and review status</a>
+    <a href="https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4">Open MP4 video</a>
+    <a href="media/v0.5.5-android-strict-replay-demo.en.srt">English captions</a>
+    <a href="media/v0.5.5-android-demo-provenance.md">Media sources and review status</a>
     <a href="../README.md">README</a>
     <a href="getting-started.zh-CN.md">中文快速开始</a>
   </nav>
@@ -53,19 +52,19 @@
     video.playsInline = true;
     video.tabIndex = 0;
     video.preload = 'metadata';
-    video.poster = 'media/quick-test-poster.png';
-    video.setAttribute('aria-label', 'Android Quick Test recorded demonstration');
+    video.poster = 'media/v0.5.5-android-demo-poster.png';
+    video.setAttribute('aria-label', 'FSQ v0.5.5 Android strict replay recorded demonstration');
     const captions = document.createElement('track');
-    captions.kind = 'captions'; captions.src = 'media/quick-test.en.vtt';
+    captions.kind = 'captions'; captions.src = 'media/v0.5.5-android-strict-replay-demo.en.vtt';
     captions.srclang = 'en'; captions.label = 'English'; captions.default = true;
     video.append(captions);
     video.addEventListener('playing', () => { status.textContent = 'Playing'; });
     video.addEventListener('waiting', () => { if (!failed) status.textContent = 'Loading video…'; });
     video.addEventListener('pause', () => { if (!failed) status.textContent = 'Paused'; });
     video.addEventListener('ended', () => { status.textContent = 'Demonstration ended.'; });
-    video.addEventListener('error', () => { failed = true; status.textContent = 'Could not load the video. Open GitHub video or YouTube below.'; });
+    video.addEventListener('error', () => { failed = true; status.textContent = 'Could not load the video. Open the MP4 video link below.'; });
     status.textContent = 'Loading video…';
-    video.src = 'https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f';
+    video.src = 'https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4';
     document.getElementById('player').replaceChildren(video);
     video.focus();
     video.play().catch(() => { if (!failed) status.textContent = 'Playback did not start. Use the video controls or open a viewing link below.'; });

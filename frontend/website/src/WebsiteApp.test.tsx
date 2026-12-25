@@ -4,8 +4,9 @@ import { WebsiteApp } from './WebsiteApp';
 import { websiteContent } from './content';
 import indexHtml from '../index.html?raw';
 
-const videoSource = 'https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f';
-const youtube = 'https://youtu.be/f1sobvVHNg0';
+const videoSource = './media/v0.5.5-android-strict-replay-demo.mp4';
+const publishedVideoUrl = 'https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4';
+const captionsSrtUrl = 'https://github.com/microsoft/FSQ/blob/main/docs/media/v0.5.5-android-strict-replay-demo.en.srt';
 function clipboard(writeText = vi.fn().mockResolvedValue(undefined)) {
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   return writeText;
@@ -32,18 +33,18 @@ describe('WebsiteApp', () => {
     expect(screen.getByText(/No project registration or platform initialization/i)).toBeInTheDocument();
     expect(screen.getByText(/Never paste Provider credentials into Coding Agent chat/)).toBeInTheDocument();
   });
-  it('does not load external media before activation and exposes both viewing links', () => {
+  it('does not load video media before activation and exposes direct viewing links', () => {
     const { container } = render(<WebsiteApp />);
     expect(container.querySelector('video, iframe, source, track')).toBeNull();
-    expect(screen.getByRole('button', { name: /Play Android Quick Test demonstration/ })).toHaveTextContent('2:11');
-    expect(screen.getByRole('link', { name: /Open GitHub video/ })).toHaveAttribute('href', videoSource);
-    expect(screen.getByRole('link', { name: /YouTube/ })).toHaveAttribute('href', youtube);
-    expect(screen.getByRole('img', { name: websiteContent.media.alt })).toHaveAttribute('src', expect.stringContaining('quick-test-poster'));
+    expect(screen.getByRole('button', { name: /Play FSQ v0\.5\.5 Android strict replay demonstration/ })).toHaveTextContent('0:42');
+    expect(screen.getByRole('link', { name: /Open MP4 video/ })).toHaveAttribute('href', publishedVideoUrl);
+    expect(screen.getByRole('link', { name: /English captions/ })).toHaveAttribute('href', captionsSrtUrl);
+    expect(screen.getByRole('img', { name: websiteContent.media.alt })).toHaveAttribute('src', expect.stringContaining('v0.5.5-android-demo-poster'));
   });
   it('activates native inline playback with captions and waits for the playing event', async () => {
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
     const { container } = render(<WebsiteApp />);
-    await userEvent.click(screen.getByRole('button', { name: /Play Android Quick Test demonstration/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Play FSQ v0\.5\.5 Android strict replay demonstration/ }));
     const video = container.querySelector('video')!;
     expect(video).toHaveAttribute('src', videoSource);
     expect(video).toHaveAttribute('controls');
@@ -53,7 +54,7 @@ describe('WebsiteApp', () => {
     expect(video).not.toHaveAttribute('autoplay');
     expect(video.querySelector('track')).toHaveAttribute('kind', 'captions');
     expect(video.querySelector('track')).toHaveAttribute('srclang', 'en');
-    expect(video.querySelector('track')).toHaveAttribute('src', expect.stringContaining('quick-test.en.vtt'));
+    expect(video.querySelector('track')).toHaveAttribute('src', expect.stringContaining('v0.5.5-android-strict-replay-demo.en.vtt'));
     expect(screen.getByTestId('media-status')).toHaveTextContent(/Loading/);
     fireEvent.playing(video);
     expect(screen.getByTestId('media-status')).toHaveTextContent('Playing');
@@ -65,14 +66,14 @@ describe('WebsiteApp', () => {
   it('retains controls and links after play rejection or media error', async () => {
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockRejectedValue(new Error('blocked'));
     const { container } = render(<WebsiteApp />);
-    await userEvent.click(screen.getByRole('button', { name: /Play Android Quick Test demonstration/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Play FSQ v0\.5\.5 Android strict replay demonstration/ }));
     await waitFor(() => expect(screen.getByTestId('media-status')).toHaveTextContent(/Use the video controls/));
     const video = container.querySelector('video')!;
     expect(video).toHaveAttribute('controls');
     fireEvent.error(video);
     expect(screen.getByTestId('media-status')).toHaveTextContent(/Could not load/);
-    expect(screen.getByRole('link', { name: /Open GitHub video/ })).toHaveAttribute('href', videoSource);
-    expect(screen.getByRole('link', { name: /YouTube/ })).toHaveAttribute('href', youtube);
+    expect(screen.getByRole('link', { name: /Open MP4 video/ })).toHaveAttribute('href', publishedVideoUrl);
+    expect(screen.getByRole('link', { name: /English captions/ })).toHaveAttribute('href', captionsSrtUrl);
     expect(screen.getByRole('heading', { name: 'Choose how to begin.' })).toBeInTheDocument();
   });
   it('offers the full scenario with local copy feedback and progressive capabilities', async () => {
@@ -111,7 +112,9 @@ describe('WebsiteApp', () => {
     }
     expect(document.body.textContent).toContain('Record once with AI. Replay strictly with zero LLM in CI');
     expect(document.querySelector('a[href$="getting-started.md#coding-agent"]')?.getAttribute('href')).toBe('https://github.com/microsoft/FSQ/blob/main/docs/getting-started.md#coding-agent');
-    for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'fsq case create', 'Create / Run', 'Alpha and privacy', '中文快速开始', youtube]) expect(indexHtml).toContain(text);
+    for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'fsq case create', 'Create / Run', 'Alpha and privacy', '中文快速开始', publishedVideoUrl]) expect(indexHtml).toContain(text);
+    expect(indexHtml).not.toContain('3acfecf4-bf48-4c76-8245-2eeef0dedb1f');
+    expect(indexHtml).not.toContain('f1sobvVHNg0');
     expect(indexHtml).not.toMatch(/<iframe|autoplay|preconnect|localStorage|sessionStorage|google-analytics/i);
     const { container } = render(<WebsiteApp />);
     expect(container.querySelector('iframe, form, input')).toBeNull();

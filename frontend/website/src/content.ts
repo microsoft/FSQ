@@ -1,18 +1,20 @@
 import logoUrl from '../../../docs/assets/logo-light.svg';
-import mediaPosterUrl from '../../../docs/media/quick-test-poster.png';
+import mediaPosterUrl from '../../../docs/media/v0.5.5-android-demo-poster.png';
 import taskUrl from '../../../docs/media/quick-test-task.png';
 import executionUrl from '../../../docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png';
 import resultUrl from '../../../docs/media/v0.5.5-run-report-overview.png';
-import captionsUrl from '../../../docs/media/quick-test.en.vtt?url&no-inline';
+import captionsUrl from '../../../docs/media/v0.5.5-android-strict-replay-demo.en.vtt?url&no-inline';
 
 const repository = 'https://github.com/microsoft/FSQ';
 const repositoryFile = repository + '/blob/main';
+const publishedVideoUrl = 'https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4';
 
 export type WebsiteMedia = Readonly<{
   poster: string;
   source: string;
   destination: string;
   captions: string;
+  captionsDownloadUrl: string;
   alt: string;
   caption: string;
   provenanceLabel: string;
@@ -121,16 +123,18 @@ export const websiteContent = {
   },
   media: {
     poster: mediaPosterUrl,
-    source: 'https://github.com/user-attachments/assets/3acfecf4-bf48-4c76-8245-2eeef0dedb1f',
-    destination: 'https://youtu.be/f1sobvVHNg0', captions: captionsUrl,
-    alt: 'Android Quick Test demonstration cover showing the real device browser and FSQ execution evidence.',
-    caption: 'Android Quick Test: search for the FSQ repository, follow its website link, and verify both homepage headlines. English captions are available in the player.',
+    source: './media/v0.5.5-android-strict-replay-demo.mp4',
+    destination: publishedVideoUrl,
+    captions: captionsUrl,
+    captionsDownloadUrl: repositoryFile + '/docs/media/v0.5.5-android-strict-replay-demo.en.srt',
+    alt: 'FSQ v0.5.5 Android strict replay cover showing Pro Expense with Team Lunch persisted and CLI completion summary.',
+    caption: 'FSQ v0.5.5 Android strict replay: bidirectional Markor ↔ Pro Expense cross-app Case (26/26 steps passed, 0 LLM calls) and offline fsq.report/v1 HTML evidence. English captions are available in the player.',
     provenanceLabel: 'Media sources and review status',
-    provenanceUrl: repositoryFile + '/docs/media/quick-test-demo-provenance.md',
-    width: 1920, height: 1080, duration: '2:11',
+    provenanceUrl: repositoryFile + '/docs/media/v0.5.5-android-demo-provenance.md',
+    width: 1920, height: 1080, duration: '0:42',
   } satisfies WebsiteMedia,
-  mediaActions: { play: 'Play Android Quick Test demonstration', github: 'Open GitHub video', youtube: 'Watch on YouTube' },
-  mediaChrome: { title: 'FSQ / Android Quick Test', context: 'Recorded real-app testing' },
+  mediaActions: { play: 'Play FSQ v0.5.5 Android strict replay demonstration', video: 'Open MP4 video', captions: 'English captions (.srt)' },
+  mediaChrome: { title: 'FSQ v0.5.5 / Android Strict Replay', context: '26/26 steps · 0 LLM calls' },
   footer: {
     credit: 'FSQ · Built by FSQ Lab and the community.', navigationLabel: 'Project links',
     gettingStarted: 'Getting started', security: 'Security', contributing: 'Contribute', license: 'MIT License',

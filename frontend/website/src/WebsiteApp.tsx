@@ -55,12 +55,12 @@ function Demonstration() {
       <div className="media-player">
         {activated ? (
           <video ref={attachVideo} src={content.media.source} poster={content.media.poster} controls playsInline preload="metadata" tabIndex={0}
-            aria-label="Android Quick Test recorded demonstration"
+            aria-label="FSQ v0.5.5 Android strict replay recorded demonstration"
             onPlaying={() => setStatus('Playing')}
             onWaiting={() => { if (!failed.current) setStatus('Loading video…'); }}
             onPause={() => { if (!failed.current) setStatus('Paused'); }}
             onEnded={() => setStatus('Demonstration ended. Review the evidence and try the goal below.')}
-            onError={() => { failed.current = true; setStatus('Could not load the video. Open GitHub video or YouTube below.'); }}>
+            onError={() => { failed.current = true; setStatus('Could not load the video. Open the MP4 video link below.'); }}>
             <track kind="captions" src={content.media.captions} srcLang="en" label="English" default />
           </video>
         ) : (
@@ -75,8 +75,8 @@ function Demonstration() {
         <p>{content.media.caption}</p>
         <p className="media-status" role="status" aria-live="polite" data-testid="media-status">{status}</p>
         <div className="media-frame__links">
-          <a href={content.media.source} {...externalLinkProps}>{content.mediaActions.github} <Arrow /></a>
-          <a href={content.media.destination} {...externalLinkProps}>{content.mediaActions.youtube} <Arrow /></a>
+          <a href={content.media.destination} {...externalLinkProps}>{content.mediaActions.video} <Arrow /></a>
+          <a href={content.media.captionsDownloadUrl} {...externalLinkProps}>{content.mediaActions.captions} <Arrow /></a>
           <a href={content.media.provenanceUrl} {...externalLinkProps}>{content.media.provenanceLabel} <Arrow /></a>
         </div>
       </figcaption>
