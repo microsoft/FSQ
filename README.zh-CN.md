@@ -18,7 +18,7 @@
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 或更高版本"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT 许可证"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha 状态">
-  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116%29-brightgreen" alt="AndroidWorld：95.69%（111/116）"></a>
+  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116*%29-brightgreen" alt="AndroidWorld：95.69%（111/116*）"></a>
 </p>
 
 <p align="center">
@@ -59,6 +59,8 @@ platform: web
     optional: false
 - closeBrowser
 ```
+
+可用仓库内置的另一份完整录制 TodoMVC 示例体验零 LLM 回放：
 
 ```bash
 fsq case test examples/web/example-domain.fsq.yaml

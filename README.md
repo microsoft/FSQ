@@ -18,7 +18,7 @@
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue" alt="Python 3.11 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha status">
-  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116%29-brightgreen" alt="AndroidWorld: 95.69% (111/116)"></a>
+  <a href="https://github.com/FSQ-lab/benchmarks/tree/main/androidworld"><img src="https://img.shields.io/badge/AndroidWorld-95.69%25%20%28111%2F116*%29-brightgreen" alt="AndroidWorld: 95.69% (111/116*)"></a>
 </p>
 
 <p align="center">
@@ -60,6 +60,8 @@ platform: web
     optional: false
 - closeBrowser
 ```
+
+Try zero-LLM replay on the separate full recorded TodoMVC fixture included in this repo:
 
 ```bash
 fsq case test examples/web/example-domain.fsq.yaml
