@@ -9,6 +9,8 @@ from fsq_agent.case_dsl._serializer import (
     FsqCaseSerializer,
     extract_inherited_lifecycle_header,
     format_inherited_lifecycle_comment,
+    serialize_case_hooks,
+    serialize_case_lifecycle,
 )
 from fsq_agent.case_dsl._step_adapter import FsqExecutableStepAdapter
 from fsq_agent.case_dsl._validation import FsqCaseValidator
@@ -24,5 +26,7 @@ __all__ = [
     "extract_inherited_lifecycle_header",
     "format_inherited_lifecycle_comment",
     "is_fsq_case_file",
+    "serialize_case_hooks",
+    "serialize_case_lifecycle",
     "validate_case_lifecycle_references",
 ]

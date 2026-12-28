@@ -21,10 +21,11 @@ from fsq_agent.adapters.cli._windows_sandbox import (
     SandboxCommandSpec,
     SandboxExecutionOutcome,
     _rebase_guest_paths,
+    _render_guest_project_config,
     execute_in_windows_sandbox,
 )
 from fsq_agent.application import ApplicationError
-from fsq_agent.config import load_user_provider_config, save_openai_provider
+from fsq_agent.config import load_project_config, load_user_provider_config, save_openai_provider
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -2519,3 +2520,64 @@ def test_disposable_sandbox_boot_propagates_error_after_second_failure(monkeypat
     assert ("stop", "wsb-fail-2") in events
     assert events.count(("sleep", 2.0)) == 1
     assert ("user_run",) not in events
+
+
+def test_render_guest_project_config_round_trips_case_lifecycle_and_launch_args(tmp_path: Path) -> None:
+    host_root = tmp_path / "host_project"
+    host_root.mkdir()
+    (host_root / "fsq.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "windows": {
+                    "app": "edge",
+                    "sandbox": "wsb",
+                    "isolation": "clean",
+                    "launchArgs": ["--disable-features=EdgeFirstRun", "--no-first-run"],
+                    "caseLifecycle": {
+                        "onCaseStart": [
+                            {"runCase": "@hooks/windows/launch_clean_edge.fsq.yaml"},
+                            {"runShell": "fsq-tests/scripts/prepare.ps1", "timeoutSec": 45},
+                        ],
+                        "onCaseComplete": [
+                            {"runCase": "@hooks/windows/cleanup_edge.fsq.yaml", "timeoutSec": 30.5},
+                            {"runShell": "echo cleanup"},
+                        ],
+                    },
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    host_cfg = load_project_config(host_root)
+    assert host_cfg is not None
+    assert host_cfg.windows is not None
+
+    rendered = _render_guest_project_config(host_root)
+    assert "action_name" not in rendered
+    assert "actions:" not in rendered
+
+    guest_root = tmp_path / "guest_staging"
+    guest_root.mkdir()
+    (guest_root / "fsq.yaml").write_text(rendered, encoding="utf-8")
+
+    guest_cfg = load_project_config(guest_root)
+    assert guest_cfg is not None
+    assert guest_cfg.windows is not None
+    assert guest_cfg.windows.app is None
+    assert guest_cfg.windows.sandbox is None
+    assert guest_cfg.windows.isolation == "clean"
+    assert guest_cfg.windows.launch_args == ["--disable-features=EdgeFirstRun", "--no-first-run"]
+    assert guest_cfg.windows.case_lifecycle == host_cfg.windows.case_lifecycle
+    assert guest_cfg.windows.case_lifecycle is not None
+    assert [(a.action_name, a.value) for h in guest_cfg.windows.case_lifecycle.on_case_start for a in h.actions] == [
+        ("runCase", "@hooks/windows/launch_clean_edge.fsq.yaml"),
+        ("runShell", "fsq-tests/scripts/prepare.ps1"),
+    ]
+    assert [h.timeout_seconds for h in guest_cfg.windows.case_lifecycle.on_case_start] == [None, 45.0]
+    assert [(a.action_name, a.value) for h in guest_cfg.windows.case_lifecycle.on_case_complete for a in h.actions] == [
+        ("runCase", "@hooks/windows/cleanup_edge.fsq.yaml"),
+        ("runShell", "echo cleanup"),
+    ]
+    assert [h.timeout_seconds for h in guest_cfg.windows.case_lifecycle.on_case_complete] == [30.5, None]
