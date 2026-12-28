@@ -1,6 +1,5 @@
 import logoUrl from '../../../docs/assets/logo-light.svg';
 import mediaPosterUrl from '../../../docs/media/v0.5.5-android-demo-poster.png';
-import taskUrl from '../../../docs/media/quick-test-task.png';
 import executionUrl from '../../../docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png';
 import resultUrl from '../../../docs/media/v0.5.5-run-report-overview.png';
 import captionsUrl from '../../../docs/media/v0.5.5-android-strict-replay-demo.en.vtt?url&no-inline';
@@ -41,24 +40,39 @@ export const websiteContent = {
   },
   workflow: {
     title: 'From goal to evidence.',
-    introduction: 'Define a natural-language goal, record real-app execution with inspectable evidence, and replay validated Cases strictly with zero LLM. Below: a recorded goal definition alongside FSQ v0.5.5 real-app execution in Windows Sandbox and its Strict evidence report.',
+    introduction: 'One closed loop from end to end: describe a goal and capture a reviewable .fsq.yaml contract, execute it on the real app inside Windows Sandbox, and inspect the Strict offline HTML evidence report.',
     steps: [
       {
-        title: 'Describe the journey and the checks.',
-        body: 'Search for microsoft/FSQ on GitHub, open the website linked in About, and verify “Describe a goal.” and “Test the real app.” on the destination page.',
-        image: taskUrl, width: 1800, height: 1040,
-        alt: 'Editorial task card with a real Quick Test goal: find the FSQ repository, follow About to its website, and verify both homepage headlines.',
-        caption: 'Task explanation around a recorded Quick Test goal. Define the outcome before execution.',
+        title: 'Describe the goal and capture a .fsq.yaml contract.',
+        body: 'Start with a natural-language goal—launch Microsoft Edge in a clean Windows Sandbox, enable both Home and History toolbar switches, restart Edge, and verify both persist—then record it once into a version-controlled .fsq.yaml Case.',
+        codeLabel: 'examples/windows/settings-toolbar-persistence.fsq.yaml',
+        codeUrl: repositoryFile + '/examples/windows/settings-toolbar-persistence.fsq.yaml',
+        code: [
+          'schemaVersion: fsq.ai-test/v1',
+          'name: settings-toolbar-persistence',
+          'platform: windows',
+          'appId: edge',
+          '---',
+          '- launchApp: {}',
+          '- typeText: { target: Edge address bar, text: edge://settings/appearance }',
+          '- clickOn: { target: Turn on Home, locator: { title: Home, control_type: Button } }',
+          '- clickOn: { target: Turn on History, locator: { title: History, control_type: Button } }',
+          '- killApp: {}',
+          '- launchApp: {}',
+          '- assertState: { target: Home switch after restart, checked: true }',
+          '- assertState: { target: History switch after restart, checked: true }',
+        ].join('\n'),
+        caption: 'Reviewable .fsq.yaml contract recorded once and replayed with fsq case test --sandbox wsb.',
       },
       {
-        title: 'Watch AI operate the real app.',
+        title: 'Run on the real app inside Windows Sandbox.',
         body: 'FSQ drives real desktop, mobile, and web interfaces while capturing actions and screen evidence. Here, Microsoft Edge runs in a clean Windows Sandbox, enables both Home and History toolbar buttons, restarts completely, and verifies that both settings persist.',
         image: executionUrl, width: 2100, height: 1518,
         alt: 'Microsoft Edge running in Windows Sandbox showing Home and History buttons enabled on the toolbar and toggled on in Appearance / Toolbar settings after restart.',
         caption: 'FSQ v0.5.5 real-app execution in Windows Sandbox: Edge toolbar persistence verified after restart.',
       },
       {
-        title: 'Check the result against the evidence.',
+        title: 'Inspect the Strict offline evidence report.',
         body: 'The FSQ v0.5.5 Strict evidence report separates execution status, verification status, evidence completeness, and every deterministic step with inspectable artifacts. Replay verified Cases strictly with zero LLM calls in CI.',
         image: resultUrl, width: 2880, height: 1800,
         alt: 'FSQ v0.5.5 Strict evidence report showing PASSED status, complete evidence, run outcomes, and the step timeline for settings-toolbar-persistence.',
@@ -66,7 +80,7 @@ export const websiteContent = {
       },
     ],
   },
-  platforms: ['Web', 'Android', 'Windows', 'macOS'],
+  platforms: ['Web', 'Android', 'iOS', 'Windows', 'macOS'],
   platformLine: { label: 'Supported targets:', qualifier: 'subject to', action: 'platform-specific prerequisites' },
   setup: {
     label: 'Get started locally', title: 'Choose how to begin.',
@@ -89,7 +103,7 @@ export const websiteContent = {
       action: 'Open FSQ UI setup',
     },
   },
-  setupCommands: ['python -m pip install --upgrade fsq-agent', 'fsq ui'],
+  setupCommands: ['uv tool install fsq-agent', 'fsq ui'],
   commandPanel: {
     label: 'Terminal', copyAction: 'Copy commands', copiedAction: 'Copied commands',
     accessibleName: 'Commands to install FSQ and open the local UI',
@@ -127,8 +141,8 @@ export const websiteContent = {
     destination: publishedVideoUrl,
     captions: captionsUrl,
     captionsDownloadUrl: repositoryFile + '/docs/media/v0.5.5-android-strict-replay-demo.en.srt',
-    alt: 'FSQ v0.5.5 Android strict replay cover showing Pro Expense with Team Lunch persisted and CLI completion summary.',
-    caption: 'FSQ v0.5.5 Android strict replay: bidirectional Markor ↔ Pro Expense cross-app Case (26/26 steps passed, 0 LLM calls) and offline fsq.report/v1 HTML evidence. English captions are available in the player.',
+    alt: 'FSQ v0.5.5 Android strict replay cover showing the persistent 0-LLM badge, Stage 4/4 bar, Pro Expense with Team Lunch persisted, and CLI completion summary.',
+    caption: 'FSQ v0.5.5 Android strict replay (0:42, burned-in stage overlays + English captions): Goal -> .fsq.yaml contract, bidirectional Markor ↔ Pro Expense execution (26/26 steps, 5 assertions, 0 LLM calls), and offline fsq.report/v1 HTML evidence.',
     provenanceLabel: 'Media sources and review status',
     provenanceUrl: repositoryFile + '/docs/media/v0.5.5-android-demo-provenance.md',
     width: 1920, height: 1080, duration: '0:42',

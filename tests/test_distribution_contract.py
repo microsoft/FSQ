@@ -611,8 +611,9 @@ def test_readme_uses_current_installation_and_cli_contract(
     for platform_name in ("Web", "Android", "iOS", "Windows", "macOS"):
         assert platform_name in platform_section
     assert (
-        readme.index(showcase_heading)
+        readme.index("docs/media/v0.5.5-android-demo-poster.png")
         < readme.index(why_heading)
+        < readme.index(showcase_heading)
         < readme.index(quick_heading)
         < readme.index(ci_heading)
         < readme.index(platform_heading)
