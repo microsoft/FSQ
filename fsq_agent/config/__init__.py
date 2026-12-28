@@ -14,7 +14,7 @@ from fsq_agent.config._loader import (
     validate_strict_core_settings,
 )
 from fsq_agent.config._paths import resolve_run_store_root, resolve_runtime_paths
-from fsq_agent.config._project_config import ProjectConfig, ProjectPlatformConfig, load_project_config
+from fsq_agent.config._project_config import ProjectConfig, ProjectPlatformConfig, load_project_config, merge_launch_args
 from fsq_agent.config._settings import Settings
 from fsq_agent.config._user_provider import (
     UserProviderConfig,
@@ -53,6 +53,7 @@ __all__ = [
     "load_user_provider_config",
     "load_user_runtime_secrets",
     "load_windows_application_catalogue",
+    "merge_launch_args",
     "populate_runtime_secrets_from_env",
     "refresh_provider_settings",
     "resolve_platform_config_path",

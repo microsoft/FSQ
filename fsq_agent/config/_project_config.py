@@ -4,13 +4,22 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from fsq_agent.config._yaml import _UniqueKeyLoader
-from fsq_agent.models import ConfigurationError, ExternalPopupSettings, validate_runtime_secret_name
+from fsq_agent.models import (
+    CaseLifecycleSettings,
+    ConfigurationError,
+    ExternalPopupSettings,
+    FsqIsolationMode,
+    validate_runtime_secret_name,
+)
 
 ProjectPlatformName = Literal["windows", "macos", "android", "ios", "web"]
 
@@ -86,14 +95,56 @@ def _validate_contained_relative_path(root_dir: Path, raw: str) -> Path:
     return resolved_candidate
 
 
+def merge_launch_args(
+    platform_args: Sequence[str] | None = None,
+    hook_args: Sequence[str] | None = None,
+    step_args: Sequence[str] | None = None,
+) -> list[str]:
+    """Merge launch arguments across platform, hook, and step layers.
+
+    Rules:
+    - ``--flag`` arguments are deduplicated across layers in ``platform -> hook -> step``
+      order; for ``--key=value`` forms, a more specific layer overrides the earlier value
+      for the same ``--key`` in place.
+    - Non-``--`` positional startup arguments (such as startup URLs) are overridden by
+      specificity: ``step > hook > platform``.
+    """
+    flag_order: list[str] = []
+    flag_values: dict[str, str] = {}
+    winning_positionals: list[str] = []
+
+    for layer in (platform_args, hook_args, step_args):
+        if not layer:
+            continue
+        layer_positionals: list[str] = []
+        for raw in layer:
+            arg = raw.strip()
+            if not arg:
+                continue
+            if arg.startswith("--"):
+                key = arg.split("=", 1)[0] if "=" in arg else arg
+                if key not in flag_values:
+                    flag_order.append(key)
+                flag_values[key] = arg
+            elif arg not in layer_positionals:
+                layer_positionals.append(arg)
+        if layer_positionals:
+            winning_positionals = layer_positionals
+
+    return [*(flag_values[key] for key in flag_order), *winning_positionals]
+
+
 class ProjectPlatformConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, populate_by_name=True)
 
     app: str | None = None
     sandbox: Literal["wsb"] | None = None
     url: str | None = None
     target_id: str | None = None
     external_popups: ExternalPopupSettings | None = None
+    isolation: FsqIsolationMode | None = None
+    launch_args: list[str] = Field(default_factory=list, alias="launchArgs", max_length=64)
+    case_lifecycle: CaseLifecycleSettings | None = Field(default=None, alias="caseLifecycle")
 
     @field_validator("app", "url", "target_id")
     @classmethod
@@ -101,6 +152,11 @@ class ProjectPlatformConfig(BaseModel):
         if value is None:
             return None
         return _reject_control_chars(value, field_name=info.field_name)
+
+    @field_validator("launch_args")
+    @classmethod
+    def validate_launch_args(cls, value: list[str]) -> list[str]:
+        return [_reject_control_chars(item, field_name="launch_args") for item in value]
 
 
 class _ProjectConfigYaml(BaseModel):

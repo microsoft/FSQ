@@ -93,7 +93,7 @@ def test_shell_operator_log_uses_sanitized_result(tmp_path, monkeypatch, caplog)
     path.write_text("schemaVersion: fsq.ai-test/v1\nname: Case\nplatform: android\nonCaseStart:\n- runShell: echo PRIVATE_SENTINEL\n---\n- launchApp: {}\n")
     settings = Settings(cases={"dir": tmp_path})
     settings.runtime_secrets.set_values({"PASSWORD": "PRIVATE_SENTINEL"})
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command: subprocess.CompletedProcess(command, 0))
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command, **_kwargs: subprocess.CompletedProcess(command, 0))
     registry = build_capability_registry(platform="android")
     with caplog.at_level(logging.INFO):
         run_strict_lifecycle_case(
@@ -106,5 +106,6 @@ def test_shell_operator_log_uses_sanitized_result(tmp_path, monkeypatch, caplog)
             registry=registry,
             registry_snapshot=registry.snapshot(),
             resolve_steps=lambda steps, _: steps,
+            allow_shell_hooks=True,
         )
     assert "PRIVATE_SENTINEL" not in caplog.text

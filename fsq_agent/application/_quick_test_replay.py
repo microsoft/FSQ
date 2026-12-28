@@ -48,7 +48,7 @@ from fsq_agent.application.contracts import (
 from fsq_agent.application.doctor import diagnose_platform_settings
 from fsq_agent.application.runs import _contained_existing
 from fsq_agent.case_dsl import FsqCaseLoader, is_fsq_case_file
-from fsq_agent.config import ProjectConfig, Settings, load_platform_settings, load_project_config, load_windows_application_catalogue
+from fsq_agent.config import ProjectConfig, Settings, load_platform_settings, load_project_config, load_windows_application_catalogue, merge_launch_args
 from fsq_agent.environments import PlatformRuntimeService
 from fsq_agent.execution import RunLifecycleService, load_run_metadata
 from fsq_agent.models import (
@@ -277,6 +277,13 @@ def replay_quick_test(
     quick_test_root = _run_store_root(request.user_config_root)
     settings = load_platform_settings(platform, user_config_root=request.user_config_root, load_provider=False)
     _bind_runtime_paths(settings, quick_test_root, case_path.parent)
+    if platform_cfg is not None and platform_cfg.case_lifecycle is not None:
+        settings.case_lifecycle = settings.case_lifecycle.model_copy(
+            update={
+                "on_case_start": [*settings.case_lifecycle.on_case_start, *platform_cfg.case_lifecycle.on_case_start],
+                "on_case_complete": [*platform_cfg.case_lifecycle.on_case_complete, *settings.case_lifecycle.on_case_complete],
+            }
+        )
     physical_ios = False
     android_serial: str | None = None
     ios_udid: str | None = None
@@ -338,6 +345,11 @@ def replay_quick_test(
         )
         if isinstance(target, WindowsTarget) and request.window_title_re is not None:
             target = target.model_copy(update={"window_title_re": request.window_title_re})
+        effective_launch_args = merge_launch_args(
+            platform_cfg.launch_args if platform_cfg is not None else None,
+            None,
+            request.launch_args,
+        )
         resolved_target = _bind_native_replay_target(
             target=target,
             settings=settings,
@@ -345,7 +357,7 @@ def replay_quick_test(
             ios_udid=ios_udid,
             preset_id=preset_id,
             source=app_source,
-            launch_args=request.launch_args,
+            launch_args=effective_launch_args,
         )
         if platform == "windows":
             settings.harness.windows.external_popups = (
@@ -381,6 +393,8 @@ def replay_quick_test(
         platform=platform,
         android_serial=android_serial,
         ios_udid=ios_udid,
+        allow_shell_hooks=request.allow_shell_hooks,
+        project_root=project_config.root_dir if project_config is not None else None,
         visual_assertion_policy_resolver=visual_assertion_policy_resolver,
         cancel_check=cancel_check,
         event_callback=_emit_progress if event_sink is not None else None,
@@ -463,6 +477,8 @@ def _scan_directory_for_cases(root_dir: Path) -> list[Path]:
         safe_dirnames: list[str] = []
         for dirname in sorted(dirnames):
             child_dir = current / dirname
+            if dirname == "hooks" and current.name == "fsq-tests":
+                continue
             if child_dir.is_symlink():
                 target = child_dir.resolve()
                 if not target.is_relative_to(resolved_root):
@@ -923,6 +939,7 @@ def replay_quick_test_suite(
             secret_env=list(request.secret_env),
             user_config_root=request.user_config_root,
             suggest=request.suggest,
+            allow_shell_hooks=request.allow_shell_hooks,
         )
         try:
             case_result = replay_quick_test(

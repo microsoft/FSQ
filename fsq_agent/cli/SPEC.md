@@ -32,11 +32,11 @@ fsq
 │   └── stop [--backend wsb] [--json]
 ├── quick-test
 │   ├── context [--sandbox BACKEND]
-│   ├── run [--spec -|FILE] [--app APP] [--secret-env NAME]... [--save [MODULE/SLUG|PATH]] [--sandbox BACKEND]
-│   └── replay CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE]
+│   ├── run [--spec -|FILE] [--app APP] [--secret-env NAME]... [--save [MODULE/SLUG|PATH]] [--sandbox BACKEND] [--allow-shell-hooks]
+│   └── replay CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--allow-shell-hooks] [--junit-xml FILE] [--markdown-summary FILE]
 ├── case
-│   ├── create [--platform PLATFORM] [--goal TEXT] [--spec -|FILE] [--app APP] [--target-id ID] [--url URL] [--secret-env NAME]... [--save [MODULE/SLUG|PATH|false]] [--sandbox BACKEND]
-│   ├── test CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--junit-xml FILE] [--markdown-summary FILE] [--suggest]
+│   ├── create [--platform PLATFORM] [--goal TEXT] [--spec -|FILE] [--app APP] [--target-id ID] [--url URL] [--secret-env NAME]... [--save [MODULE/SLUG|PATH|false]] [--sandbox BACKEND] [--allow-shell-hooks]
+│   ├── test CASE_PATHS... [--platform PLATFORM] [--tag TAG]... [--filter PATTERN] [--fail-fast] [--spec -|FILE] [--app APP] [--device ID] [--url URL] [--secret-env NAME]... [--sandbox BACKEND] [--allow-shell-hooks] [--junit-xml FILE] [--markdown-summary FILE] [--suggest]
 │   └── format PATH
 ├── knowledge
 │   └── check [PATH] [--json]
@@ -96,7 +96,8 @@ Verification covers the unsupported and unmanaged boundaries, disposable fallbac
 - Exit `0` means all target Cases are canonical or written successfully (non-blocking `warnings` permitted); `1` means all target Cases are valid but at least one is noncanonical in check/diff mode; `2` means any invalid Case, unsupported platform, empty directory (0 discovered Cases), missing input, or usage error; `5` means file I/O, concurrent-edit conflict, or internal failure; `130` means interruption.
 - `--json` selects the existing JSON terminal envelope with the structured Application result (`CaseFormatResult` for a single file, `CaseFormatBatchResult` for a directory) and overrides inherited presentation for this command. Diff text is a JSON string field, never mixed with raw stdout text. Existing global JSON/JSONL modes remain supported. Syntax and validation failures are machine-readable when JSON was requested. Result fields, non-blocking `case.hygiene.*` warnings, and safe diagnostic structure follow Application SPEC.
 - Human output distinguishes invalid Case, valid but noncanonical Case, already canonical Case, and successful formatting, renders any non-blocking warnings per file, and summarizes per-file outcomes for directory invocations. Validation is document-local and static, not proof of execution success.
-- CLI invokes Application formatting without constructing a runtime, authenticating, or reading referenced Case/script files.
+- CLI invokes Application formatting without constructing a runtime, authenticating, or executing actions; static validation checks `@hooks/` and `runShell` local script path existence, contained-path/anti-symlink boundaries, and `runCase` circular references.
+- Suite discovery (`case test` / `quick-test replay`) excludes `fsq-tests/hooks/` by default when scanning directories. `--allow-shell-hooks` explicitly authorizes `runShell` lifecycle hooks on host direct runs (WSB guest enables them by default via `FSQ_SANDBOX=wsb`).
 
 Verification covers mode exclusivity, structured diagnostics and exit codes, no-Workspace invocation, no runtime side effects, invalid-file preservation, idempotent writes, generation/CLI byte equivalence, stable create names, and publication conflicts.
 

@@ -189,12 +189,20 @@ def execute_strict_replay_core(
     visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     event_callback: Callable[[dict[str, object]], None] | None = None,
+    allow_shell_hooks: bool | None = None,
+    project_root: Path | None = None,
 ) -> StrictReplayCoreResult:
     """Execute one deterministic strict Case and persist its authoritative facts."""
     registry = build_capability_registry(platform=platform)
     snapshot = registry.snapshot()
     try:
-        lifecycle_cases = collect_strict_lifecycle_cases(case_path=case_path, case=case, settings=settings)
+        lifecycle_cases = collect_strict_lifecycle_cases(
+            case_path=case_path,
+            case=case,
+            settings=settings,
+            project_root=project_root,
+            allow_shell_hooks=allow_shell_hooks,
+        )
         adapter = FsqExecutableStepAdapter(registry_snapshot=snapshot)
         resolved_steps = {path.resolve(): adapter.to_executable_steps(item) for path, item in lifecycle_cases}
     except ConfigurationError as exc:
@@ -338,6 +346,8 @@ def execute_strict_replay_core(
                 execution_mode="strict",
                 sandbox_backend="none",
             ),
+            allow_shell_hooks=allow_shell_hooks,
+            project_root=project_root,
         )
     except BaseException as exc:
         execution_failed = True

@@ -48,17 +48,15 @@ _BLOCKED_GUEST_TELEMETRY_ENV_VARS = frozenset(
 )
 
 
-def _merge_child_environment(base_env: dict[str, str], injected_secrets: dict[str, str]) -> dict[str, str] | None:
+def _merge_child_environment(base_env: dict[str, str], injected_secrets: dict[str, str]) -> dict[str, str]:
     blocked_upper = {key.upper() for key in _BLOCKED_GUEST_TELEMETRY_ENV_VARS}
-    has_blocked = any(key.upper() in blocked_upper for key in base_env) or any(key.upper() in blocked_upper for key in injected_secrets)
-    if not injected_secrets and not has_blocked:
-        return None
     filtered_secrets = {key: value for key, value in injected_secrets.items() if key.upper() not in blocked_upper}
     if os.name == "nt":
-        overridden_upper = {key.upper() for key in filtered_secrets} | blocked_upper
+        overridden_upper = {key.upper() for key in filtered_secrets} | blocked_upper | {"FSQ_SANDBOX"}
         merged = {key: value for key, value in base_env.items() if key.upper() not in overridden_upper}
     else:
         merged = {key: value for key, value in base_env.items() if key.upper() not in blocked_upper}
+    merged["FSQ_SANDBOX"] = "wsb"
     merged.update(filtered_secrets)
     return merged
 

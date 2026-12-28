@@ -24,6 +24,7 @@ FailureCategory: TypeAlias = Literal[
     "action_error",
     "assertion_error",
     "timeout_error",
+    "lifecycle_timeout",
     "observation_error",
     "artifact_error",
     "harness_error",
