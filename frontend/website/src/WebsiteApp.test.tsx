@@ -18,7 +18,8 @@ describe('WebsiteApp', () => {
     render(<WebsiteApp />);
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Describe a goal. Test the real app.');
-    expect(screen.getByText('Record once with AI. Replay strictly with zero LLM in CI')).toBeInTheDocument();
+    expect(screen.getByText('Record once with AI. Replay strictly with zero LLM in CI.')).toBeInTheDocument();
+    expect(screen.getByText('FSQ · Open-source MIT · microsoft/FSQ')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'FSQ website home' })).toHaveAttribute('href', 'https://microsoft.github.io/FSQ/');
     const cards = within(screen.getByTestId('setup-choices')).getAllByRole('article');
     expect(cards).toHaveLength(2);
@@ -110,7 +111,10 @@ describe('WebsiteApp', () => {
     for (const selector of ['meta[property="og:image"]', 'meta[name="twitter:image"]']) {
       expect(document.querySelector(selector)?.getAttribute('content')).toBe('https://microsoft.github.io/FSQ/social-preview.png');
     }
-    expect(document.body.textContent).toContain('Record once with AI. Replay strictly with zero LLM in CI');
+    for (const selector of ['meta[name="description"]', 'meta[property="og:description"]']) {
+      expect(document.querySelector(selector)?.getAttribute('content')).toContain('Record once with AI. Replay strictly with zero LLM in CI.');
+    }
+    expect(document.body.textContent).toContain('Record once with AI. Replay strictly with zero LLM in CI.');
     expect(document.querySelector('a[href$="getting-started.md#coding-agent"]')?.getAttribute('href')).toBe('https://github.com/microsoft/FSQ/blob/main/docs/getting-started.md#coding-agent');
     for (const text of ['Describe a goal. Test the real app.', 'Coding Agent', 'FSQ UI', 'Python 3.11+', 'fsq case create', 'Create / Run', 'Alpha and privacy', '中文快速开始', publishedVideoUrl]) expect(indexHtml).toContain(text);
     expect(indexHtml).not.toContain('3acfecf4-bf48-4c76-8245-2eeef0dedb1f');
