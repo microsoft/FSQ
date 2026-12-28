@@ -352,7 +352,7 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
         assert "quick-test-execution.png" not in readme
         assert "quick-test-result.png" not in readme
         images = re.findall(r"!\[([^\]]+)\]\((docs/media/[^)]+)\)", readme)
-        assert "\n\nhttps://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25\n\n" in readme
+        assert "\n\nhttps://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc\n\n" in readme
         assert {target for _, target in images} == expected_images
         for alt, target in images:
             assert alt.strip()
@@ -612,7 +612,7 @@ def test_readme_uses_current_installation_and_cli_contract(
     for platform_name in ("Web", "Android", "iOS", "Windows", "macOS"):
         assert platform_name in platform_section
     assert (
-        readme.index("https://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25")
+        readme.index("https://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc")
         < readme.index(why_heading)
         < readme.index(showcase_heading)
         < readme.index(quick_heading)

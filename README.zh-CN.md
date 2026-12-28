@@ -31,7 +31,7 @@
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
-https://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25
+https://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc
 
 > **42 秒演示导读（真实 v0.5.5 Android 运行）：**
 > - **跨 2 个真实 App 双向闭环：** Markor（读取 `trip-receipt.md`）→ Pro Expense（录入 `Team Lunch` `$28.50`）→ Markor（写回并校验 Status）→ Pro Expense（断言持久化）。

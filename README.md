@@ -31,7 +31,7 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-https://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25
+https://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc
 
 > **What you see in 0:42 (real v0.5.5 Android run):**
 > - **2 real apps, bidirectional flow:** Markor (`trip-receipt.md`) → Pro Expense (`Team Lunch`, `$28.50`) → Markor (append & verify Status) → Pro Expense (assert persistence).
