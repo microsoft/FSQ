@@ -31,6 +31,7 @@ from fsq_agent.application import (
     QuickTestContextRequest,
     QuickTestPrepareRequest,
     QuickTestSuiteReplayRequest,
+    QuickTestVerifyOnSaveResult,
     ReadRunLogsRequest,
     ShowRunRequest,
     build_quick_test_error_diagnosis,
@@ -539,6 +540,7 @@ def quick_test_run(
                     external_popups=resolved_external_popups,
                     secret_env=tuple(resolved_secret_env),
                     save_case=request.save_case,
+                    verify_on_save=request.verify_on_save,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                     cli_wsb=True,
                 ),
@@ -551,6 +553,24 @@ def quick_test_run(
                     goal=resolved_goal,
                     save_case=request.save_case,
                     project_root=project_root,
+                )
+            if request.verify_on_save:
+                outcome = _apply_host_sandbox_verify_on_save(
+                    outcome=outcome,
+                    current_directory=cwd,
+                    project_root=project_root,
+                    output_format=context.obj["output"],
+                    non_interactive=context.obj["non_interactive"],
+                    effective_app=effective_app,
+                    app_source=app_source,
+                    target_id=resolved_target_id,
+                    url=resolved_url,
+                    launch_args=tuple(resolved_launch_args),
+                    window_title_re=resolved_window_title_re,
+                    external_popups=resolved_external_popups,
+                    secret_env=tuple(resolved_secret_env),
+                    sandbox_spec=sandbox_spec,
+                    event_callback=progress,
                 )
         except (KeyboardInterrupt, asyncio.CancelledError):
             progress.finish(ok=False)
@@ -660,6 +680,165 @@ def _apply_host_sandbox_save_promotion(
         terminal_record=updated_record,
         stderr_text=outcome.stderr_text,
         recovered_candidate=candidate,
+    )
+
+
+_VALID_VERIFY_ON_SAVE_STATUSES = {"success", "failed", "inconclusive", "cancelled", "error", "skipped"}
+
+
+def _build_sandbox_verify_on_save_result(
+    replay_outcome: SandboxExecutionOutcome,
+    *,
+    saved_path: Path,
+) -> QuickTestVerifyOnSaveResult:
+    record = replay_outcome.terminal_record
+    if not isinstance(record, dict) or record.get("type") not in {"result", "error"}:
+        return QuickTestVerifyOnSaveResult(
+            status="error",
+            summary="Windows Sandbox verify-on-save replay ended without a structured FSQ terminal record.",
+            case_path=saved_path,
+            warnings=[ApplicationErrorCode.INTERNAL_ERROR.value],
+        )
+    if record.get("type") == "error":
+        err = record.get("error") if isinstance(record.get("error"), dict) else {}
+        code = str(err.get("code") or ApplicationErrorCode.INTERNAL_ERROR.value)
+        message = str(err.get("message") or "Windows Sandbox verify-on-save replay failed.")
+        return QuickTestVerifyOnSaveResult(
+            status="error",
+            summary=message,
+            case_path=saved_path,
+            warnings=[code],
+        )
+    payload = record.get("result")
+    if not isinstance(payload, dict):
+        return QuickTestVerifyOnSaveResult(
+            status="error",
+            summary="Windows Sandbox verify-on-save replay returned an invalid result payload.",
+            case_path=saved_path,
+            warnings=[ApplicationErrorCode.INTERNAL_ERROR.value],
+        )
+    cases = payload.get("cases")
+    case_item = cases[0] if isinstance(cases, list) and cases and isinstance(cases[0], dict) else payload
+    raw_status = str(case_item.get("status") or payload.get("status") or "error")
+    verify_status = raw_status if raw_status in _VALID_VERIFY_ON_SAVE_STATUSES else "error"
+    summary_raw = case_item.get("summary") or payload.get("summary")
+    summary = str(summary_raw) if isinstance(summary_raw, str) and summary_raw.strip() else f"Cold strict replay finished with status {verify_status}."
+    warnings: list[str] = []
+    for source in (case_item.get("warnings"), payload.get("warnings")):
+        if isinstance(source, list):
+            for item in source:
+                if isinstance(item, str) and item and item not in warnings:
+                    warnings.append(item)
+    duration_raw = case_item.get("duration_ms")
+    duration_ms = duration_raw if isinstance(duration_raw, int) and not isinstance(duration_raw, bool) else None
+    raw_diagnosis = case_item.get("diagnosis") if isinstance(case_item.get("diagnosis"), dict) else None
+    return QuickTestVerifyOnSaveResult.model_validate(
+        {
+            "status": verify_status,
+            "summary": summary,
+            "run_id": case_item.get("run_id") if isinstance(case_item.get("run_id"), str) else None,
+            "case_path": saved_path,
+            "duration_ms": duration_ms,
+            "report_path": Path(case_item["report_path"]) if isinstance(case_item.get("report_path"), str) else None,
+            "execution_result_path": Path(case_item["execution_result_path"]) if isinstance(case_item.get("execution_result_path"), str) else None,
+            "evidence_manifest_path": Path(case_item["evidence_manifest_path"]) if isinstance(case_item.get("evidence_manifest_path"), str) else None,
+            "diagnosis": raw_diagnosis,
+            "warnings": warnings,
+        }
+    )
+
+
+def _apply_host_sandbox_verify_on_save(
+    *,
+    outcome: SandboxExecutionOutcome,
+    current_directory: Path,
+    project_root: Path,
+    output_format: str,
+    non_interactive: bool,
+    effective_app: str | None,
+    app_source: Literal["cli", "project_config"] | None,
+    target_id: str | None,
+    url: str | None,
+    launch_args: tuple[str, ...],
+    window_title_re: str | None,
+    external_popups: ExternalPopupSettings | None,
+    secret_env: tuple[str, ...],
+    sandbox_spec: Any,
+    event_callback: Any,
+) -> SandboxExecutionOutcome:
+    record = outcome.terminal_record
+    if not isinstance(record, dict) or record.get("type") != "result":
+        return outcome
+    payload = record.get("result")
+    if not isinstance(payload, dict):
+        return outcome
+
+    raw_saved = payload.get("saved_case_path")
+    saved_path = Path(raw_saved) if isinstance(raw_saved, str) and raw_saved else None
+    save_outcome = payload.get("save_case_outcome")
+
+    if saved_path is None or save_outcome not in {"created", "unchanged"}:
+        verify_result = QuickTestVerifyOnSaveResult(
+            status="skipped",
+            summary="Verify-on-save skipped because no Case was saved.",
+            case_path=saved_path,
+        )
+    else:
+        if event_callback is not None:
+            event_callback(
+                {
+                    "phase": "verifying",
+                    "message": f"Running cold strict replay verification for {saved_path.name}...",
+                    "case_path": str(saved_path),
+                }
+            )
+        try:
+            replay_outcome = execute_in_windows_sandbox(
+                SandboxCommandSpec(
+                    kind="case_test",
+                    current_directory=current_directory,
+                    project_root=project_root,
+                    output_format=output_format,
+                    non_interactive=non_interactive,
+                    case_path=saved_path,
+                    case_paths=(saved_path,),
+                    app=effective_app,
+                    app_source=app_source,
+                    target_id=target_id,
+                    url=url,
+                    launch_args=launch_args,
+                    window_title_re=window_title_re,
+                    external_popups=external_popups,
+                    secret_env=secret_env,
+                    sandbox_spec=sandbox_spec,
+                    cli_wsb=True,
+                ),
+                event_callback=event_callback,
+            )
+            verify_result = _build_sandbox_verify_on_save_result(replay_outcome, saved_path=saved_path)
+        except ApplicationError as exc:
+            verify_result = QuickTestVerifyOnSaveResult(
+                status="error",
+                summary=exc.message,
+                case_path=saved_path,
+                warnings=[exc.code.value],
+            )
+
+    updated_payload = dict(payload)
+    updated_payload["verify_on_save"] = verify_result.model_dump(mode="json")
+    updated_record = dict(record)
+    updated_record["result"] = updated_payload
+    effective_exit = outcome.exit_code
+    if verify_result.status not in {"success", "skipped"}:
+        if str(updated_payload.get("status") or "") == "success":
+            updated_record["status"] = verify_result.status
+        if effective_exit == 0:
+            effective_exit = int(_case_exit_code(verify_result.status))
+    return SandboxExecutionOutcome(
+        exit_code=effective_exit,
+        terminal_record=updated_record,
+        stderr_text=outcome.stderr_text,
+        recovered_candidate=outcome.recovered_candidate,
     )
 
 

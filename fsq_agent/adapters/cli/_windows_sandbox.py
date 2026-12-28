@@ -488,6 +488,7 @@ class SandboxCommandSpec:
     markdown_summary_path: Path | None = None
     suggest: bool = False
     save_case: str | bool | None = None
+    verify_on_save: bool = False
     sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
     cli_wsb: bool = False
@@ -1542,6 +1543,7 @@ def _build_guest_cli_args(
     explore = spec.kind in {"quick_test_run", "case_create"}
     if explore:
         if spec.kind == "case_create":
+            # Save promotion and --verify-on-save cold strict replay are orchestrated on the host after candidate recovery.
             args.extend(["case", "create", "--save=false"])
         else:
             args.extend(["quick-test", "run"])
