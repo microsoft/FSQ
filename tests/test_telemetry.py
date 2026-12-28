@@ -152,6 +152,7 @@ def test_step_and_case_envelopes_protect_core_keys_and_resolve_run_source() -> N
                     "Platform": "hijacked",
                     "CaseName": "hijacked",
                     "Status": "hijacked",
+                    "SandboxBackend": "hijacked",
                 }
             ),
         },
@@ -212,6 +213,7 @@ def test_step_and_case_envelopes_protect_core_keys_and_resolve_run_source() -> N
     assert step_props["FailureCategory"] == "none"
     assert step_props["DurationMs"] == "1234"
     assert step_props["ExecutionMode"] == "strict"
+    assert step_props["SandboxBackend"] == "none"
     assert step_props["RunSource"] == "EdgeCI"
     assert step_props["BuildId"] == "168794333"
     assert step_props["OsName"] in {"windows", "linux", "macos", "unknown"}
@@ -414,6 +416,7 @@ def test_wsb_host_emits_persisted_strict_run_telemetry(tmp_path: Path, monkeypat
     assert len(captured) == 2  # 1 executed leaf step + 1 case event
     assert captured[0]["data"]["baseType"] == "MetricData"
     assert captured[0]["data"]["baseData"]["properties"]["ActionName"] == "launch_app"
+    assert captured[0]["data"]["baseData"]["properties"]["SandboxBackend"] == "wsb"
     assert captured[1]["data"]["baseType"] == "EventData"
     assert captured[1]["data"]["baseData"]["name"] == "TestCaseExecuted"
     assert captured[1]["data"]["baseData"]["properties"]["CaseName"] == "guid-case-wsb"

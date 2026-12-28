@@ -34,6 +34,7 @@ _STEP_CORE_KEYS = frozenset(
         "FailureCategory",
         "DurationMs",
         "ExecutionMode",
+        "SandboxBackend",
         "RunSource",
         "FsqVersion",
         "OsName",
@@ -68,6 +69,7 @@ class TelemetryReporter(Protocol):
         case_name: str,
         platform: str,
         execution_mode: str = "strict",
+        sandbox_backend: str = "none",
     ) -> None: ...
 
     def report_case(
@@ -106,6 +108,7 @@ class NoOpTelemetryReporter:
         case_name: str,
         platform: str,
         execution_mode: str = "strict",
+        sandbox_backend: str = "none",
     ) -> None:
         return None
 
@@ -206,6 +209,7 @@ class ApplicationInsightsTelemetryReporter:
         case_name: str,
         platform: str,
         execution_mode: str,
+        sandbox_backend: str,
     ) -> dict[str, Any] | None:
         status, action_name, step_kind, failure_category, duration_ms = _extract_step_fields(step_result)
         if status == "skipped":
@@ -219,6 +223,7 @@ class ApplicationInsightsTelemetryReporter:
             "FailureCategory": failure_category,
             "DurationMs": str(duration_ms) if duration_ms is not None else "",
             "ExecutionMode": execution_mode,
+            "SandboxBackend": sandbox_backend,
             "RunSource": self._run_source,
             "FsqVersion": self._fsq_version,
             "OsName": self._os_name,
@@ -308,6 +313,7 @@ class ApplicationInsightsTelemetryReporter:
         case_name: str,
         platform: str,
         execution_mode: str = "strict",
+        sandbox_backend: str = "none",
     ) -> None:
         try:
             envelope = self._build_step_envelope(
@@ -315,6 +321,7 @@ class ApplicationInsightsTelemetryReporter:
                 case_name=case_name,
                 platform=platform,
                 execution_mode=execution_mode,
+                sandbox_backend=sandbox_backend,
             )
             if envelope is not None:
                 self._send(envelope)
@@ -371,6 +378,7 @@ class ApplicationInsightsTelemetryReporter:
                 case_name=case_name,
                 platform=metadata.platform,
                 execution_mode=metadata.mode,
+                sandbox_backend=sandbox_backend,
             )
         primary_category = None
         if isinstance(execution_result.primary_failure, Mapping):

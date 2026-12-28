@@ -336,6 +336,7 @@ def execute_strict_replay_core(
                 case_name=case.id,
                 platform=platform,
                 execution_mode="strict",
+                sandbox_backend="none",
             ),
         )
     except BaseException as exc:
