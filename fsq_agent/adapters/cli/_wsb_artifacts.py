@@ -33,6 +33,7 @@ _SUITES = Path(".fsq/suites")
 _JOURNAL = ".artifact-publication.json"
 _LEGACY_JOURNAL = ".workspace-publication.json"
 _PRIVATE_INPUT_DIRECTORIES = {".fsq", ".git"}
+_LIFECYCLE_ASSET_SUBDIRS = ("hooks", "scripts")
 # Match the format minted by Execution's Run allocator before using a guest-supplied ID as a path component.
 _ALLOCATED_RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,59}-(?P<timestamp>[0-9]{8}T[0-9]{6}Z)-[a-f0-9]{6}")
 _MAX_RUN_METADATA_BYTES = 64 * 1024
@@ -183,6 +184,135 @@ def stage_case_tree(selected: Path, destination: Path, *, expected_case_sha256: 
             child = PureWindowsPath(hook.strip())
             if not child.anchor and all(":" not in part and not PureWindowsPath(part).is_reserved() for part in child.parts):
                 pending.append(root.joinpath(*child.parts))
+
+
+def _safe_resolve_asset_path(path: Path, *, label: str) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (RuntimeError, OSError) as exc:
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=f"Project lifecycle asset path '{label}' could not be resolved safely.",
+            action="Fix or remove the invalid symlink or path under fsq-tests/ and retry.",
+        ) from exc
+
+
+def _copy_contained_lifecycle_asset_tree(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    boundary_root: Path,
+    label: str,
+    rel_prefix: str,
+    staged: list[str],
+    _visited: set[Path] | None = None,
+) -> None:
+    visited = _visited if _visited is not None else set()
+    resolved_source = _safe_resolve_asset_path(source_dir, label=label)
+    if not resolved_source.is_relative_to(boundary_root):
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message=f"Project lifecycle asset path '{label}' must remain inside {boundary_root.name}.",
+            action="Remove escaping symlinks or paths under fsq-tests/ and retry.",
+        )
+    if resolved_source in visited:
+        return
+    visited.add(resolved_source)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for current_root, dir_names, file_names in os.walk(source_dir, followlinks=False):
+        current_path = Path(current_root)
+        rel_dir = current_path.relative_to(source_dir)
+        target_dir = dest_dir / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for dir_name in list(dir_names):
+            if dir_name.casefold() in _PRIVATE_INPUT_DIRECTORIES:
+                dir_names.remove(dir_name)
+                continue
+            candidate_dir = current_path / dir_name
+            try:
+                dir_info = candidate_dir.lstat()
+            except OSError as exc:
+                raise ApplicationError(
+                    code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                    category=ApplicationErrorCategory.CONFIGURATION,
+                    message=f"Project lifecycle asset directory '{label}' could not be inspected safely.",
+                    action="Fix or remove the invalid directory under fsq-tests/ and retry.",
+                ) from exc
+            if _redirected(dir_info):
+                resolved_dir = _safe_resolve_asset_path(candidate_dir, label=f"{label}/{dir_name}")
+                if not resolved_dir.is_relative_to(boundary_root):
+                    raise ApplicationError(
+                        code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                        category=ApplicationErrorCategory.CONFIGURATION,
+                        message=f"Project lifecycle asset symlink under '{label}' must not escape the project boundary.",
+                        action="Remove escaping symlinks under fsq-tests/ and retry.",
+                    )
+                dir_names.remove(dir_name)
+                if resolved_dir.is_dir():
+                    child_rel = (Path(rel_prefix) / rel_dir / dir_name).as_posix()
+                    _copy_contained_lifecycle_asset_tree(
+                        resolved_dir,
+                        target_dir / dir_name,
+                        boundary_root=boundary_root,
+                        label=label,
+                        rel_prefix=child_rel,
+                        staged=staged,
+                        _visited=visited,
+                    )
+        for file_name in sorted(file_names):
+            candidate_file = current_path / file_name
+            resolved_file = _safe_resolve_asset_path(candidate_file, label=f"{label}/{file_name}")
+            if not resolved_file.is_relative_to(boundary_root):
+                raise ApplicationError(
+                    code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                    category=ApplicationErrorCategory.CONFIGURATION,
+                    message=f"Project lifecycle asset symlink under '{label}' must not escape the project boundary.",
+                    action="Remove escaping symlinks under fsq-tests/ and retry.",
+                )
+            if resolved_file.is_file():
+                shutil.copyfile(resolved_file, target_dir / file_name)
+                staged.append((Path(rel_prefix) / rel_dir / file_name).as_posix())
+
+
+def stage_project_lifecycle_assets(project_root: Path, destination: Path) -> tuple[str, ...]:
+    """Copy existing fsq-tests/hooks and fsq-tests/scripts into the WSB guest workspace safely."""
+    resolved_root = _safe_resolve_asset_path(project_root.expanduser(), label="project_root")
+    fsq_tests_dir = resolved_root / "fsq-tests"
+    if not fsq_tests_dir.exists() and not fsq_tests_dir.is_symlink():
+        return ()
+    resolved_fsq_tests = _safe_resolve_asset_path(fsq_tests_dir, label="fsq-tests")
+    if not resolved_fsq_tests.is_relative_to(resolved_root) or not resolved_fsq_tests.is_dir():
+        raise ApplicationError(
+            code=ApplicationErrorCode.CONFIGURATION_INVALID,
+            category=ApplicationErrorCategory.CONFIGURATION,
+            message="Project path 'fsq-tests' must be a contained directory.",
+            action="Fix or remove the invalid fsq-tests path and retry.",
+        )
+    staged: list[str] = []
+    for subdir_name in _LIFECYCLE_ASSET_SUBDIRS:
+        source_subdir = resolved_fsq_tests / subdir_name
+        if not source_subdir.exists() and not source_subdir.is_symlink():
+            continue
+        label = f"fsq-tests/{subdir_name}"
+        resolved_subdir = _safe_resolve_asset_path(source_subdir, label=label)
+        if not resolved_subdir.is_relative_to(resolved_fsq_tests) or not resolved_subdir.is_dir():
+            raise ApplicationError(
+                code=ApplicationErrorCode.CONFIGURATION_INVALID,
+                category=ApplicationErrorCategory.CONFIGURATION,
+                message=f"Project lifecycle asset path '{label}' must be a contained directory.",
+                action=f"Fix or remove the invalid {label} path and retry.",
+            )
+        _copy_contained_lifecycle_asset_tree(
+            resolved_subdir,
+            destination / "fsq-tests" / subdir_name,
+            boundary_root=resolved_subdir,
+            label=label,
+            rel_prefix=label,
+            staged=staged,
+        )
+    return tuple(staged)
 
 
 def _read_case_input(source: Path, expected_sha256: str | None) -> bytes | None:

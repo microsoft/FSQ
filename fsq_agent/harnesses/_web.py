@@ -80,6 +80,11 @@ class WebHarness:
     def capture_scope(self, callback):
         return self.artifact_store.capture_scope(callback) if self.artifact_store is not None else nullcontext()
 
+    def configure_case_isolation(self, isolation: str) -> None:
+        configure = getattr(self.driver, "configure_case_isolation", None)
+        if callable(configure):
+            configure(isolation)
+
     def close(self) -> None:
         self._owned_resources.close()
 

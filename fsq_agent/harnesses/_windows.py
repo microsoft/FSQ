@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from pathlib import Path
 from typing import ClassVar
 
 from pydantic import BaseModel, ValidationError
@@ -81,6 +82,11 @@ class WindowsHarness:
 
     def capture_scope(self, callback):
         return self.artifact_store.capture_scope(callback) if self.artifact_store is not None else nullcontext()
+
+    def configure_case_profile_dir(self, profile_dir: Path | None) -> None:
+        configure = getattr(self.driver, "configure_case_profile_dir", None)
+        if callable(configure):
+            configure(profile_dir)
 
     def close(self) -> None:
         self._owned_resources.close()

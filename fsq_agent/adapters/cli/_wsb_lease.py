@@ -59,6 +59,8 @@ class Lease:
     last_run_id: str | None
     phase: _LeasePhase
     watchdog_token: str | None
+    tainted: bool = False
+    taint_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +284,15 @@ class WsbSlot:
             ):
                 raise ValueError("Invalid managed Windows Sandbox mount inventory.")
             known.append(mount)
-        return Lease(wsb_id, staging_dir, mounts, fingerprint, ttl, expires, last_run, phase, token)
+        tainted = data.get("tainted", False)
+        taint_reason = data.get("taint_reason")
+        if type(tainted) is not bool:
+            raise ValueError("Invalid Windows Sandbox taint flag.")
+        if taint_reason is not None and (not isinstance(taint_reason, str) or not taint_reason or any(ord(char) < 32 or ord(char) == 127 for char in taint_reason)):
+            raise ValueError("Invalid Windows Sandbox taint reason.")
+        if not tainted and taint_reason is not None:
+            raise ValueError("Untainted Windows Sandbox lease cannot carry a taint reason.")
+        return Lease(wsb_id, staging_dir, mounts, fingerprint, ttl, expires, last_run, phase, token, tainted=tainted, taint_reason=taint_reason)
 
     def _prepare_state_directory(self) -> None:
         try:
@@ -304,6 +314,7 @@ class WsbSlot:
             "last_run_id": lease.last_run_id,
             "phase": lease.phase,
             "watchdog_token": lease.watchdog_token,
+            **({"tainted": True, "taint_reason": lease.taint_reason} if lease.tainted else {}),
         }
         try:
             _ordinary_path(self._state_path.parent, directory=True)
@@ -441,6 +452,8 @@ class WsbSlot:
             "ttl_remaining_seconds": max(0, math.ceil(expires - time.time())) if expires is not None else None,
             "health": status.health,
             "last_run_id": lease.last_run_id if lease else None,
+            "tainted": lease.tainted if lease else False,
+            "taint_reason": lease.taint_reason if lease else None,
             "message": status.message,
             "action": status.action,
         }
@@ -551,6 +564,11 @@ class WsbSlot:
         lease = observed.lease
         if observed.state != "running" or lease is None:
             raise self._blocked(observed)
+        if lease.tainted:
+            live_observed, ids = self._observe()
+            if live_observed.lease == lease:
+                self._stop_verified(lease, ids)
+            return None
         if setup is not None and {"setup", "setup_timeout_seconds"} & setup.model_fields_set and _setup_fingerprint(setup) != lease.setup_fingerprint:
             raise _operation_error("The requested setup conflicts with the active Windows Sandbox setup.", _RESET_ACTION, stage="setup")
         if prefer_existing_app_mount:
@@ -600,7 +618,7 @@ class WsbSlot:
         observed = self.reconcile()
         lease = observed.lease
         if observed.state == "running" and lease is not None:
-            if reset or fingerprint != lease.setup_fingerprint:
+            if reset or lease.tainted or fingerprint != lease.setup_fingerprint:
                 observed, ids = self._observe()
                 if observed.lease != lease:
                     raise self._blocked(observed)
@@ -661,12 +679,22 @@ class WsbSlot:
         ready = self._renew(lease, lease.ttl_seconds)
         return self._payload(SlotStatus("running", ready, True))
 
-    def finish(self, lease: Lease, *, last_run_id: str | None, healthy: bool) -> None:
+    def finish(self, lease: Lease, *, last_run_id: str | None, healthy: bool, taint_reason: str | None = None) -> None:
         observed, ids = self._observe()
         if observed.lease != lease or lease.phase != "attached":
             return
         if not healthy or lease.wsb_id.lower() not in ids:
             self._stop_verified(lease, ids)
+        elif taint_reason is not None:
+            self._renew(
+                replace(
+                    lease,
+                    last_run_id=last_run_id or lease.last_run_id,
+                    tainted=True,
+                    taint_reason=taint_reason,
+                ),
+                lease.ttl_seconds,
+            )
         else:
             self._renew(replace(lease, last_run_id=last_run_id or lease.last_run_id), lease.ttl_seconds)
 

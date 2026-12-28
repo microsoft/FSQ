@@ -13,7 +13,10 @@ from .lifecycle import (
     LifecycleExecutionRequest,
     LifecycleExecutionResult,
     LifecycleExecutionService,
+    cleanup_case_profile_dir,
     collect_strict_lifecycle_cases,
+    create_case_profile_dir,
+    resolve_effective_isolation,
     run_strict_lifecycle_case,
 )
 from .recording import RecordingResult, RecordingService, publish_recorded_case
@@ -52,9 +55,12 @@ __all__ = [
     "RunSource",
     "RunStepCounts",
     "allocate_run",
+    "cleanup_case_profile_dir",
     "collect_strict_lifecycle_cases",
+    "create_case_profile_dir",
     "load_run_metadata",
     "publish_recorded_case",
+    "resolve_effective_isolation",
     "run_fsq_core_case",
     "run_strict_fsq_core_case",
     "run_strict_lifecycle_case",

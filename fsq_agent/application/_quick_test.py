@@ -21,6 +21,7 @@ from fsq_agent.config import (
     load_platform_settings,
     load_project_config,
     load_windows_application_catalogue,
+    merge_launch_args,
     populate_runtime_secrets_from_env,
     resolve_run_store_root,
     validate_runtime_settings,
@@ -671,12 +672,21 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
             else:
                 raise _error("application_missing", target_name=intent.target_name, reason=intent.explanation or "missing_application")
 
+    effective_launch_args = (
+        merge_launch_args(
+            project_platform.launch_args if project_platform is not None else None,
+            None,
+            request.launch_args,
+        )
+        if request.platform == "windows"
+        else list(request.launch_args)
+    )
     if request.platform == "windows" and isinstance(target, WindowsTarget):
         target_updates: dict[str, object] = {}
         if request.window_title_re is not None:
             target_updates["window_title_re"] = request.window_title_re
-        if request.launch_args:
-            target_updates["launch_args"] = subprocess.list2cmdline(request.launch_args)
+        if effective_launch_args:
+            target_updates["launch_args"] = subprocess.list2cmdline(effective_launch_args)
         if target_updates:
             target = target.model_copy(update=target_updates)
 
@@ -690,7 +700,7 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
         settings,
         target,
         effective_target_id,
-        launch_args=request.launch_args,
+        launch_args=effective_launch_args,
         external_popups=effective_external_popups if request.platform == "windows" else None,
     )
     _bind_runtime_secrets(

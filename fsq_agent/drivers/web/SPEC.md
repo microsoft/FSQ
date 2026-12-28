@@ -43,7 +43,7 @@ Page-dependent operations fail clearly when the browser is not started. Semantic
 
 - Construction and registry discovery do not import Playwright or launch a browser.
 - `start_browser` and `close_browser` remain explicit, idempotent capabilities without changing `WebDriverInterface`.
-- `attach` defaults to `false`, preserving the existing configured-channel browser launch, context creation, viewport policy, and owned-resource cleanup.
+- `attach` defaults to `false`, preserving the existing configured-channel browser launch, context creation, viewport policy, and owned-resource cleanup. Under `isolation: clean` (the default), non-attach `start_browser` always creates a fresh isolated Playwright browser context (`new_context`) per Case without sharing cookies or storage across Cases.
 - With `attach=true`, `start_browser` connects through Playwright CDP to `attach_endpoint`, which defaults to `http://127.0.0.1:9222`, reuses the first available browser context, and creates one FSQ-owned page. It does not launch a browser process or create and own another context.
 - Attach mode retains existing Workspace executable validation for compatibility while ignoring channel, executable, headless, and viewport settings for browser connection. Base-URL resolution continues to apply.
 - `navigate_to` accepts HTTP(S) absolute URLs, package-authored inline `data:text/html,` absolute URLs, and application-relative URLs resolved against the configured base URL. Other absolute URL schemes remain unsupported.
