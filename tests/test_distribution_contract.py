@@ -330,7 +330,6 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
     expected_images = {
         "docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png",
         "docs/media/v0.5.5-run-report-overview.png",
-        "docs/media/v0.5.5-android-demo-poster.png",
         "docs/media/v0.5.5-android-pro-expense-persisted.png",
         "docs/media/v0.5.5-android-run-report-overview.png",
     }
@@ -353,10 +352,12 @@ def test_readmes_share_current_media_and_resolvable_local_destinations() -> None
         assert "quick-test-execution.png" not in readme
         assert "quick-test-result.png" not in readme
         images = re.findall(r"!\[([^\]]+)\]\((docs/media/[^)]+)\)", readme)
+        assert "\n\nhttps://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25\n\n" in readme
         assert {target for _, target in images} == expected_images
         for alt, target in images:
             assert alt.strip()
             assert (ROOT / target).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        assert (ROOT / "docs/media/v0.5.5-android-demo-poster.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert (ROOT / "docs/media/v0.5.5-android-markor-status-persisted.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         assert "https://microsoft.github.io/FSQ/" in readme
         assert "https://fsq-lab.github.io/FSQ/" not in readme
@@ -611,7 +612,7 @@ def test_readme_uses_current_installation_and_cli_contract(
     for platform_name in ("Web", "Android", "iOS", "Windows", "macOS"):
         assert platform_name in platform_section
     assert (
-        readme.index("docs/media/v0.5.5-android-demo-poster.png")
+        readme.index("https://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25")
         < readme.index(why_heading)
         < readme.index(showcase_heading)
         < readme.index(quick_heading)

@@ -31,8 +31,7 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-<!-- Replace the poster link below with a standalone GitHub user-attachments MP4 URL for inline playback -->
-[![Watch FSQ v0.5.5 Android strict replay demo (0:42, 26/26 steps, 0 LLM calls)](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
+https://github.com/user-attachments/assets/faf40460-e6a7-42d4-b7e3-f3240263ee25
 
 > **What you see in 0:42 (real v0.5.5 Android run):**
 > - **2 real apps, bidirectional flow:** Markor (`trip-receipt.md`) → Pro Expense (`Team Lunch`, `$28.50`) → Markor (append & verify Status) → Pro Expense (assert persistence).
