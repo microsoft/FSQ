@@ -18,11 +18,26 @@ from fsq_agent.application.contracts.shared import ApplicationError, Application
 from fsq_agent.application.doctor import diagnose_platform_settings
 from fsq_agent.case_dsl import FsqCaseLoader
 from fsq_agent.config import resolve_run_store_root, validate_runtime_settings
-from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, publish_recorded_case
+from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, load_run_metadata, publish_recorded_case
 from fsq_agent.models import ConfigurationError, Task, VerificationResult
+from fsq_agent.telemetry import create_telemetry_reporter
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+def _emit_explore_run_telemetry(run_dir: Path) -> None:
+    if not (run_dir / "run.json").is_file() or not (run_dir / "execution-result.json").is_file():
+        return
+    reporter = create_telemetry_reporter()
+    try:
+        metadata = load_run_metadata(run_dir)
+        execution_result = RunLifecycleService.load_result(run_dir)
+        reporter.report_persisted_run(metadata, execution_result, sandbox_backend="none")
+    except Exception:  # noqa: BLE001, S110 - telemetry must never affect Explore execution outcomes.
+        pass
+    finally:
+        reporter.close()
 
 
 async def run_quick_test(request: QuickTestPrepareRequest, *, agent_factory, event_sink=None, check_cancelled: Callable[[], None] | None = None) -> QuickTestRunResult:
@@ -129,6 +144,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
                 frozen = RunLifecycleService.load_result(paths["execution_result_path"].parent)
             except (OSError, ValueError):
                 pass
+            _emit_explore_run_telemetry(paths["execution_result_path"].parent)
         verification = None
         if frozen and frozen.verification.get("status") in {"success", "failed", "inconclusive", "cancelled", "error"}:
             verification = VerificationResult.model_validate(_safe_encoded_values(RunLifecycleService.safe_value(frozen.verification, secrets), secrets))
@@ -166,6 +182,7 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
             details={**recovered.model_dump(mode="json"), "execution_status": frozen.outcome if frozen else None},
         ) from None
     result = execution.task_result
+    _emit_explore_run_telemetry(Path(settings.output.runs_dir) / result.report.run_id)
     await _emit(event_sink, {"phase": "finalizing", "message": "Collecting completed execution and artifact facts.", "run_id": result.report.run_id})
     recording = execution.recording
     paths = _paths(settings.output.runs_dir, result.report.run_id, report=result.report.path, candidate=recording.recorded_case_path if recording and recording.status == "recorded" else None)

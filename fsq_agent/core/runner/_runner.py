@@ -5,7 +5,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -62,6 +62,7 @@ class StepRunner:
         evidence_sink: EvidenceJournalSink | None = None,
         cancellation_check: CancellationCheck | None = None,
         capture_action_before: bool = False,
+        on_step_complete: Callable[[RunnerStepResult], None] | None = None,
     ) -> None:
         self.harness = harness
         self.capability_registry = capability_registry
@@ -70,6 +71,7 @@ class StepRunner:
         self.evidence_sink = evidence_sink
         self.cancellation_check = cancellation_check
         self.capture_action_before = capture_action_before
+        self.on_step_complete = on_step_complete
         self._identities: set[str] = set()
         self._source_occurrences: dict[str, int] = {}
         redaction_values = getattr(runtime_secret_store, "redaction_values", None)
@@ -554,6 +556,11 @@ class StepRunner:
                 raise
         self.last_step_result = result
         self._emit(run_id=run_id, event_type="step_finish", step=step, payload={"status": status})
+        if self.on_step_complete is not None:
+            try:
+                self.on_step_complete(result)
+            except Exception as exc:  # noqa: BLE001 - step completion hooks must never alter step outcomes.
+                logging.getLogger(__name__).warning("Step completion hook failed (%s).", type(exc).__name__)
         return result
 
     def _effective_post_action_delay_seconds(self, capability: CapabilityDefinition | None, step_kind: str | None = None) -> float:

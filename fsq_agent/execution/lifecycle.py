@@ -73,6 +73,7 @@ class LifecycleExecutionRequest:
     cases_by_path: dict[Path, FsqCase] | None = None
     cancellation_check: CancellationCheck | None = None
     execution_context: RunExecutionContext | None = None
+    on_step_complete: Callable[[RunnerStepResult], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ def run_strict_lifecycle_case(
     cases_by_path: dict[Path, FsqCase] | None = None,
     cancellation_check: CancellationCheck | None = None,
     execution_context: RunExecutionContext | None = None,
+    on_step_complete: Callable[[RunnerStepResult], None] | None = None,
 ) -> ReportArtifact:
     lifecycle_recorder = recorder
     executor = _StrictLifecycleExecutor(
@@ -128,6 +130,7 @@ def run_strict_lifecycle_case(
         cases_by_path=cases_by_path or {case_path.resolve(): case},
         cancellation_check=cancellation_check or _no_op,
         execution_context=execution_context,
+        on_step_complete=on_step_complete,
     )
     return executor.run()
 
@@ -193,6 +196,7 @@ class _StrictLifecycleExecutor:
         cases_by_path: dict[Path, FsqCase],
         cancellation_check: CancellationCheck,
         execution_context: RunExecutionContext | None = None,
+        on_step_complete: Callable[[RunnerStepResult], None] | None = None,
     ) -> None:
         self.case_path = case_path
         self.case = case
@@ -205,12 +209,14 @@ class _StrictLifecycleExecutor:
         self._post_action_delay_seconds = post_action_delay_seconds
         self._runtime_secret_store = runtime_secret_store
         self._execution_context = execution_context
+        self._on_step_complete = on_step_complete
         self.step_runner = StepRunner(
             harness=harness,
             capability_registry=registry,
             post_action_delay_seconds=post_action_delay_seconds,
             runtime_secret_store=runtime_secret_store,
             capture_action_before=execution_context.capture_action_before if execution_context is not None else False,
+            on_step_complete=on_step_complete,
         )
         self.recorder = _LifecycleRecorder(recorder) if recorder is not None else None
         self.resolve_steps = resolve_steps
@@ -268,6 +274,7 @@ class _StrictLifecycleExecutor:
                     post_action_delay_seconds=self._post_action_delay_seconds,
                     runtime_secret_store=self._runtime_secret_store,
                     capture_action_before=context.capture_action_before,
+                    on_step_complete=self._on_step_complete,
                 )
                 self._plan_case(self.case_path, self.case, (), None, ("root",))
                 lifecycle.preflight_steps([step for steps in self.resolved_steps_by_path.values() for step in steps], self.step_runner.runtime_secret_store, registry=self.registry_snapshot)

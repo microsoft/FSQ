@@ -40,15 +40,26 @@ def _unlink_file_with_retry(path: Path) -> None:
         raise last_error
 
 
+_BLOCKED_GUEST_TELEMETRY_ENV_VARS = frozenset(
+    {
+        "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        "TELEMETRY_CUSTOM_PROPERTIES",
+    }
+)
+
+
 def _merge_child_environment(base_env: dict[str, str], injected_secrets: dict[str, str]) -> dict[str, str] | None:
-    if not injected_secrets:
+    blocked_upper = {key.upper() for key in _BLOCKED_GUEST_TELEMETRY_ENV_VARS}
+    has_blocked = any(key.upper() in blocked_upper for key in base_env) or any(key.upper() in blocked_upper for key in injected_secrets)
+    if not injected_secrets and not has_blocked:
         return None
+    filtered_secrets = {key: value for key, value in injected_secrets.items() if key.upper() not in blocked_upper}
     if os.name == "nt":
-        overridden_upper = {key.upper() for key in injected_secrets}
+        overridden_upper = {key.upper() for key in filtered_secrets} | blocked_upper
         merged = {key: value for key, value in base_env.items() if key.upper() not in overridden_upper}
     else:
-        merged = dict(base_env)
-    merged.update(injected_secrets)
+        merged = {key: value for key, value in base_env.items() if key.upper() not in blocked_upper}
+    merged.update(filtered_secrets)
     return merged
 
 

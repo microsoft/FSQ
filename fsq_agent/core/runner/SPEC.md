@@ -15,7 +15,7 @@ Runner must not import adapters, Application, Agent SDK types, concrete harnesse
 
 ## Public Interface
 
-- `StepRunner`: executes one capability invocation and publishes step start, phase boundaries, action result, artifact outcomes, and final result to the supplied evidence sink as they occur. `run_step`, `events`, and `last_capability_execution_result` remain supported; buffered events are a compatibility projection, not durable authority.
+- `StepRunner`: executes one capability invocation and publishes step start, phase boundaries, action result, artifact outcomes, and final result to the supplied evidence sink as they occur. `run_step`, `events`, and `last_capability_execution_result` remain supported; buffered events are a compatibility projection, not durable authority. `StepRunner` accepts an optional `on_step_complete: Callable[[RunnerStepResult], None] | None = None` callback invoked after `run_step` produces a finalized `RunnerStepResult`; callback exceptions are logged and swallowed so they never alter step outcomes, evidence, or errors.
 - `StepSequenceRunner`: executes ordered normal steps, stops on blocking failure, records explicit unexecuted-leaf outcomes, and preserves supplied teardown eligibility. `run_steps` remains supported.
 
 Both symbols are exported from `core.runner` and re-exported from `core` with identical object identity.
