@@ -40,6 +40,7 @@ from fsq_agent.config import (
     load_project_config,
     load_user_provider_config,
     load_windows_application_catalogue,
+    merge_launch_args,
     populate_runtime_secrets_from_env,
     refresh_provider_settings,
     resolve_run_store_root,
@@ -49,7 +50,16 @@ from fsq_agent.models import ConfigurationError, ExternalPopupSettings, RuntimeS
 from fsq_agent.providers import refresh_model_provider_session
 from fsq_agent.telemetry import create_telemetry_reporter
 
-from ._wsb_artifacts import _ArtifactFinalizationError, _corroborated_run_id, _exception_facts, harvest_artifacts, harvest_legacy_quick_test_artifacts, record_artifacts, stage_case_tree
+from ._wsb_artifacts import (
+    _ArtifactFinalizationError,
+    _corroborated_run_id,
+    _exception_facts,
+    harvest_artifacts,
+    harvest_legacy_quick_test_artifacts,
+    record_artifacts,
+    stage_case_tree,
+    stage_project_lifecycle_assets,
+)
 from ._wsb_lease import Lease, WsbSlot, _environment_ids, slot_lock, start_managed_slot
 
 if TYPE_CHECKING:
@@ -617,6 +627,7 @@ def _execute_in_locked_sandbox(
             expected_case_digests=spec.expected_case_digests,
             sandbox_reused=False if spec.cli_wsb else None,
             knowledge_project_root=_resolve_explore_knowledge_project_root(spec),
+            lifecycle_project_root=_resolve_lifecycle_assets_project_root(spec),
         )
         if spec.sandbox_spec is not None and spec.sandbox_spec.setup:
             _write_sandbox_setup_scripts(staging_dir, spec.sandbox_spec.setup)
@@ -978,11 +989,75 @@ def _effective_sandbox_external_popups(spec: SandboxCommandSpec, *, project_cfg:
 
 def _resolve_effective_sandbox_spec(spec: SandboxCommandSpec) -> SandboxCommandSpec:
     project_cfg = _load_sandbox_project_config(spec.current_directory)
+    effective_launch_args = tuple(
+        merge_launch_args(
+            project_cfg.windows.launch_args if (project_cfg is not None and project_cfg.windows is not None) else None,
+            None,
+            spec.launch_args,
+        )
+    )
     return replace(
         spec,
+        launch_args=effective_launch_args,
         secret_env=_effective_sandbox_secret_env(spec, project_cfg=project_cfg),
         external_popups=_effective_sandbox_external_popups(spec, project_cfg=project_cfg),
     )
+
+
+def _detect_wsb_slot_taint_reason(host_mount_root: Path, terminal_record: dict[str, object] | None) -> str | None:
+    """Detect whether a clean-isolation guest execution polluted a reused WSB slot."""
+    if not isinstance(terminal_record, dict):
+        return None
+    payload = terminal_record.get("result")
+    if not isinstance(payload, dict):
+        return None
+
+    run_ids = _extract_sandbox_run_ids(terminal_record)
+    for run_id in run_ids:
+        manifest_path = host_mount_root / ".fsq" / "runs" / "windows" / run_id / "evidence-manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict):
+            continue
+        metadata = manifest.get("metadata") if isinstance(manifest.get("metadata"), dict) else {}
+        isolation = metadata.get("isolation", "clean")
+        if isolation != "clean":
+            continue
+        steps = manifest.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                step_meta = step.get("metadata") if isinstance(step.get("metadata"), dict) else {}
+                if step_meta.get("lifecycle_phase") != "onCaseComplete":
+                    continue
+                if step.get("status") in {"failed", "incomplete"}:
+                    if step.get("failure_category") == "lifecycle_timeout":
+                        return "clean_case_on_case_complete_timeout"
+                    return "clean_case_on_case_complete_failed"
+        if metadata.get("profile_cleanup_failed") is True:
+            return "clean_case_profile_cleanup_failed"
+
+    warnings: list[object] = []
+    if isinstance(payload.get("warnings"), list):
+        warnings.extend(payload["warnings"])
+    cases = payload.get("cases")
+    if isinstance(cases, list):
+        for case_item in cases:
+            if isinstance(case_item, dict) and isinstance(case_item.get("warnings"), list):
+                warnings.extend(case_item["warnings"])
+    for warning in warnings:
+        if not isinstance(warning, str):
+            continue
+        if warning.startswith("isolation.profile_cleanup_failed:"):
+            return "clean_case_profile_cleanup_failed"
+        if warning.startswith("isolation.environment_tainted:"):
+            return "clean_case_environment_tainted"
+    return None
 
 
 def _stage_guest_target_spec(spec: SandboxCommandSpec, staging_dir: Path) -> None:
@@ -1024,6 +1099,7 @@ def _execute_attached(
     status_result: dict[str, object] | None = None
     last_run_id: str | None = None
     healthy = True
+    taint_reason: str | None = None
     path_rebases: list[tuple[str, Path]] = [(guest_mount_root, host_mount_root), *mount_rebases]
     try:
         runtime = _discover_python_mounts()
@@ -1057,6 +1133,7 @@ def _execute_attached(
             guest_snapshot=rf"{_GUEST_HOST_FSQ_SNAPSHOT}\{run_seq}",
             sandbox_reused=True,
             knowledge_project_root=_resolve_explore_knowledge_project_root(spec),
+            lifecycle_project_root=_resolve_lifecycle_assets_project_root(spec),
         )
         _stage_guest_target_spec(effective_spec, staging_dir)
         _stage_runtime_secrets(effective_spec.secret_env, host_user_root=host_user_root, staging_dir=staging_dir)
@@ -1095,6 +1172,12 @@ def _execute_attached(
                 # The mirror is quiescent now but harvesting may clear it before reporting a failure.
                 diagnostic_run_id = _corroborated_run_id(mirror, last_run_id)
                 harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports, diagnose_io=True)
+                taint_reason = _detect_wsb_slot_taint_reason(host_mount_root, status_result)
+                if taint_reason is not None and isinstance(status_result, dict) and isinstance(status_result.get("result"), dict):
+                    result_payload = status_result["result"]
+                    existing_warnings = result_payload.get("warnings")
+                    taint_warning = f"wsb.slot_tainted: Managed Windows Sandbox slot marked tainted ({taint_reason}); next run will recycle the slot."
+                    result_payload["warnings"] = [*(existing_warnings if isinstance(existing_warnings, list) else ()), taint_warning]
                 _emit_sandbox_run_telemetry(spec, status_result, host_user_root=host_user_root)
             if healthy and sys.exception() is not None:
                 _cleanup_staging_dir_best_effort(staging_dir)
@@ -1112,7 +1195,10 @@ def _execute_attached(
                 healthy = False
             primary = sys.exception()
             try:
-                slot.finish(lease, last_run_id=last_run_id, healthy=healthy)
+                finish_kwargs: dict[str, object] = {"last_run_id": last_run_id, "healthy": healthy}
+                if taint_reason is not None:
+                    finish_kwargs["taint_reason"] = taint_reason
+                slot.finish(lease, **finish_kwargs)
             except Exception as exc:
                 if not isinstance(primary, _ArtifactFinalizationError):
                     raise
@@ -1772,6 +1858,36 @@ def _resolve_explore_knowledge_project_root(spec: SandboxCommandSpec) -> Path | 
     return project_cfg.root_dir if project_cfg is not None else spec.current_directory
 
 
+def _resolve_lifecycle_assets_project_root(spec: SandboxCommandSpec) -> Path | None:
+    if spec.project_root is not None:
+        return spec.project_root
+    try:
+        project_cfg = load_project_config(spec.current_directory)
+    except ConfigurationError:
+        return spec.current_directory
+    return project_cfg.root_dir if project_cfg is not None else spec.current_directory
+
+
+def _render_guest_project_config(project_root: Path | None) -> str:
+    """Render only non-path Windows lifecycle/isolation fields from host fsq.yaml for guest execution."""
+    if project_root is None:
+        return "{}\n"
+    try:
+        project_cfg = load_project_config(project_root)
+    except ConfigurationError:
+        return "{}\n"
+    if project_cfg is None or project_cfg.windows is None:
+        return "{}\n"
+    windows_payload: dict[str, object] = {}
+    if project_cfg.windows.isolation is not None:
+        windows_payload["isolation"] = project_cfg.windows.isolation
+    if project_cfg.windows.case_lifecycle is not None:
+        windows_payload["caseLifecycle"] = project_cfg.windows.case_lifecycle.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if not windows_payload:
+        return "{}\n"
+    return yaml.safe_dump({"windows": windows_payload}, sort_keys=False, allow_unicode=True)
+
+
 def _safe_resolve_wsb_knowledge_path(path: Path, *, message: str, action: str) -> Path:
     try:
         return path.resolve(strict=False)
@@ -1925,6 +2041,7 @@ def _stage_sandbox_files(
     guest_snapshot: str = _GUEST_HOST_FSQ_SNAPSHOT,
     sandbox_reused: bool | None = None,
     knowledge_project_root: Path | None = None,
+    lifecycle_project_root: Path | None = None,
 ) -> None:
     site_dirs = _normalize_site_packages_dirs(site_packages)
     guest_site_dirs = tuple(_guest_site_mount_path(idx) for idx in range(max(len(site_dirs), 1)))
@@ -1938,9 +2055,11 @@ def _stage_sandbox_files(
         encoding="utf-8",
     )
     # Target and Sandbox inputs were resolved on the host. Do not rediscover guest project defaults.
-    (staging_dir / "fsq.yaml").write_text("{}\n", encoding="utf-8")
+    (staging_dir / "fsq.yaml").write_text(_render_guest_project_config(lifecycle_project_root), encoding="utf-8")
     if knowledge_project_root is not None:
         _stage_explore_knowledge(staging_dir, project_root=knowledge_project_root)
+    if lifecycle_project_root is not None:
+        stage_project_lifecycle_assets(lifecycle_project_root, staging_dir)
     if external_case_files:
         case_src_dir = staging_dir / "case_src"
         case_src_dir.mkdir(parents=True, exist_ok=True)

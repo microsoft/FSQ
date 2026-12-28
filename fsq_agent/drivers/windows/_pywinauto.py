@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import cache
@@ -23,6 +23,7 @@ from xml.etree import ElementTree
 
 from pydantic import BaseModel
 
+from fsq_agent.config import merge_launch_args
 from fsq_agent.drivers._ai_assertion import AIAssertionBackendToolMixin
 from fsq_agent.drivers._capabilities import _windows_driver_tool
 from fsq_agent.drivers._color_sample import LocalColorSampleError, _sample_local_png_color
@@ -98,6 +99,18 @@ _UIA_TRANSIENT_RETRY_MAX_ATTEMPTS = 3
 _UIA_TRANSIENT_RETRY_MAX_SECONDS = 1.5
 _UIA_TRANSIENT_RETRY_POLL_SECONDS = 0.100
 _BROWSER_EXECUTABLES = frozenset({"msedge.exe", "chrome.exe"})
+_CHROMIUM_BROWSER_BASENAMES = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "chromium.exe",
+        "brave.exe",
+        "msedge",
+        "chrome",
+        "chromium",
+        "brave",
+    }
+)
 _BROWSER_POST_LAUNCH_SETTLE_SECONDS = 1.5
 _TYPE_TEXT_CLEAR_SETTLE_SECONDS = 0.050
 _BOUNDS_SETTLE_INTERVAL_SECONDS = 0.100
@@ -267,6 +280,21 @@ def _normalize_windows_executable_path(raw_path: str) -> str:
     return ntpath.normpath(expanded.replace("/", "\\")).casefold()
 
 
+def _is_chromium_browser_executable(app_path: str) -> bool:
+    basename = app_path.strip().strip('"').replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return basename in _CHROMIUM_BROWSER_BASENAMES
+
+
+def _has_explicit_user_data_dir(launch_args: Sequence[str]) -> bool:
+    for raw_arg in launch_args:
+        if not isinstance(raw_arg, str):
+            continue
+        normalized_arg = raw_arg.strip().strip('"').casefold()
+        if normalized_arg == "--user-data-dir" or normalized_arg.startswith("--user-data-dir="):
+            return True
+    return False
+
+
 def _parse_launch_window_isolation_flags(launch_args: list[str]) -> tuple[bool, bool]:
     requires_new_window = False
     requires_isolated_profile = False
@@ -315,12 +343,15 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         window_title_re: str | None = None,
         launch_args: list[str] | None = None,
         external_popups: ExternalPopupSettings | None = None,
+        case_profile_dir: str | Path | None = None,
     ) -> None:
         raw_app_path = str(app_path).strip() if app_path is not None else ""
         self.app_path = raw_app_path or None
         self.backend_kind = backend_kind
         self.window_title_re = window_title_re.strip() if isinstance(window_title_re, str) and window_title_re.strip() else None
         self.launch_args = list(launch_args) if launch_args else []
+        self._hook_launch_args: list[str] = []
+        self._case_profile_dir: Path | None = Path(case_profile_dir) if case_profile_dir is not None else None
         self.external_popups: ExternalPopupSettings = external_popups if external_popups is not None else ExternalPopupSettings()
         self._compiled_external_popup_rules: tuple[tuple[ExternalPopupRule, re.Pattern[str] | None], ...] = tuple(
             (rule, re.compile(rule.title_re) if rule.title_re is not None else None) for rule in self.external_popups.resolved_rules()
@@ -349,6 +380,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
 
     def configure_snapshot_redaction(self, private_values: tuple[str, ...]) -> None:
         self._snapshot_secret_values = private_values
+
+    def configure_case_profile_dir(self, profile_dir: str | Path | None) -> None:
+        self._case_profile_dir = Path(profile_dir) if profile_dir is not None else None
+
+    def configure_hook_launch_args(self, launch_args: Sequence[str] | None) -> None:
+        self._hook_launch_args = list(launch_args) if launch_args else []
 
     def context(self) -> dict[str, object]:
         return self._run_sync(self._context_payload)
@@ -383,7 +420,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         application_cls = self._application_cls()
         target_norm = _normalize_windows_executable_path(app_path)
         pre_all_handles, pre_visible_non_iconic_handles, pre_matching_pids, pre_all_pids = self._snapshot_pre_launch_state(target_norm)
-        launch_args = [*self.launch_args, *(params.extra_args or [])]
+        launch_args = merge_launch_args(
+            self.launch_args,
+            self._hook_launch_args or None,
+            params.extra_args or None,
+        )
+        if self._case_profile_dir is not None and _is_chromium_browser_executable(app_path) and not _has_explicit_user_data_dir(launch_args):
+            launch_args = [f"--user-data-dir={self._case_profile_dir}", *launch_args]
         requires_new_window, requires_isolated_profile = _parse_launch_window_isolation_flags(launch_args)
         cmd = subprocess.list2cmdline([app_path, *launch_args])
         started = application_cls(backend=self.backend_kind).start(cmd)

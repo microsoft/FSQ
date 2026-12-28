@@ -26,7 +26,7 @@ from fsq_agent.execution import (
     run_strict_lifecycle_case,
     transition_run,
 )
-from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, FsqCase, HarnessContext, IOSDevice, ReportArtifact, RunnerEvent, RunnerStepResult
+from fsq_agent.models import AndroidVisualAssertionPolicy, ConfigurationError, EvidenceBundle, FsqCase, FsqIsolationMode, HarnessContext, IOSDevice, ReportArtifact, RunnerEvent, RunnerStepResult
 from fsq_agent.report import generate_static_run_report
 from fsq_agent.telemetry import create_telemetry_reporter
 
@@ -191,6 +191,7 @@ def execute_strict_replay_core(
     event_callback: Callable[[dict[str, object]], None] | None = None,
     allow_shell_hooks: bool | None = None,
     project_root: Path | None = None,
+    platform_isolation: FsqIsolationMode | None = None,
 ) -> StrictReplayCoreResult:
     """Execute one deterministic strict Case and persist its authoritative facts."""
     registry = build_capability_registry(platform=platform)
@@ -348,6 +349,7 @@ def execute_strict_replay_core(
             ),
             allow_shell_hooks=allow_shell_hooks,
             project_root=project_root,
+            platform_isolation=platform_isolation,
         )
     except BaseException as exc:
         execution_failed = True
@@ -442,6 +444,14 @@ def execute_strict_replay_core(
 
     execution_result_path = (run_dir / "execution-result.json") if (run_dir / "execution-result.json").is_file() else None
     evidence_manifest_path = artifact.evidence_manifest_path or ((run_dir / "evidence-manifest.json") if (run_dir / "evidence-manifest.json").is_file() else None)
+    if evidence_manifest_path is not None and evidence_manifest_path.is_file():
+        with suppress(Exception):
+            import json
+
+            manifest_data = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
+            manifest_meta = manifest_data.get("metadata") if isinstance(manifest_data, dict) else None
+            if isinstance(manifest_meta, dict) and manifest_meta.get("profile_cleanup_failed") is True:
+                warnings.append("isolation.profile_cleanup_failed: Case temporary profile directory could not be removed after bounded retries.")
     return StrictReplayCoreResult(
         run_id=run_id,
         run_dir=run_dir,

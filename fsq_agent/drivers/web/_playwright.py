@@ -17,6 +17,7 @@ from fsq_agent.drivers._capabilities import _web_driver_tool
 from fsq_agent.drivers._host_visual_inspection import _run_host_visual_inspection
 from fsq_agent.models import (
     ConfigurationError,
+    FsqIsolationMode,
     RelativeAnchor,
     WebAssertNotVisibleParams,
     WebAssertTextParams,
@@ -58,6 +59,7 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         viewport: tuple[int, int] | None = None,
         attach: bool = False,
         attach_endpoint: str = DEFAULT_WEB_ATTACH_ENDPOINT,
+        isolation: FsqIsolationMode = "clean",
         page: object | None = None,
     ) -> None:
         self.channel = channel.strip() if isinstance(channel, str) else channel
@@ -71,6 +73,7 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         self.base_url = base_url.rstrip("/") + "/" if isinstance(base_url, str) and base_url.strip() else None
         self.viewport = viewport
         self.attach = attach
+        self.isolation: FsqIsolationMode = isolation
         self.attach_endpoint = attach_endpoint.strip() if isinstance(attach_endpoint, str) else ""
         if not self.attach_endpoint:
             raise ConfigurationError(
@@ -83,6 +86,9 @@ class PlaywrightWebDriver(AIAssertionBackendToolMixin):
         self._attached_page: object | None = None
         self._executor: ThreadPoolExecutor | None = None
         self.page: object | None = page
+
+    def configure_case_isolation(self, isolation: FsqIsolationMode) -> None:
+        self.isolation = isolation
 
     def context(self) -> dict[str, object]:
         return self._run_sync(self._context_payload)

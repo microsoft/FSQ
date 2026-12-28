@@ -395,6 +395,7 @@ def replay_quick_test(
         ios_udid=ios_udid,
         allow_shell_hooks=request.allow_shell_hooks,
         project_root=project_config.root_dir if project_config is not None else None,
+        platform_isolation=platform_cfg.isolation if platform_cfg is not None else None,
         visual_assertion_policy_resolver=visual_assertion_policy_resolver,
         cancel_check=cancel_check,
         event_callback=_emit_progress if event_sink is not None else None,

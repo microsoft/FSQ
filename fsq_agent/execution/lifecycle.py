@@ -8,8 +8,12 @@ import hashlib
 import json
 import logging
 import os
+import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -31,6 +35,7 @@ from fsq_agent.models import (
     FsqCase,
     FsqCaseHook,
     FsqCaseHookAction,
+    FsqIsolationMode,
     PostActionDelaySettings,
     ReportArtifact,
     RunExecutionContext,
@@ -74,6 +79,81 @@ def resolve_allow_shell_hooks(explicit: bool | None = None, *, env: Mapping[str,
     if explicit is not None:
         return bool(explicit)
     return is_wsb_guest_environment(env)
+
+
+def resolve_effective_isolation(
+    case_isolation: FsqIsolationMode | None = None,
+    platform_isolation: FsqIsolationMode | None = None,
+) -> FsqIsolationMode:
+    """Resolve effective Case isolation: Case header > fsq.yaml platform > default 'clean'."""
+    if case_isolation is not None:
+        return case_isolation
+    if platform_isolation is not None:
+        return platform_isolation
+    return "clean"
+
+
+def create_case_profile_dir(case_id: str) -> Path:
+    """Allocate one unique temporary profile directory for an isolated ('clean') Case."""
+    slug = re.sub(r"[^a-z0-9]+", "-", case_id.casefold()).strip("-")[:32] or "case"
+    return Path(tempfile.mkdtemp(prefix=f"fsq-profile-{slug}-")).resolve()
+
+
+def _make_writable_and_retry(func: Callable[..., object], path: str, _exc_info: object) -> None:
+    with suppress(OSError):
+        Path(path).chmod(stat.S_IWRITE | stat.S_IREAD)
+    func(path)
+
+
+def cleanup_case_profile_dir(
+    profile_dir: Path | None,
+    *,
+    max_attempts: int = 5,
+    base_delay_seconds: float = 0.1,
+) -> tuple[bool, str | None]:
+    """Remove a Case temporary profile directory with bounded retries (tolerant of Windows file locks).
+
+    Never raises; returns ``(True, None)`` on success or ``(False, error_message)`` on failure.
+    """
+    if profile_dir is None or not profile_dir.exists():
+        return True, None
+    last_error: OSError | None = None
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(profile_dir, onerror=_make_writable_and_retry)
+        except FileNotFoundError:
+            return True, None
+        except OSError as exc:
+            last_error = exc
+            if attempt + 1 < attempts and base_delay_seconds > 0:
+                time.sleep(base_delay_seconds * (attempt + 1))
+        else:
+            return True, None
+    detail = f"{type(last_error).__name__}: {last_error}" if last_error is not None else "unknown error"
+    return False, detail
+
+
+def _configure_harness_isolation(
+    harness: object,
+    *,
+    isolation: FsqIsolationMode,
+    profile_dir: Path | None,
+) -> None:
+    targets = [harness]
+    driver = getattr(harness, "driver", None)
+    if driver is not None and driver is not harness:
+        targets.append(driver)
+    for target in targets:
+        configure_isolation = getattr(target, "configure_case_isolation", None)
+        if callable(configure_isolation):
+            configure_isolation(isolation)
+            break
+    for target in targets:
+        configure_profile = getattr(target, "configure_case_profile_dir", None)
+        if callable(configure_profile):
+            configure_profile(profile_dir)
+            break
 
 
 def _default_hook_timeout_seconds(phase: LifecyclePhase) -> float:
@@ -124,6 +204,7 @@ class LifecycleExecutionRequest:
     on_step_complete: Callable[[RunnerStepResult], None] | None = None
     allow_shell_hooks: bool | None = None
     project_root: Path | None = None
+    platform_isolation: FsqIsolationMode | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +260,7 @@ def run_strict_lifecycle_case(
     on_step_complete: Callable[[RunnerStepResult], None] | None = None,
     allow_shell_hooks: bool | None = None,
     project_root: Path | None = None,
+    platform_isolation: FsqIsolationMode | None = None,
 ) -> ReportArtifact:
     lifecycle_recorder = recorder
     executor = _StrictLifecycleExecutor(
@@ -201,6 +283,7 @@ def run_strict_lifecycle_case(
         on_step_complete=on_step_complete,
         allow_shell_hooks=allow_shell_hooks,
         project_root=project_root,
+        platform_isolation=platform_isolation,
     )
     return executor.run()
 
@@ -280,6 +363,7 @@ class _StrictLifecycleExecutor:
         on_step_complete: Callable[[RunnerStepResult], None] | None = None,
         allow_shell_hooks: bool | None = None,
         project_root: Path | None = None,
+        platform_isolation: FsqIsolationMode | None = None,
     ) -> None:
         self.case_path = case_path
         self.case = case
@@ -295,6 +379,10 @@ class _StrictLifecycleExecutor:
         self._on_step_complete = on_step_complete
         self._allow_shell_hooks = resolve_allow_shell_hooks(allow_shell_hooks)
         self._project_root = resolve_project_root_for_hooks(case_path=case_path, cases_dir=settings.cases.dir, project_root=project_root)
+        self._effective_isolation: FsqIsolationMode = resolve_effective_isolation(case.config.isolation, platform_isolation)
+        self._case_profile_dir: Path | None = None
+        self._profile_cleanup_failed: bool = False
+        self._profile_cleanup_error: str | None = None
         self.step_runner = StepRunner(
             harness=harness,
             capability_registry=registry,
@@ -349,10 +437,18 @@ class _StrictLifecycleExecutor:
                         EvidenceRecorder(
                             run_id=self.run_id,
                             output_dir=self.output_dir,
-                            metadata={"root_case_path": self.case_path.name, "root_case_id": self.case.id},
+                            metadata={
+                                "root_case_path": self.case_path.name,
+                                "root_case_id": self.case.id,
+                                "isolation": self._effective_isolation,
+                            },
                             secret_values=tuple(self.settings.runtime_secrets.private_values().values()),
                         )
                     )
+                else:
+                    raw_metadata = getattr(self.recorder.recorder, "metadata", None)
+                    if isinstance(raw_metadata, dict):
+                        raw_metadata.setdefault("isolation", self._effective_isolation)
                 self.step_runner = StepRunner(
                     harness=self._harness,
                     capability_registry=self._registry,
@@ -405,7 +501,38 @@ class _StrictLifecycleExecutor:
                         metadata = transition_run(self.output_dir, metadata, "running")
                     thread.start()
                 self.cancellation_check()
-                self._execute_case(self.case_path, self.case, stack=())
+                if self._effective_isolation == "clean":
+                    self._case_profile_dir = create_case_profile_dir(self.case.id)
+                _configure_harness_isolation(
+                    self._harness,
+                    isolation=self._effective_isolation,
+                    profile_dir=self._case_profile_dir,
+                )
+                try:
+                    self._execute_case(self.case_path, self.case, stack=())
+                finally:
+                    with suppress(Exception):
+                        _configure_harness_isolation(
+                            self._harness,
+                            isolation=self._effective_isolation,
+                            profile_dir=None,
+                        )
+                    if self._case_profile_dir is not None:
+                        cleaned, cleanup_error = cleanup_case_profile_dir(self._case_profile_dir)
+                        if not cleaned:
+                            self._profile_cleanup_failed = True
+                            self._profile_cleanup_error = cleanup_error
+                            logger.warning(
+                                "Case profile cleanup failed for %s (%s)",
+                                self.case.id,
+                                cleanup_error,
+                            )
+                            raw_metadata = getattr(self.recorder.recorder, "metadata", None) if self.recorder is not None else None
+                            if isinstance(raw_metadata, dict):
+                                raw_metadata["profile_cleanup_failed"] = True
+                                if cleanup_error:
+                                    raw_metadata["profile_cleanup_error"] = cleanup_error[:300]
+                        self._case_profile_dir = None
             except BaseException as exc:
                 if metadata is not None:
                     with suppress(Exception):
@@ -843,6 +970,7 @@ class _StrictLifecycleExecutor:
         env["FSQ_PLATFORM"] = self.settings.harness.platform
         env["FSQ_SANDBOX"] = os.environ.get("FSQ_SANDBOX") or "none"
         env["FSQ_APP_PATH"] = self._resolved_app_path_env()
+        env["FSQ_CASE_PROFILE_DIR"] = str(self._case_profile_dir) if self._case_profile_dir is not None else ""
         return env
 
     def _execute_shell_hook(self, command: str, metadata: dict[str, object], *, timeout_seconds: float) -> bool:
