@@ -217,7 +217,8 @@ class DynamicExecutionService:
                 metadata={"isolation": effective_isolation},
                 secret_values=secret_values,
             )
-            case_profile_dir: Path | None = create_case_profile_dir(safe_task.id) if effective_isolation == "clean" else None
+            has_lifecycle_override = lifecycle_session.has_any_hooks or request.platform_isolation is not None or request.project_root is not None
+            case_profile_dir: Path | None = create_case_profile_dir(safe_task.id) if (has_lifecycle_override and effective_isolation == "clean") else None
             shared_harness: HarnessInterface | None = None
             interrupted_for_complete = False
             try:
@@ -255,14 +256,16 @@ class DynamicExecutionService:
                     )
                 else:
                     pre_start_context = EXPLORE_PRE_START_LIFECYCLE_CONTEXT if lifecycle_session.has_start_hooks else None
-                    context = lifecycle.context(run_dir, metadata).model_copy(
-                        update={
-                            "isolation": effective_isolation,
-                            "case_profile_dir": case_profile_dir,
-                            "pre_start_lifecycle_context": pre_start_context,
-                            "shared_harness": shared_harness,
-                        }
-                    )
+                    context = lifecycle.context(run_dir, metadata)
+                    if has_lifecycle_override:
+                        context = context.model_copy(
+                            update={
+                                "isolation": effective_isolation,
+                                "case_profile_dir": case_profile_dir,
+                                "pre_start_lifecycle_context": pre_start_context,
+                                "shared_harness": shared_harness,
+                            }
+                        )
                     outcome = await self._agent.run_in_context(safe_task, context, relay, evidence_sink=recorder, cancellation_check=check_cancellation)
                     _validate_outcome_identity(outcome, safe_task)
             except BaseException:

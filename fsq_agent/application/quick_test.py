@@ -30,6 +30,7 @@ from fsq_agent.application.contracts.quick_test import (
     QuickTestSuiteReplayRequest,
     QuickTestSuiteReplayResult,
     QuickTestTargetSpec,
+    QuickTestVerifyOnSaveResult,
 )
 
 __all__ = [
@@ -51,6 +52,7 @@ __all__ = [
     "QuickTestSuiteReplayRequest",
     "QuickTestSuiteReplayResult",
     "QuickTestTargetSpec",
+    "QuickTestVerifyOnSaveResult",
     "build_quick_test_error_diagnosis",
     "build_quick_test_run_diagnosis",
     "discover_quick_test_suite_cases",
