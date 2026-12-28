@@ -35,6 +35,7 @@ from fsq_agent.application import (
     QuickTestSandboxSpec,
     SandboxBackend,
 )
+from fsq_agent.case_dsl import serialize_case_lifecycle
 from fsq_agent.config import (
     Settings,
     load_project_config,
@@ -1869,7 +1870,7 @@ def _resolve_lifecycle_assets_project_root(spec: SandboxCommandSpec) -> Path | N
 
 
 def _render_guest_project_config(project_root: Path | None) -> str:
-    """Render only non-path Windows lifecycle/isolation fields from host fsq.yaml for guest execution."""
+    """Render only non-path Windows lifecycle/isolation/launchArgs fields from host fsq.yaml for guest execution."""
     if project_root is None:
         return "{}\n"
     try:
@@ -1881,8 +1882,10 @@ def _render_guest_project_config(project_root: Path | None) -> str:
     windows_payload: dict[str, object] = {}
     if project_cfg.windows.isolation is not None:
         windows_payload["isolation"] = project_cfg.windows.isolation
+    if project_cfg.windows.launch_args:
+        windows_payload["launchArgs"] = list(project_cfg.windows.launch_args)
     if project_cfg.windows.case_lifecycle is not None:
-        windows_payload["caseLifecycle"] = project_cfg.windows.case_lifecycle.model_dump(mode="json", by_alias=True, exclude_none=True)
+        windows_payload["caseLifecycle"] = serialize_case_lifecycle(project_cfg.windows.case_lifecycle)
     if not windows_payload:
         return "{}\n"
     return yaml.safe_dump({"windows": windows_payload}, sort_keys=False, allow_unicode=True)

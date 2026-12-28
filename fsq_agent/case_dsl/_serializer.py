@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING:
-    from fsq_agent.models import CapabilityRegistrySnapshot, FsqCase
+    from collections.abc import Sequence
+
+    from fsq_agent.models import CapabilityRegistrySnapshot, CaseLifecycleSettings, FsqCase, FsqCaseHook
 
 from ._validation import FsqCaseValidator, canonical_value
 
@@ -61,6 +63,35 @@ def extract_inherited_lifecycle_header(content: str) -> str | None:
     return first_line
 
 
+def serialize_case_hooks(hooks: Sequence[FsqCaseHook]) -> list[dict[str, object]]:
+    """Serialize FsqCaseHook entries into YAML action-mapping form."""
+    entries: list[dict[str, object]] = []
+    for hook in hooks:
+        entry: dict[str, object] = {}
+        for action in hook.actions:
+            if action.action_name in entry:
+                if hook.timeout_seconds is not None:
+                    entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
+                entries.append(entry)
+                entry = {}
+            entry[action.action_name] = action.value
+        if entry:
+            if hook.timeout_seconds is not None:
+                entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
+            entries.append(entry)
+    return entries
+
+
+def serialize_case_lifecycle(case_lifecycle: CaseLifecycleSettings) -> dict[str, list[dict[str, object]]]:
+    """Serialize CaseLifecycleSettings into YAML mapping form accepted by fsq.yaml."""
+    payload: dict[str, list[dict[str, object]]] = {}
+    if case_lifecycle.on_case_start:
+        payload["onCaseStart"] = serialize_case_hooks(case_lifecycle.on_case_start)
+    if case_lifecycle.on_case_complete:
+        payload["onCaseComplete"] = serialize_case_hooks(case_lifecycle.on_case_complete)
+    return payload
+
+
 class _CanonicalDumper(yaml.SafeDumper):
     def ignore_aliases(self, data):
         return True
@@ -87,21 +118,7 @@ class FsqCaseSerializer:
         normalized = self.normalize(case)
         metadata = canonical_value(normalized.config)
         for public, hooks in [("onCaseStart", normalized.config.on_case_start), ("onCaseComplete", normalized.config.on_case_complete)]:
-            entries = []
-            for hook in hooks:
-                entry: dict[str, object] = {}
-                for action in hook.actions:
-                    if action.action_name in entry:
-                        if hook.timeout_seconds is not None:
-                            entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
-                        entries.append(entry)
-                        entry = {}
-                    entry[action.action_name] = action.value
-                if entry:
-                    if hook.timeout_seconds is not None:
-                        entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
-                    entries.append(entry)
-            metadata[public] = entries
+            metadata[public] = serialize_case_hooks(hooks)
         text = yaml.dump_all([metadata, normalized.commands], Dumper=_CanonicalDumper, allow_unicode=True, sort_keys=False, default_flow_style=False, indent=2, width=1000000, line_break="\n")
         body = text.rstrip("\n") + "\n"
         if header_comment is not None:
