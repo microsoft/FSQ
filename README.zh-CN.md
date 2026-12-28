@@ -31,6 +31,21 @@
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
+<!-- 后续上传 GitHub user-attachments 原位播放 MP4 直链后，可直接替换下方单行封面链接 -->
+[![观看 FSQ v0.5.5 Android 跨应用零 LLM 严格回放高清演示（0:42，26/26 步骤通过）](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
+
+> **42 秒演示导读（真实 v0.5.5 Android 运行）：**
+> - **跨 2 个真实 App 双向闭环：** Markor（读取 `trip-receipt.md`）→ Pro Expense（录入 `Team Lunch` `$28.50`）→ Markor（写回并校验 Status）→ Pro Expense（断言持久化）。
+> - **零 LLM 严格回放：** `fsq case test` 确定性回放 **26/26** 步，包含 **5** 个显式断言，**0 LLM 调用**。
+> - **离线 HTML 证据报告：** 结束输出独立 `fsq.report/v1` HTML 报告（[在官网观看高清 MP4](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [英文字幕 (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [录屏来源记录](docs/media/v0.5.5-android-demo-provenance.md)）。
+
+## 为什么选择 FSQ
+
+- **自然语言探索与录制（`fsq case create`）：** 用自然语言描述测试目标，让 AI 操作真实应用并验证结果，生成可审查的 `.fsq.yaml` Case。
+- **可审查的 Case 契约（`fsq case format --check`）：** 确定性步骤、定位器与断言以纯文本 YAML 纳入版本控制，便于代码评审与长期维护。
+- **CI 零 LLM 严格回放（`fsq case test`）：** 原样按步骤回放 Case，无需调用大模型（仅当 Case 显式编写 `assertWithAI` 时才需要 Provider）。
+- **可离线检查的执行证据（`fsq.report/v1`）：** 每次运行均落盘截图、界面状态、事件时间线以及独立 HTML / JSON / JUnit / 证据包，清晰区分执行、验证与证据完整性。
+
 ## 实机展示
 
 以下两个 Case 均保存在本仓库中，并已在真实环境中通过 `fsq case test` 严格回放模式验证通过（**零 LLM 调用**）。
@@ -39,7 +54,33 @@
 
 **目标：** 在干净的 Windows Sandbox 中启动 Microsoft Edge，导航至 `edge://settings/appearance`，开启工具栏的 Home 与 History 按钮开关并通过 UI Automation 断言两者处于选中状态，彻底重启 Edge 后再次验证两个开关均已持久化生效。
 
-[`examples/windows/settings-toolbar-persistence.fsq.yaml`](examples/windows/settings-toolbar-persistence.fsq.yaml) 核心片段：
+```bash
+fsq case test examples/windows/settings-toolbar-persistence.fsq.yaml --sandbox wsb
+```
+
+**实测结果（v0.5.5）：** **16/16** 确定性 UIA 步骤通过 · **0 LLM 调用** · 用例执行 **37.6s** / 总耗时 **88.2s**（含 Windows Sandbox 生命周期）。
+
+<table>
+  <tr>
+    <td width="50%">
+
+![Microsoft Edge 在 Windows Sandbox 中重启后 Home 与 History 工具栏开关持久化截图](docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png)
+
+    </td>
+    <td width="50%">
+
+![FSQ v0.5.5 settings-toolbar-persistence 严格回放离线证据报告总览](docs/media/v0.5.5-run-report-overview.png)
+
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Windows Sandbox 实机态（重启后 Home 与 History 持久化生效）</sub></td>
+    <td align="center"><sub>离线 HTML 证据报告（<code>fsq.report/v1</code> · 16/16 通过 · 0 LLM）</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>展开查看 <code>examples/windows/settings-toolbar-persistence.fsq.yaml</code> 核心步骤</summary>
 
 ```yaml
 schemaVersion: fsq.ai-test/v1
@@ -63,21 +104,41 @@ appId: edge
 - assertState: { target: History switch after restart, locator: { title: History, control_type: Button, parent_title: History, parent_control_type: Group }, checked: true }
 ```
 
-```bash
-fsq case test examples/windows/settings-toolbar-persistence.fsq.yaml --sandbox wsb
-```
+完整文件：[`examples/windows/settings-toolbar-persistence.fsq.yaml`](examples/windows/settings-toolbar-persistence.fsq.yaml)
 
-**实测结果（v0.5.5）：** **16/16** 确定性 UIA 步骤通过 · **0 LLM 调用** · 用例执行 **37.6s** / 总耗时 **88.2s**（含 Windows Sandbox 生命周期）。
-
-![Microsoft Edge 在 Windows Sandbox 中重启后 Home 与 History 工具栏开关持久化截图](docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png)
-
-![FSQ v0.5.5 settings-toolbar-persistence 严格回放离线证据报告总览](docs/media/v0.5.5-run-report-overview.png)
+</details>
 
 ### 展示 2：Android 双向跨应用闭环（Markor ↔ Pro Expense）
 
 **目标：** 在 Markor（`net.gsantner.markor`）中打开 `trip-receipt.md` 并校验账单字段（`Team Lunch`、`28.50`、`Food`、`Q4 Sprint Sync`）；切换至 Pro Expense（`com.arduia.expense`）录入并验证该笔支出；切回 Markor 追加并校验 `- Status: Logged in Pro Expense`；最后再次切回 Pro Expense 断言 `"Team Lunch"` 仍然持久化存在。
 
-[`examples/android/cross-app-receipt-to-expense.fsq.yaml`](examples/android/cross-app-receipt-to-expense.fsq.yaml) 核心片段：
+```bash
+fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
+```
+
+**实测结果（v0.5.5）：** **26/26** 步骤通过（含 **5** 个显式断言）· **0 LLM 调用** · `AndroidWorldAvd` 实测 **70.50s**（[观看 0:42 高清 MP4 演示](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [英文字幕 (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [录屏来源记录](docs/media/v0.5.5-android-demo-provenance.md) · [Markor 写回状态截图](docs/media/v0.5.5-android-markor-status-persisted.png)）。
+
+<table>
+  <tr>
+    <td width="50%">
+
+![Android 端 Pro Expense 显示已持久化的 Team Lunch 28.5 USD 支出记录](docs/media/v0.5.5-android-pro-expense-persisted.png)
+
+    </td>
+    <td width="50%">
+
+![FSQ v0.5.5 cross-app-receipt-to-expense 严格回放离线证据报告总览](docs/media/v0.5.5-android-run-report-overview.png)
+
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Pro Expense 实机态（<code>Team Lunch</code> · 28.5 USD 已持久化）</sub></td>
+    <td align="center"><sub>离线 HTML 证据报告（<code>fsq.report/v1</code> · 26/26 通过 · 0 LLM）</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>展开查看 <code>examples/android/cross-app-receipt-to-expense.fsq.yaml</code> 核心步骤</summary>
 
 ```yaml
 schemaVersion: fsq.ai-test/v1
@@ -101,24 +162,9 @@ appId: net.gsantner.markor
 - assertVisible: { locator: { resourceId: com.arduia.expense:id/tv_name, text: Team Lunch }, optional: false }
 ```
 
-```bash
-fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
-```
+完整文件：[`examples/android/cross-app-receipt-to-expense.fsq.yaml`](examples/android/cross-app-receipt-to-expense.fsq.yaml)
 
-**实测结果（v0.5.5）：** **26/26** 步骤通过（含 **5** 个显式断言）· **0 LLM 调用** · `AndroidWorldAvd` 实测 **70.50s**（[观看 0:42 高清 MP4 演示](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [英文字幕 (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [录屏来源记录](docs/media/v0.5.5-android-demo-provenance.md) · [Markor 写回状态截图](docs/media/v0.5.5-android-markor-status-persisted.png)）。
-
-[![观看 FSQ v0.5.5 Android 跨应用零 LLM 严格回放高清演示（0:42，26/26 步骤通过）](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
-
-![Android 端 Pro Expense 显示已持久化的 Team Lunch 28.5 USD 支出记录](docs/media/v0.5.5-android-pro-expense-persisted.png)
-
-![FSQ v0.5.5 cross-app-receipt-to-expense 严格回放离线证据报告总览](docs/media/v0.5.5-android-run-report-overview.png)
-
-## 为什么选择 FSQ
-
-- **自然语言探索与录制（`fsq case create`）：** 用自然语言描述测试目标，让 AI 操作真实应用并验证结果，生成可审查的 `.fsq.yaml` Case。
-- **可审查的 Case 契约（`fsq case format --check`）：** 确定性步骤、定位器与断言以纯文本 YAML 纳入版本控制，便于代码评审与长期维护。
-- **CI 零 LLM 严格回放（`fsq case test`）：** 原样按步骤回放 Case，无需调用大模型（仅当 Case 显式编写 `assertWithAI` 时才需要 Provider）。
-- **可离线检查的执行证据（`fsq.report/v1`）：** 每次运行均落盘截图、界面状态、事件时间线以及独立 HTML / JSON / JUnit / 证据包，清晰区分执行、验证与证据完整性。
+</details>
 
 ## 快速开始
 

@@ -1,37 +1,37 @@
 WEBVTT
 
 1
-00:00:00.000 --> 00:00:03.000
-FSQ v0.5.5: Describe a goal, record once with AI, and replay strictly with zero LLM in CI.
+00:00:00.000 --> 00:00:05.000
+FSQ v0.5.5: Describe a goal, record once with AI into .fsq.yaml, and replay strictly with zero LLM calls in CI.
 
 2
-00:00:03.000 --> 00:00:07.600
+00:00:05.000 --> 00:00:08.800
 Running fsq case test on examples/android/cross-app-receipt-to-expense.fsq.yaml in strict mode with zero LLM calls.
 
 3
-00:00:07.600 --> 00:00:12.500
-Step 1 in Markor: open trip-receipt.md and assert Team Lunch, 28.50, Food, and Q4 Sprint Sync.
+00:00:08.800 --> 00:00:13.300
+Stage 1/4 in Markor: open trip-receipt.md and verify Team Lunch, 28.50, Food, and Q4 Sprint Sync.
 
 4
-00:00:12.500 --> 00:00:19.400
-Step 2 in Pro Expense: complete welcome onboarding, add the Team Lunch 28.50 USD expense, and assert it is visible.
+00:00:13.300 --> 00:00:19.600
+Stage 2/4 in Pro Expense: complete welcome onboarding, log Team Lunch ($28.50), and assert it is visible.
 
 5
-00:00:19.400 --> 00:00:26.000
-Step 3 back in Markor: append "- Status: Logged in Pro Expense" to trip-receipt.md and save the note.
+00:00:19.600 --> 00:00:25.600
+Stage 3/4 back in Markor: append "- Status: Logged in Pro Expense" to trip-receipt.md and save the note.
 
 6
-00:00:26.000 --> 00:00:30.400
-Markor verifies the appended status line persists after saving and reopening the file.
+00:00:25.600 --> 00:00:29.600
+Markor verifies the appended Status line persists after saving and reopening the file.
 
 7
-00:00:30.400 --> 00:00:33.500
-Step 4 back in Pro Expense: assert Team Lunch remains persisted. All 26 of 26 steps pass with 0 LLM calls in 70.50 seconds.
+00:00:29.600 --> 00:00:32.000
+Stage 4/4 back in Pro Expense: assert Team Lunch remains persisted across apps.
 
 8
-00:00:33.500 --> 00:00:39.000
-FSQ writes an offline fsq.report/v1 HTML evidence report with run outcomes, step timeline, and inspectable artifacts.
+00:00:32.000 --> 00:00:39.000
+PASSED: 26/26 steps, 5 explicit assertions, 0 LLM calls, and an offline fsq.report/v1 HTML evidence report.
 
 9
-00:00:39.000 --> 00:00:41.667
+00:00:39.000 --> 00:00:42.000
 Install FSQ with uv tool install fsq-agent. Source and docs at github.com/microsoft/FSQ.

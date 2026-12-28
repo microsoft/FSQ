@@ -554,6 +554,9 @@ h3 {
 .workflow-story img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 0.5rem; }
 .workflow-story figcaption { margin-top: 0.75rem; color: var(--muted); font-size: 0.85rem; }
 .workflow-story figcaption a { display: inline-flex; min-height: 44px; align-items: center; gap: 0.4rem; }
+.workflow-contract { border: 1px solid var(--line); border-radius: 0.5rem; overflow: hidden; background: #142219; color: #ebf4ee; }
+.workflow-contract__header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 0.65rem 1rem; border-bottom: 1px solid rgb(255 255 255 / 12%); font: 600 0.78rem/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; color: #9fd8b1; }
+.workflow-contract__code { margin: 0; padding: 1.1rem 1.25rem; overflow-x: auto; font: 0.85rem/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .setup-card details { color: var(--muted); font-size: 0.9rem; }
 .setup-card summary { min-height: 44px; cursor: pointer; color: var(--brand); font-weight: 700; }
 .setup-card details > p { margin: 0.6rem 0 1rem; }

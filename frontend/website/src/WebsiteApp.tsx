@@ -111,7 +111,17 @@ export function WebsiteApp() {
             {content.workflow.steps.map((step, index) => (
               <article className="workflow-story" key={step.title}>
                 <div className="workflow-story__copy"><span className="section-label" aria-hidden="true">0{index + 1}</span><h3>{step.title}</h3><p>{step.body}</p></div>
-                <figure><a href={step.image} {...externalLinkProps} aria-label={'View full-size image: ' + step.title}><img src={step.image} alt={step.alt} loading="lazy" width={step.width} height={step.height} /></a><figcaption>{step.caption} <a href={step.image} {...externalLinkProps}>View full size <Arrow /></a></figcaption></figure>
+                {'code' in step ? (
+                  <figure>
+                    <div className="workflow-contract">
+                      <div className="workflow-contract__header"><span>{step.codeLabel}</span><span>strict · 0 LLM</span></div>
+                      <pre className="workflow-contract__code" tabIndex={0} aria-label={step.codeLabel}><code>{step.code}</code></pre>
+                    </div>
+                    <figcaption>{step.caption} <a href={step.codeUrl} {...externalLinkProps}>Open full Case on GitHub <Arrow /></a></figcaption>
+                  </figure>
+                ) : (
+                  <figure><a href={step.image} {...externalLinkProps} aria-label={'View full-size image: ' + step.title}><img src={step.image} alt={step.alt} loading="lazy" width={step.width} height={step.height} /></a><figcaption>{step.caption} <a href={step.image} {...externalLinkProps}>View full size <Arrow /></a></figcaption></figure>
+                )}
               </article>
             ))}
           </div>

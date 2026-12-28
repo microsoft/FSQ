@@ -31,6 +31,21 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
+<!-- Replace the poster link below with a standalone GitHub user-attachments MP4 URL for inline playback -->
+[![Watch FSQ v0.5.5 Android strict replay demo (0:42, 26/26 steps, 0 LLM calls)](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
+
+> **What you see in 0:42 (real v0.5.5 Android run):**
+> - **2 real apps, bidirectional flow:** Markor (`trip-receipt.md`) → Pro Expense (`Team Lunch`, `$28.50`) → Markor (append & verify Status) → Pro Expense (assert persistence).
+> - **Zero-LLM strict replay:** `fsq case test` replays **26/26** deterministic steps with **5** explicit assertions and **0 LLM calls**.
+> - **Offline HTML evidence:** finishes with a standalone `fsq.report/v1` HTML report ([Watch HD MP4 on Website](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [English captions (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [Provenance](docs/media/v0.5.5-android-demo-provenance.md)).
+
+## Why FSQ
+
+- **Explore and record once (`fsq case create`):** Describe a test goal in natural language, let AI operate the real app, verify the outcome, and emit a reviewable `.fsq.yaml` Case.
+- **Reviewable Case contract (`fsq case format --check`):** Deterministic actions, locators, and assertions live in plain YAML under version control rather than opaque prompt runs.
+- **Zero-LLM strict replay in CI (`fsq case test`):** Replay unchanged Cases step-by-step with zero model calls (unless a Case explicitly authors `assertWithAI`).
+- **Offline inspectable evidence (`fsq.report/v1`):** Every Run persists screenshots, UI state, events, and standalone HTML/JSON/JUnit/bundle reports that separate execution, verification, and evidence completeness.
+
 ## Showcase
 
 Both Cases below are checked into this repository and were replayed on real targets with `fsq case test` in strict mode (**zero LLM calls**).
@@ -39,7 +54,33 @@ Both Cases below are checked into this repository and were replayed on real targ
 
 **Goal:** Launch Microsoft Edge in a clean Windows Sandbox, navigate to `edge://settings/appearance`, enable both the Home and History toolbar switches, assert both are checked via UI Automation, restart Edge completely, and assert both switches persist after relaunch.
 
-Key steps from [`examples/windows/settings-toolbar-persistence.fsq.yaml`](examples/windows/settings-toolbar-persistence.fsq.yaml):
+```bash
+fsq case test examples/windows/settings-toolbar-persistence.fsq.yaml --sandbox wsb
+```
+
+**Observed run (v0.5.5):** **16/16** deterministic UIA steps passed · **0 LLM calls** · **37.6s** case execution / **88.2s** total (including Windows Sandbox lifecycle).
+
+<table>
+  <tr>
+    <td width="50%">
+
+![Microsoft Edge running in Windows Sandbox with Home and History toolbar switches persisted after relaunch](docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png)
+
+    </td>
+    <td width="50%">
+
+![FSQ v0.5.5 Strict evidence report overview for settings-toolbar-persistence](docs/media/v0.5.5-run-report-overview.png)
+
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Real app state in Windows Sandbox (Home &amp; History persisted)</sub></td>
+    <td align="center"><sub>Offline HTML Run Report (<code>fsq.report/v1</code> · 16/16 passed · 0 LLM)</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>Inspect key steps from <code>examples/windows/settings-toolbar-persistence.fsq.yaml</code></summary>
 
 ```yaml
 schemaVersion: fsq.ai-test/v1
@@ -63,21 +104,41 @@ appId: edge
 - assertState: { target: History switch after restart, locator: { title: History, control_type: Button, parent_title: History, parent_control_type: Group }, checked: true }
 ```
 
-```bash
-fsq case test examples/windows/settings-toolbar-persistence.fsq.yaml --sandbox wsb
-```
+Full file: [`examples/windows/settings-toolbar-persistence.fsq.yaml`](examples/windows/settings-toolbar-persistence.fsq.yaml)
 
-**Observed run (v0.5.5):** **16/16** deterministic UIA steps passed · **0 LLM calls** · **37.6s** case execution / **88.2s** total (including Windows Sandbox lifecycle).
-
-![Microsoft Edge running in Windows Sandbox with Home and History toolbar switches persisted after relaunch](docs/media/v0.5.5-edge-toolbar-persisted-in-wsb.png)
-
-![FSQ v0.5.5 Strict evidence report overview for settings-toolbar-persistence](docs/media/v0.5.5-run-report-overview.png)
+</details>
 
 ### Showcase 2: Android Bidirectional Cross-App — Markor ↔ Pro Expense
 
 **Goal:** Open `trip-receipt.md` in Markor (`net.gsantner.markor`) and verify its fields (`Team Lunch`, `28.50`, `Food`, `Q4 Sprint Sync`); switch to Pro Expense (`com.arduia.expense`) to add and verify the expense; switch back to Markor to append and verify `- Status: Logged in Pro Expense`; return to Pro Expense and assert `"Team Lunch"` remains persisted.
 
-Key steps from [`examples/android/cross-app-receipt-to-expense.fsq.yaml`](examples/android/cross-app-receipt-to-expense.fsq.yaml):
+```bash
+fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
+```
+
+**Observed run (v0.5.5):** **26/26** steps passed (**5** explicit assertions) · **0 LLM calls** · **70.50s** on `AndroidWorldAvd` ([Watch 0:42 HD MP4 demo](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [English captions (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [Provenance](docs/media/v0.5.5-android-demo-provenance.md) · [Markor persisted status note screenshot](docs/media/v0.5.5-android-markor-status-persisted.png)).
+
+<table>
+  <tr>
+    <td width="50%">
+
+![Pro Expense on Android showing the persisted Team Lunch 28.5 USD entry](docs/media/v0.5.5-android-pro-expense-persisted.png)
+
+    </td>
+    <td width="50%">
+
+![FSQ v0.5.5 Strict evidence report overview for cross-app-receipt-to-expense](docs/media/v0.5.5-android-run-report-overview.png)
+
+    </td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Real app state in Pro Expense (<code>Team Lunch</code> · 28.5 USD persisted)</sub></td>
+    <td align="center"><sub>Offline HTML Run Report (<code>fsq.report/v1</code> · 26/26 passed · 0 LLM)</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>Inspect key steps from <code>examples/android/cross-app-receipt-to-expense.fsq.yaml</code></summary>
 
 ```yaml
 schemaVersion: fsq.ai-test/v1
@@ -101,24 +162,9 @@ appId: net.gsantner.markor
 - assertVisible: { locator: { resourceId: com.arduia.expense:id/tv_name, text: Team Lunch }, optional: false }
 ```
 
-```bash
-fsq case test examples/android/cross-app-receipt-to-expense.fsq.yaml
-```
+Full file: [`examples/android/cross-app-receipt-to-expense.fsq.yaml`](examples/android/cross-app-receipt-to-expense.fsq.yaml)
 
-**Observed run (v0.5.5):** **26/26** steps passed (**5** explicit assertions) · **0 LLM calls** · **70.50s** on `AndroidWorldAvd` ([Watch 0:42 HD MP4 demo](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4) · [English captions (.srt)](docs/media/v0.5.5-android-strict-replay-demo.en.srt) · [Provenance](docs/media/v0.5.5-android-demo-provenance.md) · [Markor persisted status note screenshot](docs/media/v0.5.5-android-markor-status-persisted.png)).
-
-[![Watch FSQ v0.5.5 Android strict replay demo (0:42, 26/26 steps, 0 LLM calls)](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
-
-![Pro Expense on Android showing the persisted Team Lunch 28.5 USD entry](docs/media/v0.5.5-android-pro-expense-persisted.png)
-
-![FSQ v0.5.5 Strict evidence report overview for cross-app-receipt-to-expense](docs/media/v0.5.5-android-run-report-overview.png)
-
-## Why FSQ
-
-- **Explore and record once (`fsq case create`):** Describe a test goal in natural language, let AI operate the real app, verify the outcome, and emit a reviewable `.fsq.yaml` Case.
-- **Reviewable Case contract (`fsq case format --check`):** Deterministic actions, locators, and assertions live in plain YAML under version control rather than opaque prompt runs.
-- **Zero-LLM strict replay in CI (`fsq case test`):** Replay unchanged Cases step-by-step with zero model calls (unless a Case explicitly authors `assertWithAI`).
-- **Offline inspectable evidence (`fsq.report/v1`):** Every Run persists screenshots, UI state, events, and standalone HTML/JSON/JUnit/bundle reports that separate execution, verification, and evidence completeness.
+</details>
 
 ## Quick start
 

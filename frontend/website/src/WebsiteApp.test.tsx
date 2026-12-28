@@ -121,5 +121,9 @@ describe('WebsiteApp', () => {
     for (const img of container.querySelectorAll('img')) expect(img).toHaveAttribute('alt');
     expect(screen.getByRole('img', { name: /Microsoft Edge running in Windows Sandbox/ })).toHaveAttribute('src', expect.stringContaining('v0.5.5-edge-toolbar-persisted-in-wsb'));
     expect(screen.getByRole('img', { name: /FSQ v0\.5\.5 Strict evidence report/ })).toHaveAttribute('src', expect.stringContaining('v0.5.5-run-report-overview'));
+    expect(container.innerHTML).not.toContain('quick-test-task');
+    expect(screen.getByLabelText('examples/windows/settings-toolbar-persistence.fsq.yaml')).toHaveTextContent('settings-toolbar-persistence');
+    expect(screen.getByText(/Web, Android, iOS, Windows, macOS/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Commands to install FSQ and open the local UI')).toHaveTextContent('uv tool install fsq-agent');
   });
 });
