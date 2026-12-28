@@ -20,6 +20,8 @@ from fsq_agent.adapters.cli import main
 from fsq_agent.adapters.cli._windows_sandbox import (
     SandboxCommandSpec,
     SandboxExecutionOutcome,
+    SandboxRecoveredCandidate,
+    _build_guest_cli_args,
     _rebase_guest_paths,
     _render_guest_project_config,
     execute_in_windows_sandbox,
@@ -2581,3 +2583,351 @@ def test_render_guest_project_config_round_trips_case_lifecycle_and_launch_args(
         ("runShell", "echo cleanup"),
     ]
     assert [h.timeout_seconds for h in guest_cfg.windows.case_lifecycle.on_case_complete] == [30.5, None]
+
+
+def _make_recovered_wsb_candidate(store_root: Path, *, name: str) -> SandboxRecoveredCandidate:
+    from fsq_agent.execution import RunLifecycleService, RunSource, allocate_run
+    from fsq_agent.models import EvidenceBundle, RunnerStepResult, VerificationResult
+
+    metadata = allocate_run(
+        workspace=store_root,
+        workspace_name="quick-test",
+        platform="windows",
+        source_id="wsb-verify-fixture",
+        mode="explore",
+        source=RunSource(kind="goal", goal_summary=name),
+    )
+    run_dir = store_root / ".fsq" / "runs" / "windows" / metadata.run_id
+    result = RunLifecycleService.freeze(
+        run_dir,
+        metadata,
+        bundle=EvidenceBundle(
+            bundle_id="evidence",
+            run_id=metadata.run_id,
+            completeness="complete",
+            steps=[RunnerStepResult(step_id="wait", step_execution_id="wait", source_step_id="source-wait", invocation_path=("root", "0"), status="passed")],
+        ),
+        verification=VerificationResult(status="success", summary="Recorded cleanly."),
+        status="success",
+    )
+    candidate_path = run_dir / "recorded.fsq.yaml"
+    candidate_bytes = f"schemaVersion: fsq.ai-test/v1\nname: {name}\nplatform: windows\nappId: edge\n---\n- waitMs:\n    duration_ms: 10\n".encode()
+    candidate_path.write_bytes(candidate_bytes)
+    (run_dir / "recording.json").write_text(
+        json.dumps(
+            {
+                "status": "recorded",
+                "validation_status": "passed",
+                "draft": False,
+                "source_run_id": metadata.run_id,
+                "source_status": "success",
+                "command_mapping": [{"command_index": 0, "step_execution_id": "wait", "source_step_id": "source-wait", "invocation_path": ["root", "0"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    RunLifecycleService.finalize(run_dir, metadata, execution_result=result)
+    return SandboxRecoveredCandidate(
+        path=candidate_path,
+        publication_bytes=candidate_bytes,
+        sha256=sha256(candidate_bytes).hexdigest(),
+    )
+
+
+def test_wsb_case_create_verify_on_save_runs_cold_strict_replay_and_preserves_json_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    (project_root / "fsq.yaml").write_text(
+        "windows:\n  app: edge\n  sandbox: wsb\n  isolation: clean\n",
+        encoding="utf-8",
+    )
+    candidate = _make_recovered_wsb_candidate(tmp_path, name="Pilot 1")
+    candidate_path = candidate.path
+
+    seen_specs: list[SandboxCommandSpec] = []
+    seen_events: list[dict[str, object]] = []
+
+    def fake_execute(spec: SandboxCommandSpec, *, event_callback=None, timeout_seconds: float = 1800.0) -> SandboxExecutionOutcome:
+        seen_specs.append(spec)
+        if spec.kind == "case_create":
+            _, guest_args = _build_guest_cli_args(spec)
+            assert "--save=false" in guest_args
+            assert "--verify-on-save" not in guest_args
+            if event_callback is not None:
+                event_callback({"phase": "running", "message": "Recording in WSB"})
+            return SandboxExecutionOutcome(
+                exit_code=0,
+                terminal_record={
+                    "type": "result",
+                    "status": "success",
+                    "result": {
+                        "status": "success",
+                        "run_id": "run-create-1",
+                        "summary": "Recorded cleanly.",
+                        "candidate_case_path": str(candidate_path),
+                        "recording_draft": False,
+                        "verify_on_save": None,
+                        "warnings": [],
+                    },
+                },
+                stderr_text="",
+                recovered_candidate=candidate,
+            )
+        assert spec.kind == "case_test"
+        assert spec.case_path is not None
+        assert spec.case_path.is_file()
+        if event_callback is not None:
+            seen_events.append({"phase": "replaying", "case_path": str(spec.case_path)})
+            event_callback({"phase": "running", "message": "Replaying in WSB"})
+        return SandboxExecutionOutcome(
+            exit_code=0,
+            terminal_record={
+                "type": "result",
+                "status": "success",
+                "result": {
+                    "suite_id": "suite-verify-1",
+                    "status": "success",
+                    "total": 1,
+                    "passed": 1,
+                    "cases": [
+                        {
+                            "run_id": "run-verify-1",
+                            "platform": "windows",
+                            "case_id": "pilot-1",
+                            "case_path": str(spec.case_path),
+                            "status": "success",
+                            "summary": "Cold strict replay passed.",
+                            "duration_ms": 321,
+                            "report_path": str(tmp_path / "verify-report.html"),
+                            "warnings": ["case.warning_one"],
+                        }
+                    ],
+                    "warnings": ["suite.warning_two"],
+                },
+            },
+            stderr_text="",
+        )
+
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.resolve_run_store_root", lambda _root=None: tmp_path)
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", fake_execute)
+    monkeypatch.chdir(project_root)
+
+    res = CliRunner().invoke(
+        main,
+        [
+            "--output",
+            "json",
+            "--non-interactive",
+            "case",
+            "create",
+            "--platform",
+            "windows",
+            "--goal",
+            "Verify Edge welcome page",
+            "--save",
+            "smoke/pilot-1",
+            "--verify-on-save",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    # --output json must remain strictly pure JSON (single JSON document).
+    record = json.loads(res.output)
+    assert record["type"] == "result"
+    assert record["operation"] == "case.create"
+    assert record["status"] == "success"
+
+    assert [s.kind for s in seen_specs] == ["case_create", "case_test"]
+    assert seen_specs[0].verify_on_save is True
+    saved_path = Path(record["result"]["saved_case_path"])
+    assert saved_path.is_file()
+    assert seen_specs[1].case_path == saved_path
+    assert seen_specs[1].case_paths == (saved_path,)
+    assert seen_specs[1].project_root == project_root
+    assert seen_specs[1].app == "edge"
+    assert seen_specs[1].cli_wsb is True
+
+    verify_obj = record["result"]["verify_on_save"]
+    assert verify_obj is not None
+    assert verify_obj["status"] == "success"
+    assert verify_obj["run_id"] == "run-verify-1"
+    assert verify_obj["case_path"] == str(saved_path)
+    assert verify_obj["duration_ms"] == 321
+    assert verify_obj["report_path"] == str(tmp_path / "verify-report.html")
+    assert verify_obj["warnings"] == ["case.warning_one", "suite.warning_two"]
+    assert len(seen_events) == 1
+
+
+def test_wsb_case_create_verify_on_save_failure_sets_nonzero_exit_and_pure_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    (project_root / "fsq.yaml").write_text("windows:\n  app: edge\n  sandbox: wsb\n", encoding="utf-8")
+    candidate = _make_recovered_wsb_candidate(tmp_path, name="Pilot Fail")
+    candidate_path = candidate.path
+
+    def fake_execute(spec: SandboxCommandSpec, *, event_callback=None, timeout_seconds: float = 1800.0) -> SandboxExecutionOutcome:
+        if spec.kind == "case_create":
+            return SandboxExecutionOutcome(
+                exit_code=0,
+                terminal_record={
+                    "type": "result",
+                    "status": "success",
+                    "result": {
+                        "status": "success",
+                        "run_id": "run-create-2",
+                        "summary": "Recorded cleanly.",
+                        "candidate_case_path": str(candidate_path),
+                        "recording_draft": False,
+                        "verify_on_save": None,
+                        "warnings": [],
+                    },
+                },
+                stderr_text="",
+                recovered_candidate=candidate,
+            )
+        return SandboxExecutionOutcome(
+            exit_code=1,
+            terminal_record={
+                "type": "result",
+                "status": "failed",
+                "result": {
+                    "suite_id": "suite-verify-fail",
+                    "status": "failed",
+                    "total": 1,
+                    "passed": 0,
+                    "cases": [
+                        {
+                            "run_id": "run-verify-fail",
+                            "platform": "windows",
+                            "case_id": "pilot-fail",
+                            "case_path": str(spec.case_path),
+                            "status": "failed",
+                            "summary": "Assertion failed on cold replay.",
+                            "duration_ms": 111,
+                            "warnings": [],
+                        }
+                    ],
+                    "warnings": [],
+                },
+            },
+            stderr_text="",
+        )
+
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.resolve_run_store_root", lambda _root=None: tmp_path)
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", fake_execute)
+    monkeypatch.chdir(project_root)
+
+    res = CliRunner().invoke(
+        main,
+        [
+            "--output",
+            "json",
+            "--non-interactive",
+            "case",
+            "create",
+            "--platform",
+            "windows",
+            "--goal",
+            "Verify failing replay",
+            "--save",
+            "smoke/pilot-fail",
+            "--verify-on-save",
+        ],
+    )
+    assert res.exit_code == 1, res.output
+    record = json.loads(res.output)
+    assert record["type"] == "result"
+    assert record["status"] == "failed"
+    assert record["result"]["status"] == "success"
+    assert record["result"]["verify_on_save"]["status"] == "failed"
+    assert record["result"]["verify_on_save"]["run_id"] == "run-verify-fail"
+
+
+def test_wsb_case_create_verify_on_save_default_false_and_save_false_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "proj"
+    project_root.mkdir()
+    (project_root / "fsq.yaml").write_text("windows:\n  app: edge\n  sandbox: wsb\n", encoding="utf-8")
+    candidate = _make_recovered_wsb_candidate(tmp_path, name="Pilot Default")
+    candidate_path = candidate.path
+
+    seen_specs: list[SandboxCommandSpec] = []
+
+    def fake_execute(spec: SandboxCommandSpec, *, event_callback=None, timeout_seconds: float = 1800.0) -> SandboxExecutionOutcome:
+        seen_specs.append(spec)
+        return SandboxExecutionOutcome(
+            exit_code=0,
+            terminal_record={
+                "type": "result",
+                "status": "success",
+                "result": {
+                    "status": "success",
+                    "run_id": "run-create-default",
+                    "summary": "Recorded cleanly.",
+                    "candidate_case_path": str(candidate_path),
+                    "recording_draft": False,
+                    "verify_on_save": None,
+                    "warnings": [],
+                },
+            },
+            stderr_text="",
+            recovered_candidate=candidate,
+        )
+
+    monkeypatch.setattr("fsq_agent.application._quick_test_execution.resolve_run_store_root", lambda _root=None: tmp_path)
+    monkeypatch.setattr("fsq_agent.adapters.cli._main.execute_in_windows_sandbox", fake_execute)
+    monkeypatch.chdir(project_root)
+
+    # 1. Default (verify_on_save=False): only one WSB invocation, verify_on_save remains None.
+    res_default = CliRunner().invoke(
+        main,
+        [
+            "--output",
+            "json",
+            "--non-interactive",
+            "case",
+            "create",
+            "--platform",
+            "windows",
+            "--goal",
+            "Default no verify",
+            "--save",
+            "smoke/pilot-default",
+        ],
+    )
+    assert res_default.exit_code == 0, res_default.output
+    record_default = json.loads(res_default.output)
+    assert [s.kind for s in seen_specs] == ["case_create"]
+    assert seen_specs[0].verify_on_save is False
+    assert record_default["result"]["verify_on_save"] is None
+
+    # 2. --verify-on-save with --save=false: skipped without triggering a second WSB invocation.
+    seen_specs.clear()
+    res_skipped = CliRunner().invoke(
+        main,
+        [
+            "--output",
+            "json",
+            "--non-interactive",
+            "case",
+            "create",
+            "--platform",
+            "windows",
+            "--goal",
+            "Verify skipped when not saved",
+            "--save=false",
+            "--verify-on-save",
+        ],
+    )
+    assert res_skipped.exit_code == 0, res_skipped.output
+    record_skipped = json.loads(res_skipped.output)
+    assert [s.kind for s in seen_specs] == ["case_create"]
+    assert seen_specs[0].verify_on_save is True
+    assert record_skipped["result"]["verify_on_save"]["status"] == "skipped"
