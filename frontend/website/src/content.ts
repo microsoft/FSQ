@@ -35,7 +35,7 @@ export const websiteContent = {
   hero: {
     eyebrow: 'Open source · Alpha · Human in control',
     title: 'Describe a goal. Test the real app.',
-    description: 'Record once with AI. Replay strictly with zero LLM in CI',
+    description: 'Record once with AI. Replay strictly with zero LLM in CI.',
     setupAction: 'Try FSQ locally', mediaAction: 'Watch the demo',
   },
   workflow: {
@@ -150,7 +150,7 @@ export const websiteContent = {
   mediaActions: { play: 'Play FSQ v0.5.5 Android strict replay demonstration', video: 'Open MP4 video', captions: 'English captions (.srt)' },
   mediaChrome: { title: 'FSQ v0.5.5 / Android Strict Replay', context: '26/26 steps · 0 LLM calls' },
   footer: {
-    credit: 'FSQ · Built by FSQ Lab and the community.', navigationLabel: 'Project links',
+    credit: 'FSQ · Open-source MIT · microsoft/FSQ', navigationLabel: 'Project links',
     gettingStarted: 'Getting started', security: 'Security', contributing: 'Contribute', license: 'MIT License',
   },
   links: {
