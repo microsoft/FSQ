@@ -9,7 +9,7 @@ The current promotional demonstration is **FSQ v0.5.5 Android Strict Replay** (`
 - [Source identities and run provenance](v0.5.5-android-demo-provenance.md)
 - [Observed acceptance and pending verification](media-acceptance.md)
 
-The READMEs link the published MP4 via `v0.5.5-android-demo-poster.png` with caption and provenance links; the Website and [standalone demo](../demo.html) activate native playback only on a click and retain explicit MP4, caption, and provenance links. The Website serves the compact MP4, poster, screenshots, and WebVTT captions directly from the GitHub Pages origin.
+The READMEs embed the GitHub `user-attachments` inline MP4 player (`https://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc`) with Website MP4, caption, and provenance links; the Website and [standalone demo](../demo.html) activate native playback only on a click and retain explicit MP4, caption, and provenance links. The Website serves the compact MP4, poster, screenshots, and WebVTT captions directly from the GitHub Pages origin.
 
 The share image `../assets/social-preview.png` uses the same white/green identity and the headline “Describe a goal. Test the real app.”. Its byte-identical Website publication copy is `frontend/website/public/social-preview.png`; the stable social metadata URL is `https://microsoft.github.io/FSQ/social-preview.png`.
 

@@ -31,8 +31,7 @@
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
-<!-- 后续上传 GitHub user-attachments 原位播放 MP4 直链后，可直接替换下方单行封面链接 -->
-[![观看 FSQ v0.5.5 Android 跨应用零 LLM 严格回放高清演示（0:42，26/26 步骤通过）](docs/media/v0.5.5-android-demo-poster.png)](https://microsoft.github.io/FSQ/media/v0.5.5-android-strict-replay-demo.mp4)
+https://github.com/user-attachments/assets/e0fa7832-34dc-4517-9e76-d8e83da366dc
 
 > **42 秒演示导读（真实 v0.5.5 Android 运行）：**
 > - **跨 2 个真实 App 双向闭环：** Markor（读取 `trip-receipt.md`）→ Pro Expense（录入 `Team Lunch` `$28.50`）→ Markor（写回并校验 Status）→ Pro Expense（断言持久化）。
