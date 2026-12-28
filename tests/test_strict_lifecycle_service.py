@@ -115,6 +115,7 @@ def test_shared_lifecycle_runs_config_case_child_main_and_after_in_one_manifest(
         recorder=recorder,
         resolve_steps=lambda steps, _case: steps,
         cancellation_check=lambda: cancellation_checks.append("check"),
+        allow_shell_hooks=True,
     )
 
     manifest = json.loads(artifact.evidence_manifest_path.read_text(encoding="utf-8"))
@@ -142,7 +143,7 @@ def test_shared_lifecycle_uses_powershell_on_windows(monkeypatch) -> None:
     monkeypatch.setattr("fsq_agent.execution.lifecycle.subprocess.run", fake_run)
 
     command = "Remove-Item -LiteralPath 'C:\\temp\\test1' -Recurse -Force -Confirm:$false"
-    result = _run_shell_command(command)
+    result = _run_shell_command(command, allow_shell_hooks=True)
 
     assert result.returncode == 0
     assert calls[0][0] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
@@ -156,7 +157,7 @@ def test_shared_lifecycle_before_failure_skips_main_but_runs_after(tmp_path: Pat
     )
     monkeypatch.setattr(
         "fsq_agent.execution.lifecycle._run_shell_command",
-        lambda command: subprocess.CompletedProcess(command, 3 if command == "fail-before" else 0, stdout="", stderr=""),
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 3 if command == "fail-before" else 0, stdout="", stderr=""),
     )
     settings = Settings(cases={"dir": tmp_path})
     case = FsqCaseLoader().load_case(case_path)
@@ -175,6 +176,7 @@ def test_shared_lifecycle_before_failure_skips_main_but_runs_after(tmp_path: Pat
         registry_snapshot=registry.snapshot(),
         recorder=EvidenceRecorder(run_id="failure", output_dir=run_dir),
         resolve_steps=lambda steps, _case: steps,
+        allow_shell_hooks=True,
     )
 
     manifest = json.loads(artifact.evidence_manifest_path.read_text(encoding="utf-8"))
@@ -193,7 +195,7 @@ def test_shared_lifecycle_propagates_cancellation_before_actions(tmp_path: Path,
     shell_calls: list[str] = []
     monkeypatch.setattr(
         "fsq_agent.execution.lifecycle._run_shell_command",
-        shell_calls.append,
+        lambda command, **_kwargs: shell_calls.append(command),
     )
     settings = Settings(cases={"dir": tmp_path})
     case = FsqCaseLoader().load_case(case_path)
@@ -211,6 +213,7 @@ def test_shared_lifecycle_propagates_cancellation_before_actions(tmp_path: Path,
             registry_snapshot=registry.snapshot(),
             resolve_steps=lambda steps, _case: steps,
             cancellation_check=lambda: (_ for _ in ()).throw(asyncio.CancelledError("cancelled")),
+            allow_shell_hooks=True,
         )
 
     assert shell_calls == []
@@ -237,7 +240,7 @@ def test_shared_lifecycle_preserves_repeated_shell_order_and_continues_after_fai
     )
     calls: list[str] = []
 
-    def run_shell(command: str):
+    def run_shell(command: str, **_kwargs):
         calls.append(command)
         return subprocess.CompletedProcess(command, 2, stdout="", stderr="")
 
@@ -257,6 +260,7 @@ def test_shared_lifecycle_preserves_repeated_shell_order_and_continues_after_fai
         registry=registry,
         registry_snapshot=registry.snapshot(),
         resolve_steps=lambda steps, _case: steps,
+        allow_shell_hooks=True,
     )
 
     manifest = json.loads((run_dir / "evidence-manifest.json").read_text(encoding="utf-8"))
@@ -274,7 +278,7 @@ def test_shared_lifecycle_uses_system_shell_off_windows(monkeypatch) -> None:
     monkeypatch.setattr("fsq_agent.execution.lifecycle.sys.platform", "linux")
     monkeypatch.setattr("fsq_agent.execution.lifecycle.subprocess.run", fake_run)
 
-    _run_shell_command("echo ready")
+    _run_shell_command("echo ready", allow_shell_hooks=True)
 
     assert calls == [("echo ready", {"shell": True, "capture_output": True, "text": True, "check": False})]
 
@@ -287,7 +291,7 @@ def test_shared_lifecycle_records_shell_startup_failure(tmp_path: Path, monkeypa
     )
     monkeypatch.setattr(
         "fsq_agent.execution.lifecycle._run_shell_command",
-        lambda command: (_ for _ in ()).throw(OSError("cannot start shell")),
+        lambda command, **_kwargs: (_ for _ in ()).throw(OSError("cannot start shell")),
     )
     settings = Settings(cases={"dir": tmp_path})
     case = FsqCaseLoader().load_case(case_path)
@@ -304,6 +308,7 @@ def test_shared_lifecycle_records_shell_startup_failure(tmp_path: Path, monkeypa
         registry=registry,
         registry_snapshot=registry.snapshot(),
         resolve_steps=lambda steps, _case: steps,
+        allow_shell_hooks=True,
     )
 
     manifest = json.loads((run_dir / "evidence-manifest.json").read_text(encoding="utf-8"))
@@ -475,7 +480,7 @@ def test_failed_start_accounts_for_later_nested_and_main_leaves(tmp_path: Path, 
     child.write_text("schemaVersion: fsq.ai-test/v1\nname: Child\nplatform: android\n---\n- tapOn:\n    target: Child\n")
     root = tmp_path / "root.fsq.yaml"
     root.write_text("schemaVersion: fsq.ai-test/v1\nname: Root\nplatform: android\nonCaseStart:\n- runShell: fail\n- runCase: child.fsq.yaml\n---\n- launchApp: {}\n")
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command: subprocess.CompletedProcess(command, 2))
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command, **_kwargs: subprocess.CompletedProcess(command, 2))
     case = FsqCaseLoader().load_case(root)
     registry = build_capability_registry(platform="android")
     harness = LifecycleHarness()
@@ -490,6 +495,7 @@ def test_failed_start_accounts_for_later_nested_and_main_leaves(tmp_path: Path, 
         registry=registry,
         registry_snapshot=registry.snapshot(),
         resolve_steps=lambda steps, _: steps,
+        allow_shell_hooks=True,
     )
     bundle = EvidenceRecorder.recover_bundle(run)
     assert harness.actions == []
@@ -506,7 +512,7 @@ def test_cancellation_keeps_partial_leaf_and_runs_completion_hook(tmp_path: Path
     case_path = tmp_path / "cancelled.fsq.yaml"
     case_path.write_text("schemaVersion: fsq.ai-test/v1\nname: Cancelled\nplatform: android\nonCaseComplete:\n- runShell: cleanup\n---\n- tapOn:\n    target: Child\n- launchApp: {}\n")
     cleanup = []
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command: (cleanup.append(command), subprocess.CompletedProcess(command, 0))[1])
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command, **_kwargs: (cleanup.append(command), subprocess.CompletedProcess(command, 0))[1])
     primary = asyncio.CancelledError("primary cancellation")
     if checkpoint_fails:
         original_record = EvidenceRecorder.record_step_result
@@ -535,6 +541,7 @@ def test_cancellation_keeps_partial_leaf_and_runs_completion_hook(tmp_path: Path
             registry=registry,
             registry_snapshot=registry.snapshot(),
             resolve_steps=lambda steps, _: steps,
+            allow_shell_hooks=True,
         )
     assert raised.value is primary
     bundle = EvidenceRecorder.recover_bundle(run)
@@ -550,7 +557,7 @@ def test_cancellation_keeps_partial_leaf_and_runs_completion_hook(tmp_path: Path
 def test_start_failure_preserves_trailing_body_teardown(tmp_path, monkeypatch):
     case_path = tmp_path / "teardown.fsq.yaml"
     case_path.write_text("schemaVersion: fsq.ai-test/v1\nname: Teardown\nplatform: android\nonCaseStart:\n- runShell: fail\n---\n- launchApp: {}\n- killApp: {}\n")
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command: subprocess.CompletedProcess(command, 1))
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command, **_kwargs: subprocess.CompletedProcess(command, 1))
     case = FsqCaseLoader().load_case(case_path)
     registry = build_capability_registry(platform="android")
     harness = LifecycleHarness()
@@ -565,6 +572,7 @@ def test_start_failure_preserves_trailing_body_teardown(tmp_path, monkeypatch):
         registry=registry,
         registry_snapshot=registry.snapshot(),
         resolve_steps=lambda steps, _: steps,
+        allow_shell_hooks=True,
     )
     assert harness.actions == ["kill_app"]
     bundle = EvidenceRecorder.recover_bundle(run)
@@ -609,7 +617,7 @@ def test_planned_and_skipped_structural_hooks_are_retained_without_leaf_double_c
     child.write_text("schemaVersion: fsq.ai-test/v1\nname: Child\nplatform: android\n---\n- tapOn:\n    target: Child\n")
     root = tmp_path / "root.fsq.yaml"
     root.write_text("schemaVersion: fsq.ai-test/v1\nname: Root\nplatform: android\nonCaseStart:\n- runShell: fail\n- runCase: child.fsq.yaml\n---\n- launchApp: {}\n")
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command: subprocess.CompletedProcess(command, 2))
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda command, **_kwargs: subprocess.CompletedProcess(command, 2))
     registry = build_capability_registry(platform="android")
     run = tmp_path / "run"
     run_strict_lifecycle_case(
@@ -622,6 +630,7 @@ def test_planned_and_skipped_structural_hooks_are_retained_without_leaf_double_c
         registry=registry,
         registry_snapshot=registry.snapshot(),
         resolve_steps=lambda steps, _: steps,
+        allow_shell_hooks=True,
     )
     bundle = EvidenceRecorder.recover_bundle(run)
     planned = [step for step in bundle.planned_steps if step.action_name == "runCase"]

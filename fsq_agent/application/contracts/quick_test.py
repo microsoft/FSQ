@@ -69,6 +69,7 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     secret_env: list[str] = Field(default_factory=list, max_length=64)
     project_directory: Path | None = None
     save_case: str | bool | None = None
+    allow_shell_hooks: bool | None = None
 
     @field_validator("secret_env")
     @classmethod
@@ -201,6 +202,7 @@ class QuickTestReplayRequest(BaseModel):
     secret_env: list[str] = Field(default_factory=list, max_length=64)
     user_config_root: Path | None = None
     suggest: bool = False
+    allow_shell_hooks: bool | None = None
 
     @field_validator("secret_env")
     @classmethod
@@ -266,6 +268,7 @@ class QuickTestSuiteReplayRequest(BaseModel):
     markdown_summary_path: Path | None = None
     user_config_root: Path | None = None
     suggest: bool = False
+    allow_shell_hooks: bool | None = None
 
     @field_validator("secret_env")
     @classmethod

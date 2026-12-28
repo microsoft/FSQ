@@ -198,7 +198,17 @@ from fsq_agent.models._exceptions import (
     ToolExecutionError,
     VerificationError,
 )
-from fsq_agent.models._fsq import CaseLifecycleSettings, FsqCase, FsqCaseConfig, FsqCaseHook, FsqCaseHookAction, FsqPlatform
+from fsq_agent.models._fsq import (
+    DEFAULT_ON_CASE_COMPLETE_TIMEOUT_SECONDS,
+    DEFAULT_ON_CASE_START_TIMEOUT_SECONDS,
+    CaseLifecycleSettings,
+    FsqCase,
+    FsqCaseConfig,
+    FsqCaseHook,
+    FsqCaseHookAction,
+    FsqIsolationMode,
+    FsqPlatform,
+)
 from fsq_agent.models._knowledge import KnowledgeBundle
 from fsq_agent.models._page_knowledge import (
     GOAL_PRE_PLAN_SCHEMA_VERSION,
@@ -288,6 +298,8 @@ __all__ = [
     "AGENT_FINAL_OUTPUT_SCHEMA_VERSION",
     "ANDROID_ACTION_DEFINITIONS",
     "ANDROID_ACTION_DEFINITIONS_BY_NAME",
+    "DEFAULT_ON_CASE_COMPLETE_TIMEOUT_SECONDS",
+    "DEFAULT_ON_CASE_START_TIMEOUT_SECONDS",
     "GOAL_PRE_PLAN_SCHEMA_VERSION",
     "IOS_ACTION_DEFINITIONS",
     "IOS_ACTION_DEFINITIONS_BY_NAME",
@@ -379,6 +391,7 @@ __all__ = [
     "FsqCaseConfig",
     "FsqCaseHook",
     "FsqCaseHookAction",
+    "FsqIsolationMode",
     "FsqPlatform",
     "GoalKeyAction",
     "GoalPrePlan",

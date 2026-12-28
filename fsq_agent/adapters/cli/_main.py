@@ -420,6 +420,7 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
     metavar="[MODULE/SLUG|PATH]",
     help="Save passing recorded Case to fsq-tests/<platform>/<module>/<slug>.fsq.yaml (bare --save derives module/slug via AI).",
 )
+@click.option("--allow-shell-hooks", is_flag=True, default=False, help="Authorize runShell lifecycle hooks on host direct execution (enabled by default in WSB guest).")
 @click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
 def quick_test_run(
@@ -432,6 +433,7 @@ def quick_test_run(
     sandbox: str | None,
     secret_envs: tuple[str, ...],
     save_case: str | None,
+    allow_shell_hooks: bool,
     spec_source: str | None,
 ) -> None:
     """Execute one Explore goal and optionally save its passing recording."""
@@ -496,6 +498,7 @@ def quick_test_run(
         secret_env=resolved_secret_env,
         project_directory=cwd,
         save_case=resolved_save_case,
+        allow_shell_hooks=True if allow_shell_hooks else None,
     )
     project_root = project_cfg.root_dir if project_cfg is not None else cwd
 
@@ -669,6 +672,7 @@ def _apply_host_sandbox_save_promotion(
     metavar="NAME",
     help="Allowlisted runtime secret environment variable name (repeatable; pass only NAME, never KEY=VALUE).",
 )
+@click.option("--allow-shell-hooks", is_flag=True, default=False, help="Authorize runShell lifecycle hooks on host direct execution (enabled by default in WSB guest).")
 @click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
 def quick_test_replay(
@@ -685,6 +689,7 @@ def quick_test_replay(
     url: str | None,
     sandbox: str | None,
     secret_envs: tuple[str, ...],
+    allow_shell_hooks: bool,
     spec_source: str | None,
     suggest: bool = False,
 ) -> None:
@@ -777,6 +782,7 @@ def quick_test_replay(
         secret_env=resolved_secret_env,
         junit_xml_path=junit_xml_path,
         markdown_summary_path=markdown_summary_path,
+        allow_shell_hooks=True if allow_shell_hooks else None,
     )
 
     if normalized_sandbox == "wsb":

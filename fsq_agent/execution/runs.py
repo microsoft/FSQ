@@ -536,7 +536,19 @@ class RunLifecycleService:
         for step in leaves.values():
             counts[str(step["status"]) if step["status"] in counts else "incomplete"] += 1
         counted = RunStepCounts(total=len(leaves), attempt_count=attempts, **counts)
-        first = next((step for step in leaves.values() if step["status"] == "failed" or (step["status"] == "skipped" and (step.get("failure_category") or step.get("step_execution_id")))), None)
+
+        def _is_cleanup_step(step: dict[str, object]) -> bool:
+            info = step.get("metadata") or {}
+            if isinstance(info, dict):
+                parent = info.get("parent_hook_action")
+                if isinstance(parent, dict) and parent.get("lifecycle_phase") == "onCaseComplete":
+                    return True
+                if info.get("lifecycle_phase") == "onCaseComplete":
+                    return True
+            return False
+
+        failing_leaves = [step for step in leaves.values() if step["status"] == "failed" or (step["status"] == "skipped" and (step.get("failure_category") or step.get("step_execution_id")))]
+        first = next((step for step in failing_leaves if not _is_cleanup_step(step)), None) or (failing_leaves[0] if failing_leaves else None)
         verdict = verification.model_dump(mode="json") if hasattr(verification, "model_dump") else dict(verification or {"status": "not_requested"})
         unverified_assertion = False
         if verdict.get("status") in {"success", "failed", "inconclusive", "not_requested"}:

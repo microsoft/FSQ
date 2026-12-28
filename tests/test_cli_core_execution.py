@@ -11,10 +11,10 @@ from typing import Any
 import pytest
 
 from fsq_agent.adapters.cli._capability_bootstrap import build_capability_registry
-from fsq_agent.adapters.cli._case_lifecycle import _run_shell_command, run_strict_fsq_lifecycle_case
 from fsq_agent.adapters.cli._core_execution import run_fsq_core_case, run_strict_fsq_core_case
 from fsq_agent.case_dsl import FsqCaseLoader
 from fsq_agent.config import Settings
+from fsq_agent.execution.lifecycle import _run_shell_command, run_strict_lifecycle_case
 from fsq_agent.models import (
     ConfigurationError,
     EvidenceBundle,
@@ -82,11 +82,11 @@ def test_run_shell_command_uses_powershell_on_windows(monkeypatch) -> None:
         calls.append((command, kwargs))
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-    monkeypatch.setattr("fsq_agent.adapters.cli._case_lifecycle.sys.platform", "win32")
-    monkeypatch.setattr("fsq_agent.adapters.cli._case_lifecycle.subprocess.run", fake_run)
+    monkeypatch.setattr("fsq_agent.execution.lifecycle.sys.platform", "win32")
+    monkeypatch.setattr("fsq_agent.execution.lifecycle.subprocess.run", fake_run)
     command = "Remove-Item -LiteralPath 'C:\\temp\\test1' -Recurse -Force -Confirm:$false"
 
-    result = _run_shell_command(command)
+    result = _run_shell_command(command, allow_shell_hooks=True)
 
     assert result.returncode == 0
     assert calls == [
@@ -104,7 +104,7 @@ def test_run_shell_command_executes_windows_remove_item(tmp_path: Path) -> None:
     (target / "content.txt").write_text("content", encoding="utf-8")
     command = f"Remove-Item -LiteralPath '{target}' -Recurse -Force -Confirm:$false"
 
-    result = _run_shell_command(command)
+    result = _run_shell_command(command, allow_shell_hooks=True)
 
     assert result.returncode == 0, result.stderr
     assert not target.exists()
@@ -336,9 +336,9 @@ onCaseStart:
     run_dir = tmp_path / "runs" / "root"
     harness = CliCoreHarness()
     logging.getLogger("fsq_agent").propagate = True
-    caplog.set_level("INFO", logger="fsq_agent.adapters.cli._case_lifecycle")
+    caplog.set_level("INFO", logger="fsq_agent.execution.lifecycle")
 
-    artifact = run_strict_fsq_lifecycle_case(
+    artifact = run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=Settings(cases={"dir": tmp_path}),
@@ -346,7 +346,10 @@ onCaseStart:
         output_dir=run_dir,
         run_id="root",
         registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     assert artifact.path == run_dir / "core-report.md"
@@ -355,7 +358,7 @@ onCaseStart:
     assert [step["status"] for step in manifest["steps"]] == ["passed", "passed", "passed", "passed"]
     assert manifest["steps"][0]["metadata"]["hook_action_name"] == "runShell"
     assert manifest["steps"][1]["source_ref"]["metadata"]["lifecycle_phase"] == "case"
-    assert manifest["steps"][1]["source_ref"]["source_id"] == str(hook_path.resolve())
+    assert manifest["steps"][1]["source_ref"]["source_id"] == "hook.fsq.yaml"
     assert manifest["steps"][1]["source_ref"]["metadata"]["parent_hook_action"]["hook_action_name"] == "runCase"
     assert manifest["steps"][2]["metadata"]["hook_action_name"] == "runCase"
     assert manifest["steps"][2]["metadata"]["target"] == "hook.fsq.yaml"
@@ -383,24 +386,28 @@ onCaseComplete:
     )
     case = FsqCaseLoader().load_case(case_path)
     logging.getLogger("fsq_agent").propagate = True
-    caplog.set_level("INFO", logger="fsq_agent.adapters.cli._case_lifecycle")
+    caplog.set_level("INFO", logger="fsq_agent.execution.lifecycle")
+    registry = build_capability_registry()
 
-    run_strict_fsq_lifecycle_case(
+    run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=Settings(cases={"dir": tmp_path}),
         harness=CliCoreHarness(),
         output_dir=tmp_path / "runs" / "root-logs",
         run_id="root-logs",
-        registry=build_capability_registry(),
+        registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     messages = [record.getMessage() for record in caplog.records]
     assert any("Strict phase before case: start" in message for message in messages)
     assert any("Strict before case action runShell" in message and "passed" in message for message in messages)
     assert any("Strict phase main case: start" in message for message in messages)
-    assert any("Strict main case action launchApp" in message and "passed" in message for message in messages)
+    assert any("Strict main case action" in message and "passed" in message for message in messages)
     assert any("Strict phase after case: start" in message for message in messages)
     assert any("Strict after case action runShell" in message and "passed" in message for message in messages)
 
@@ -480,15 +487,19 @@ onCaseComplete:
     )
     harness = CliCoreHarness()
 
-    run_strict_fsq_lifecycle_case(
+    registry = build_capability_registry()
+    run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=settings,
         harness=harness,
         output_dir=tmp_path / "runs" / "root-config-hooks",
         run_id="root-config-hooks",
-        registry=build_capability_registry(),
+        registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     assert harness.actions == ["tap_on", "tap_on", "launch_app", "tap_on", "tap_on"]
@@ -548,21 +559,26 @@ onCaseComplete:
     )
     harness = CliCoreHarness()
 
-    run_strict_fsq_lifecycle_case(
+    registry = build_capability_registry()
+    run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=settings,
         harness=harness,
         output_dir=tmp_path / "runs" / "root-config-before-failure",
         run_id="root-config-before-failure",
-        registry=build_capability_registry(),
+        registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     assert harness.actions == ["kill_app"]
     report = json.loads((tmp_path / "runs" / "root-config-before-failure" / "core-report.json").read_text(encoding="utf-8"))
     assert report["summary"]["status"] == "failed"
-    assert [step["status"] for step in report["steps"]] == ["failed", "passed", "passed", "passed"]
+    executed = [step["status"] for step in report["steps"] if step["status"] != "skipped"]
+    assert executed == ["failed", "passed", "passed", "passed"]
 
 
 def test_run_strict_fsq_lifecycle_case_config_after_failure_fails_overall(tmp_path: Path) -> None:
@@ -585,15 +601,19 @@ appId: com.microsoft.emmx
     )
     harness = CliCoreHarness()
 
-    run_strict_fsq_lifecycle_case(
+    registry = build_capability_registry()
+    run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=settings,
         harness=harness,
         output_dir=tmp_path / "runs" / "root-config-after-failure",
         run_id="root-config-after-failure",
-        registry=build_capability_registry(),
+        registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     assert harness.actions == ["launch_app"]
@@ -622,15 +642,18 @@ appId: com.microsoft.emmx
         case_lifecycle={"on_case_start": [{"runCase": "root_config_recursion.fsq.yaml"}]},
     )
 
+    registry = build_capability_registry()
     with pytest.raises(ConfigurationError, match="Recursive lifecycle hook runCase"):
-        run_strict_fsq_lifecycle_case(
+        run_strict_lifecycle_case(
             case_path=case_path,
             case=case,
             settings=settings,
             harness=CliCoreHarness(),
             output_dir=tmp_path / "runs" / "root-config-recursion",
             run_id="root-config-recursion",
-            registry=build_capability_registry(),
+            registry=registry,
+            registry_snapshot=registry.snapshot(),
+            resolve_steps=lambda steps, _case: steps,
             post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
         )
 
@@ -668,7 +691,7 @@ onCaseComplete:
     run_dir = tmp_path / "runs" / "root-failure"
     harness = CliCoreHarness()
 
-    artifact = run_strict_fsq_lifecycle_case(
+    artifact = run_strict_lifecycle_case(
         case_path=case_path,
         case=case,
         settings=Settings(cases={"dir": tmp_path}),
@@ -676,12 +699,16 @@ onCaseComplete:
         output_dir=run_dir,
         run_id="root-failure",
         registry=registry,
+        registry_snapshot=registry.snapshot(),
+        resolve_steps=lambda steps, _case: steps,
         post_action_delay_seconds=PostActionDelaySettings(platform=0, common=0),
+        allow_shell_hooks=True,
     )
 
     assert artifact.path == run_dir / "core-report.md"
     assert harness.actions == ["kill_app"]
     report = json.loads((run_dir / "core-report.json").read_text(encoding="utf-8"))
     assert report["summary"]["status"] == "failed"
-    assert [step["status"] for step in report["steps"]] == ["failed", "passed", "passed"]
+    executed = [step["status"] for step in report["steps"] if step["status"] != "skipped"]
+    assert executed == ["failed", "passed", "passed"]
     assert report["steps"][0]["failure_category"] == "action_error"

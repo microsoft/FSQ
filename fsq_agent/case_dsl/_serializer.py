@@ -41,13 +41,17 @@ class FsqCaseSerializer:
         for public, hooks in [("onCaseStart", normalized.config.on_case_start), ("onCaseComplete", normalized.config.on_case_complete)]:
             entries = []
             for hook in hooks:
-                entry = {}
+                entry: dict[str, object] = {}
                 for action in hook.actions:
                     if action.action_name in entry:
+                        if hook.timeout_seconds is not None:
+                            entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
                         entries.append(entry)
                         entry = {}
                     entry[action.action_name] = action.value
                 if entry:
+                    if hook.timeout_seconds is not None:
+                        entry["timeoutSec"] = int(hook.timeout_seconds) if hook.timeout_seconds.is_integer() else hook.timeout_seconds
                     entries.append(entry)
             metadata[public] = entries
         text = yaml.dump_all([metadata, normalized.commands], Dumper=_CanonicalDumper, allow_unicode=True, sort_keys=False, default_flow_style=False, indent=2, width=1000000, line_break="\n")

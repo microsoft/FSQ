@@ -90,7 +90,7 @@ def test_config_hook_content_is_retained_and_changes_source_identity(tmp_path, m
     path.write_text("schemaVersion: fsq.ai-test/v1\nname: Test\nplatform: android\n---\n- launchApp: {}\n")
     case = FsqCaseLoader().load_case(path)
     registry = build_capability_registry(platform="android")
-    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda cmd: subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr("fsq_agent.execution.lifecycle._run_shell_command", lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 0, "", ""))
     identities = []
     for index, command in enumerate(("echo first", "echo second")):
         settings = Settings(cases={"dir": tmp_path}, case_lifecycle={"onCaseStart": [{"runShell": command}]})
@@ -105,6 +105,7 @@ def test_config_hook_content_is_retained_and_changes_source_identity(tmp_path, m
             registry=registry,
             registry_snapshot=registry.snapshot(),
             resolve_steps=lambda steps, case: steps,
+            allow_shell_hooks=True,
         )
         metadata = load_run_metadata(directory)
         retained = [(directory / value["path"]).read_text() for value in metadata.provenance["sources"]]

@@ -7,14 +7,15 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +23,8 @@ from fsq_agent._workspace_paths import resolve_workspace_cases_path
 from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
 from fsq_agent.core import CapabilityRegistry, EvidenceRecorder, HarnessInterface, RuntimeSecretStore, StepRunner, StepSequenceRunner
 from fsq_agent.models import (
+    DEFAULT_ON_CASE_COMPLETE_TIMEOUT_SECONDS,
+    DEFAULT_ON_CASE_START_TIMEOUT_SECONDS,
     CapabilityRegistrySnapshot,
     ConfigurationError,
     ExecutableStep,
@@ -53,6 +56,51 @@ _PHASE_LABELS = {
     "case": "main case",
     "onCaseComplete": "after case",
 }
+_HOOKS_PREFIX = "@hooks/"
+_SHELL_HOOKS_DISABLED_MESSAGE = (
+    "Shell lifecycle hooks (runShell) are disabled on host direct runs by default for safety. "
+    "Re-run with --allow-shell-hooks to authorize host shell execution, or run inside Windows Sandbox (--sandbox wsb)."
+)
+
+
+def is_wsb_guest_environment(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when running inside a Windows Sandbox guest (FSQ_SANDBOX=wsb)."""
+    source = os.environ if env is None else env
+    return source.get("FSQ_SANDBOX", "").strip().casefold() == "wsb"
+
+
+def resolve_allow_shell_hooks(explicit: bool | None = None, *, env: Mapping[str, str] | None = None) -> bool:
+    """Resolve effective runShell authorization: explicit flag > WSB guest default (True) > host default (False)."""
+    if explicit is not None:
+        return bool(explicit)
+    return is_wsb_guest_environment(env)
+
+
+def _default_hook_timeout_seconds(phase: LifecyclePhase) -> float:
+    if phase == "onCaseComplete":
+        return DEFAULT_ON_CASE_COMPLETE_TIMEOUT_SECONDS
+    return DEFAULT_ON_CASE_START_TIMEOUT_SECONDS
+
+
+def resolve_project_root_for_hooks(
+    *,
+    case_path: Path | None = None,
+    cases_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> Path:
+    """Resolve <project-root> for @hooks/ lookup and shell hook cwd."""
+    if project_root is not None:
+        return project_root.resolve()
+    start = case_path.parent if case_path is not None else (cases_dir if cases_dir is not None else Path.cwd())
+    current = start.resolve()
+    for directory in (current, *current.parents):
+        if (directory / "fsq.yaml").is_file():
+            return directory
+        if directory.name == "fsq-tests":
+            return directory.parent
+        if (directory / ".git").exists():
+            return directory
+    return (cases_dir or start).resolve()
 
 
 @dataclass(frozen=True)
@@ -74,6 +122,8 @@ class LifecycleExecutionRequest:
     cancellation_check: CancellationCheck | None = None
     execution_context: RunExecutionContext | None = None
     on_step_complete: Callable[[RunnerStepResult], None] | None = None
+    allow_shell_hooks: bool | None = None
+    project_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -85,8 +135,24 @@ class LifecycleExecutionService:
     def __init__(self, *, runner: Callable[..., ReportArtifact] | None = None) -> None:
         self._runner = runner or run_strict_lifecycle_case
 
-    def collect_cases(self, *, case_path: Path, case: FsqCase, settings: Settings, validate_case_path: CasePathValidator | None = None) -> list[tuple[Path, FsqCase]]:
-        return collect_strict_lifecycle_cases(case_path=case_path, case=case, settings=settings, validate_case_path=validate_case_path)
+    def collect_cases(
+        self,
+        *,
+        case_path: Path,
+        case: FsqCase,
+        settings: Settings,
+        validate_case_path: CasePathValidator | None = None,
+        project_root: Path | None = None,
+        allow_shell_hooks: bool | None = None,
+    ) -> list[tuple[Path, FsqCase]]:
+        return collect_strict_lifecycle_cases(
+            case_path=case_path,
+            case=case,
+            settings=settings,
+            validate_case_path=validate_case_path,
+            project_root=project_root,
+            allow_shell_hooks=allow_shell_hooks,
+        )
 
     def execute(self, request: LifecycleExecutionRequest) -> LifecycleExecutionResult:
         return LifecycleExecutionResult(report=self._runner(**request.__dict__))
@@ -111,6 +177,8 @@ def run_strict_lifecycle_case(
     cancellation_check: CancellationCheck | None = None,
     execution_context: RunExecutionContext | None = None,
     on_step_complete: Callable[[RunnerStepResult], None] | None = None,
+    allow_shell_hooks: bool | None = None,
+    project_root: Path | None = None,
 ) -> ReportArtifact:
     lifecycle_recorder = recorder
     executor = _StrictLifecycleExecutor(
@@ -131,6 +199,8 @@ def run_strict_lifecycle_case(
         cancellation_check=cancellation_check or _no_op,
         execution_context=execution_context,
         on_step_complete=on_step_complete,
+        allow_shell_hooks=allow_shell_hooks,
+        project_root=project_root,
     )
     return executor.run()
 
@@ -141,9 +211,13 @@ def collect_strict_lifecycle_cases(
     case: FsqCase,
     settings: Settings,
     validate_case_path: CasePathValidator | None = None,
+    project_root: Path | None = None,
+    allow_shell_hooks: bool | None = None,
 ) -> list[tuple[Path, FsqCase]]:
     cases: list[tuple[Path, FsqCase]] = []
     loader = FsqCaseLoader()
+    resolved_project_root = resolve_project_root_for_hooks(case_path=case_path, cases_dir=settings.cases.dir, project_root=project_root)
+    shell_allowed = resolve_allow_shell_hooks(allow_shell_hooks)
 
     def collect(current_path: Path, current_case: FsqCase, stack: tuple[Path, ...], *, include_config: bool) -> None:
         resolved_path = current_path.resolve()
@@ -165,9 +239,16 @@ def collect_strict_lifecycle_cases(
             ]
         for hook in hooks:
             for action in hook.actions:
+                if action.action_name == "runShell":
+                    if not shell_allowed:
+                        raise ConfigurationError(
+                            _SHELL_HOOKS_DISABLED_MESSAGE,
+                            context={"code": "lifecycle.shell_hooks_disabled", "case_path": str(resolved_path)},
+                        )
+                    continue
                 if action.action_name != "runCase":
                     continue
-                child_path = _resolve_case_yaml_path(action.value, settings.cases.dir)
+                child_path = _resolve_case_yaml_path(action.value, settings.cases.dir, project_root=resolved_project_root)
                 if validate_case_path is not None:
                     validate_case_path(child_path)
                 collect(child_path, loader.load_case(child_path), stack, include_config=False)
@@ -197,6 +278,8 @@ class _StrictLifecycleExecutor:
         cancellation_check: CancellationCheck,
         execution_context: RunExecutionContext | None = None,
         on_step_complete: Callable[[RunnerStepResult], None] | None = None,
+        allow_shell_hooks: bool | None = None,
+        project_root: Path | None = None,
     ) -> None:
         self.case_path = case_path
         self.case = case
@@ -210,6 +293,8 @@ class _StrictLifecycleExecutor:
         self._runtime_secret_store = runtime_secret_store
         self._execution_context = execution_context
         self._on_step_complete = on_step_complete
+        self._allow_shell_hooks = resolve_allow_shell_hooks(allow_shell_hooks)
+        self._project_root = resolve_project_root_for_hooks(case_path=case_path, cases_dir=settings.cases.dir, project_root=project_root)
         self.step_runner = StepRunner(
             harness=harness,
             capability_registry=registry,
@@ -277,6 +362,7 @@ class _StrictLifecycleExecutor:
                     on_step_complete=self._on_step_complete,
                 )
                 self._plan_case(self.case_path, self.case, (), None, ("root",))
+                self._assert_shell_hooks_allowed()
                 lifecycle.preflight_steps([step for steps in self.resolved_steps_by_path.values() for step in steps], self.step_runner.runtime_secret_store, registry=self.registry_snapshot)
                 if metadata is not None:
                     secrets = tuple(self.settings.runtime_secrets.private_values().values())
@@ -437,6 +523,13 @@ class _StrictLifecycleExecutor:
         safe = RunLifecycleService.safe_source_text(self._config_lifecycle_bytes().decode("utf-8"), tuple(self.settings.runtime_secrets.private_values().values()))
         return ":config@" + hashlib.sha256(safe.encode("utf-8")).hexdigest() if origin == "config" else ""
 
+    def _assert_shell_hooks_allowed(self) -> None:
+        if not self._allow_shell_hooks and any(step.action_name == "runShell" for step in self._planned_hook_steps.values()):
+            raise ConfigurationError(
+                _SHELL_HOOKS_DISABLED_MESSAGE,
+                context={"code": "lifecycle.shell_hooks_disabled", "case_path": str(self.case_path)},
+            )
+
     def _plan_case(self, case_path, case, stack, parent, invocation):
         if case_path in stack:
             raise ConfigurationError("Recursive lifecycle hook runCase detected.")
@@ -569,6 +662,7 @@ class _StrictLifecycleExecutor:
             self._log_phase_start(phase)
         all_passed = True
         for hook_index, hook in enumerate(hooks, start=1):
+            effective_timeout = hook.timeout_seconds if hook.timeout_seconds is not None else _default_hook_timeout_seconds(phase)
             for action_index, action in enumerate(hook.actions, start=1):
                 if not ignore_cancellation:
                     self._check_cancel()
@@ -581,6 +675,7 @@ class _StrictLifecycleExecutor:
                     action,
                     stack,
                     hook_origin,
+                    timeout_seconds=effective_timeout,
                 )
                 if not ignore_cancellation:
                     self._check_cancel()
@@ -600,6 +695,8 @@ class _StrictLifecycleExecutor:
         action: FsqCaseHookAction,
         stack: tuple[Path, ...],
         hook_origin: str,
+        *,
+        timeout_seconds: float | None = None,
     ) -> bool:
         path = (*self._invocation_path, hook_origin, phase, str(hook_index), str(action_index))
         metadata = self._hook_metadata(case_path, case, phase, hook_index, action_index, action, stack, hook_origin, path)
@@ -618,10 +715,20 @@ class _StrictLifecycleExecutor:
             duration_ms = max(0, int((time.perf_counter() - started) * 1000))
             self._finish_run_case_hook(step_id, action.value, metadata, passed, started_at, duration_ms)
             return passed
-        return self._execute_shell_hook(action.value, metadata)
+        return self._execute_shell_hook(
+            action.value,
+            metadata,
+            timeout_seconds=timeout_seconds if timeout_seconds is not None else _default_hook_timeout_seconds(phase),
+        )
 
     def _resolve_child_case(self, path_text: str) -> tuple[Path, FsqCase]:
-        requested = Path(path_text.strip())
+        stripped = path_text.strip()
+        if stripped.startswith(_HOOKS_PREFIX):
+            child_path = _resolve_case_yaml_path(stripped, self.settings.cases.dir, project_root=self._project_root)
+            if child_path in self.cases_by_path:
+                return child_path, self.cases_by_path[child_path]
+            return child_path, self.loader.load_case(child_path)
+        requested = Path(stripped)
         candidates = (
             [requested]
             if requested.is_absolute()
@@ -634,7 +741,7 @@ class _StrictLifecycleExecutor:
             resolved = candidate.resolve()
             if resolved in self.cases_by_path:
                 return resolved, self.cases_by_path[resolved]
-        child_path = _resolve_case_yaml_path(path_text, self.settings.cases.dir)
+        child_path = _resolve_case_yaml_path(stripped, self.settings.cases.dir, project_root=self._project_root)
         return child_path, self.loader.load_case(child_path)
 
     def _execute_case_commands(
@@ -711,7 +818,34 @@ class _StrictLifecycleExecutor:
             return step.model_copy(update={"step_id": step_id, "metadata": metadata, "source_ref": source_ref})
         return step.model_copy(update={"metadata": metadata, "source_ref": source_ref})
 
-    def _execute_shell_hook(self, command: str, metadata: dict[str, object]) -> bool:
+    def _resolved_app_path_env(self) -> str:
+        platform = self.settings.harness.platform
+        if platform == "windows" and self.settings.harness.windows.app_path is not None:
+            return str(self.settings.harness.windows.app_path)
+        if platform == "macos":
+            if self.settings.harness.macos.app_path is not None:
+                return str(self.settings.harness.macos.app_path)
+            return self.settings.harness.macos.bundle_id or ""
+        if platform == "android":
+            return self.settings.harness.android.app_id or self.case.config.app_id or ""
+        if platform == "ios":
+            if self.settings.harness.ios.app_path is not None:
+                return str(self.settings.harness.ios.app_path)
+            return self.settings.harness.ios.bundle_id or self.case.config.app_id or ""
+        if platform == "web":
+            return self.settings.harness.web.base_url or ""
+        return ""
+
+    def _shell_hook_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["FSQ_CASE_PATH"] = str(self.case_path)
+        env["FSQ_RUN_DIR"] = str(self.output_dir.resolve())
+        env["FSQ_PLATFORM"] = self.settings.harness.platform
+        env["FSQ_SANDBOX"] = os.environ.get("FSQ_SANDBOX") or "none"
+        env["FSQ_APP_PATH"] = self._resolved_app_path_env()
+        return env
+
+    def _execute_shell_hook(self, command: str, metadata: dict[str, object], *, timeout_seconds: float) -> bool:
         self._shell_step_index += 1
         planned = self._planned_hook_steps[tuple(metadata["invocation_path"])]
         allocated = self.recorder.allocate_step_identity(planned)
@@ -722,12 +856,27 @@ class _StrictLifecycleExecutor:
             RunnerEvent(run_id=self.run_id, event_type="step_start", step_id=step_id, source_step_id=allocated.source_step_id, step_execution_id=step_id, invocation_path=allocated.invocation_path)
         )
         self.recorder.record_event(RunnerEvent(run_id=self.run_id, event_type="phase_start", step_id=step_id, phase="invoke"))
+        timed_out = False
         try:
-            completed = _run_shell_command(command)
+            completed = _run_shell_command(
+                command,
+                allow_shell_hooks=self._allow_shell_hooks,
+                cwd=self._project_root,
+                timeout_seconds=timeout_seconds,
+                env=self._shell_hook_env(),
+            )
             exit_code = completed.returncode
             stdout_length = len((completed.stdout or "").encode("utf-8", errors="replace"))
             stderr_length = len((completed.stderr or "").encode("utf-8", errors="replace"))
             error_message = None if exit_code == 0 else f"Shell hook failed with exit code {exit_code}."
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            exit_code = None
+            raw_out = exc.stdout if isinstance(exc.stdout, (str, bytes)) else ""
+            raw_err = exc.stderr if isinstance(exc.stderr, (str, bytes)) else ""
+            stdout_length = len(raw_out.encode("utf-8", errors="replace")) if isinstance(raw_out, str) else len(raw_out)
+            stderr_length = len(raw_err.encode("utf-8", errors="replace")) if isinstance(raw_err, str) else len(raw_err)
+            error_message = f"Shell hook timed out after {timeout_seconds:g}s."
         except BaseException as exc:
             if not isinstance(exc, Exception) or type(exc).__name__ in {"TaskCancelledError", "ExecutionCancelled", "RunCancelled"}:
                 self.recorder.record_step_result(
@@ -756,11 +905,12 @@ class _StrictLifecycleExecutor:
         ended_at = datetime.now(UTC)
         duration_ms = max(0, int((time.perf_counter() - started) * 1000))
         status = "passed" if error_message is None else "failed"
-        failure_category = None if status == "passed" else "action_error"
+        failure_category = None if status == "passed" else ("lifecycle_timeout" if timed_out else "action_error")
         phase_metadata = {
             **metadata,
             "timing_measured": True,
             "command": command,
+            "timeout_seconds": timeout_seconds,
             "exit_code": exit_code,
             "stdout_bytes": stdout_length,
             "stderr_bytes": stderr_length,
@@ -952,8 +1102,62 @@ class _LifecycleRecorder:
         return self.recorder.write_manifest()
 
 
-def _resolve_case_yaml_path(path_text: str, cases_dir: Path | None) -> Path:
-    requested = Path(path_text.strip())
+def _is_unsafe_relative_hook_path(raw: str) -> bool:
+    if not raw or raw.startswith("~"):
+        return True
+    if PurePosixPath(raw).is_absolute():
+        return True
+    win = PureWindowsPath(raw)
+    if win.is_absolute() or bool(win.drive) or raw.startswith("\\\\"):
+        return True
+    posix_parts = PurePosixPath(raw.replace("\\", "/")).parts
+    win_parts = PureWindowsPath(raw).parts
+    return ".." in posix_parts or ".." in win_parts
+
+
+def _assert_contained_no_symlink_escape(root_dir: Path, candidate: Path, *, label: str) -> Path:
+    resolved_root = root_dir.resolve()
+    probe = candidate
+    while True:
+        if probe.is_symlink() or probe.exists():
+            try:
+                resolved_probe = probe.resolve(strict=False)
+            except OSError as exc:
+                raise ConfigurationError(f"Unable to resolve {label} path.", context={"code": "case.hook_path_escape"}) from exc
+            if not resolved_probe.is_relative_to(resolved_root):
+                raise ConfigurationError(f"{label} escapes containment root via symlink.", context={"code": "case.hook_path_escape"})
+        if probe == resolved_root or probe.parent == probe:
+            break
+        probe = probe.parent
+    resolved_candidate = candidate.resolve(strict=False)
+    if not resolved_candidate.is_relative_to(resolved_root):
+        raise ConfigurationError(f"{label} escapes containment root.", context={"code": "case.hook_path_escape"})
+    return resolved_candidate
+
+
+def _resolve_hooks_root(project_root: Path) -> Path:
+    resolved_project = project_root.resolve()
+    fsq_tests_dir = _assert_contained_no_symlink_escape(resolved_project, resolved_project / "fsq-tests", label="fsq-tests directory")
+    return _assert_contained_no_symlink_escape(resolved_project, fsq_tests_dir / "hooks", label="fsq-tests/hooks directory")
+
+
+def _resolve_case_yaml_path(path_text: str, cases_dir: Path | None, *, project_root: Path | None = None) -> Path:
+    stripped = path_text.strip()
+    if stripped.startswith(_HOOKS_PREFIX):
+        rel = stripped[len(_HOOKS_PREFIX) :]
+        if _is_unsafe_relative_hook_path(rel):
+            raise ConfigurationError(
+                f"Lifecycle hook path must be a safe relative path under fsq-tests/hooks/: {path_text}",
+                context={"code": "case.hook_path_escape", "path": path_text},
+            )
+        resolved_project = resolve_project_root_for_hooks(cases_dir=cases_dir, project_root=project_root)
+        hooks_root = _resolve_hooks_root(resolved_project)
+        candidate = _assert_contained_no_symlink_escape(hooks_root, hooks_root / rel.replace("\\", "/"), label="Lifecycle hook path")
+        if candidate.exists() and candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"Lifecycle hook Case YAML not found: {path_text}")
+
+    requested = Path(stripped)
     if cases_dir is not None:
         try:
             candidate = resolve_workspace_cases_path(requested, cases_dir)
@@ -1014,17 +1218,38 @@ def _phase_metadata_value(result: RunnerStepResult, key: str) -> object | None:
     return None
 
 
-def _run_shell_command(command: str) -> subprocess.CompletedProcess[str]:
+def _run_shell_command(
+    command: str,
+    *,
+    allow_shell_hooks: bool | None = None,
+    cwd: Path | None = None,
+    timeout_seconds: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if not resolve_allow_shell_hooks(allow_shell_hooks, env=env):
+        raise ConfigurationError(
+            _SHELL_HOOKS_DISABLED_MESSAGE,
+            context={"code": "lifecycle.shell_hooks_disabled"},
+        )
+    run_kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+    }
+    if cwd is not None:
+        run_kwargs["cwd"] = str(cwd)
+    if timeout_seconds is not None:
+        run_kwargs["timeout"] = timeout_seconds
+    if env is not None:
+        run_kwargs["env"] = dict(env)
     if sys.platform == "win32":
         # PowerShell is a fixed platform executable; only trusted, operator-authored command text is dynamic.
         return subprocess.run(  # noqa: S603
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],  # noqa: S607
-            capture_output=True,
-            text=True,
             check=False,
+            **run_kwargs,
         )
     # Strict lifecycle commands are trusted, operator-authored configuration.
-    return subprocess.run(command, shell=True, capture_output=True, text=True, check=False)  # noqa: S602
+    return subprocess.run(command, shell=True, check=False, **run_kwargs)  # noqa: S602
 
 
 def _split_trailing_teardown_steps(steps: list[ExecutableStep]) -> tuple[list[ExecutableStep], list[ExecutableStep]]:

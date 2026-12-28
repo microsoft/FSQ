@@ -1,13 +1,17 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import math
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 FsqPlatform = Literal["android", "ios", "macos", "windows", "web"]
+FsqIsolationMode = Literal["clean", "none"]
 FsqCaseHookActionName = Literal["runCase", "runShell"]
+DEFAULT_ON_CASE_START_TIMEOUT_SECONDS = 120.0
+DEFAULT_ON_CASE_COMPLETE_TIMEOUT_SECONDS = 60.0
 
 
 class FsqCaseHookAction(BaseModel):
@@ -24,9 +28,10 @@ class FsqCaseHookAction(BaseModel):
 
 
 class FsqCaseHook(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     actions: list[FsqCaseHookAction]
+    timeout_seconds: float | None = Field(default=None, alias="timeoutSec")
 
     @model_validator(mode="before")
     @classmethod
@@ -35,19 +40,42 @@ class FsqCaseHook(BaseModel):
             return value
         if not isinstance(value, dict):
             return value
-        if set(value) == {"actions"}:
+        if "actions" in value and set(value) <= {"actions", "timeout_seconds", "timeoutSec"}:
             return value
 
         actions: list[dict[str, Any]] = []
         unknown_actions: list[str] = []
+        timeout_value: Any = None
+        has_timeout = False
         for action_name, action_value in value.items():
+            if action_name in {"timeoutSec", "timeout_seconds"}:
+                if has_timeout:
+                    raise ValueError("duplicate timeoutSec / timeout_seconds on hook entry")
+                timeout_value = action_value
+                has_timeout = True
+                continue
             if action_name not in {"runCase", "runShell"}:
                 unknown_actions.append(str(action_name))
                 continue
             actions.append({"action_name": action_name, "value": action_value})
         if unknown_actions:
             raise ValueError(f"unsupported hook action: {', '.join(unknown_actions)}")
-        return {"actions": actions}
+        normalized: dict[str, Any] = {"actions": actions}
+        if has_timeout:
+            normalized["timeout_seconds"] = timeout_value
+        return normalized
+
+    @field_validator("timeout_seconds", mode="before")
+    @classmethod
+    def _validate_timeout_seconds(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("timeoutSec must be a positive number")  # noqa: TRY004
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric <= 0 or numeric > 3600:
+            raise ValueError("timeoutSec must be greater than 0 and at most 3600 seconds")
+        return numeric
 
     @model_validator(mode="after")
     def _require_actions(self) -> "FsqCaseHook":
@@ -65,6 +93,7 @@ class FsqCaseConfig(BaseModel):
     platform: FsqPlatform
     app_id: str | None = Field(default=None, alias="appId")
     url: str | None = None
+    isolation: FsqIsolationMode | None = None
     tags: list[str] = Field(default_factory=list)
     env: dict[str, str | int | float | bool] = Field(default_factory=dict)
     properties: dict[str, Any] = Field(default_factory=dict)
