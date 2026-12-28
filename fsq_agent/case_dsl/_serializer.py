@@ -12,6 +12,54 @@ if TYPE_CHECKING:
 
 from ._validation import FsqCaseValidator, canonical_value
 
+INHERITED_LIFECYCLE_COMMENT_PREFIX = "# Inherited from fsq.yaml ("
+
+
+def _format_hook_actions_summary(hooks: object) -> list[str]:
+    if not hooks:
+        return []
+    items: list[str] = []
+    for hook in hooks:  # type: ignore[union-attr]
+        actions = getattr(hook, "actions", ()) or ()
+        for action in actions:
+            action_name = getattr(action, "action_name", "")
+            value = str(getattr(action, "value", "")).replace("\r", " ").replace("\n", " ").strip()
+            if not value:
+                continue
+            if action_name == "runCase":
+                items.append(value)
+            elif action_name:
+                items.append(f"{action_name}:{value}")
+    return items
+
+
+def format_inherited_lifecycle_comment(platform: str, case_lifecycle: object | None) -> str | None:
+    """Format the single read-only header comment describing inherited fsq.yaml platform hooks."""
+    if case_lifecycle is None:
+        return None
+    parts: list[str] = []
+    start_items = _format_hook_actions_summary(getattr(case_lifecycle, "on_case_start", None))
+    complete_items = _format_hook_actions_summary(getattr(case_lifecycle, "on_case_complete", None))
+    if start_items:
+        parts.append(f"onCaseStart=[{', '.join(start_items)}]")
+    if complete_items:
+        parts.append(f"onCaseComplete=[{', '.join(complete_items)}]")
+    if not parts:
+        return None
+    return f"{INHERITED_LIFECYCLE_COMMENT_PREFIX}{platform}): {'; '.join(parts)}"
+
+
+def extract_inherited_lifecycle_header(content: str) -> str | None:
+    """Extract a leading read-only inherited-lifecycle header comment if present on line 1."""
+    if not content:
+        return None
+    first_line = content.splitlines()[0] if content.splitlines() else ""
+    if not first_line.startswith(INHERITED_LIFECYCLE_COMMENT_PREFIX):
+        return None
+    if any(ord(char) < 32 or ord(char) == 127 for char in first_line):
+        return None
+    return first_line
+
 
 class _CanonicalDumper(yaml.SafeDumper):
     def ignore_aliases(self, data):
@@ -35,7 +83,7 @@ class FsqCaseSerializer:
             commands.append({capability.replay.alias: params})
         return case.model_copy(deep=True, update={"commands": commands})
 
-    def serialize(self, case: FsqCase) -> bytes:
+    def serialize(self, case: FsqCase, *, header_comment: str | None = None) -> bytes:
         normalized = self.normalize(case)
         metadata = canonical_value(normalized.config)
         for public, hooks in [("onCaseStart", normalized.config.on_case_start), ("onCaseComplete", normalized.config.on_case_complete)]:
@@ -55,4 +103,9 @@ class FsqCaseSerializer:
                     entries.append(entry)
             metadata[public] = entries
         text = yaml.dump_all([metadata, normalized.commands], Dumper=_CanonicalDumper, allow_unicode=True, sort_keys=False, default_flow_style=False, indent=2, width=1000000, line_break="\n")
-        return (text.rstrip("\n") + "\n").encode("utf-8")
+        body = text.rstrip("\n") + "\n"
+        if header_comment is not None:
+            cleaned = header_comment.strip()
+            if cleaned.startswith("#") and "\n" not in cleaned and "\r" not in cleaned:
+                body = f"{cleaned}\n{body}"
+        return body.encode("utf-8")

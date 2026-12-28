@@ -364,6 +364,7 @@ class DefaultCodingAgentRuntime:
         started = time.perf_counter()
         provider_session = None
         harness = None
+        owns_harness = True
         primary_error: BaseException | None = None
         result = None
         usage_event_emitted = False
@@ -416,7 +417,20 @@ class DefaultCodingAgentRuntime:
                         payload=self._harness_setup_payload(),
                     ),
                 )
-                harness = await self._build_harness_with_timeout(run_id)
+                shared_harness = getattr(context, "shared_harness", None)
+                if shared_harness is not None:
+                    harness = shared_harness
+                    owns_harness = False
+                else:
+                    harness = await self._build_harness_with_timeout(run_id)
+                    owns_harness = True
+                    from fsq_agent.execution import configure_harness_isolation
+
+                    configure_harness_isolation(
+                        harness,
+                        isolation=getattr(context, "isolation", "clean"),
+                        profile_dir=getattr(context, "case_profile_dir", None),
+                    )
                 await self._emit(
                     event_sink,
                     RunEvent(
@@ -472,6 +486,9 @@ class DefaultCodingAgentRuntime:
                 runtime_policy = [f"Effective max_turns: {self.settings.agent_runtime.max_turns}"]
                 eligible_tools = ", ".join(harness_adapter.eligible_scoped_visual_tools()) or "none"
                 runtime_policy.append(f"Scoped AI visual tools available and host-confirmed eligible for this Run: {eligible_tools}.")
+                pre_start_ctx = getattr(context, "pre_start_lifecycle_context", None)
+                if isinstance(pre_start_ctx, str) and pre_start_ctx.strip():
+                    runtime_policy.append(pre_start_ctx.strip())
                 request = self._build_request(
                     name=self.settings.agent.name,
                     instructions=self._build_instructions(knowledge, skills),
@@ -594,7 +611,7 @@ class DefaultCodingAgentRuntime:
                         logging.getLogger(__name__).warning("Cancellation diagnostics failed (%s)", type(diagnostic_error).__name__)
             raise
         finally:
-            await self._finish_cleanup(self._dispose_run(harness, provider_session), primary_error=primary_error)
+            await self._finish_cleanup(self._dispose_run(harness if owns_harness else None, provider_session), primary_error=primary_error)
 
         duration_ms = int((time.perf_counter() - started) * 1000)
         if turn_limit_reached:

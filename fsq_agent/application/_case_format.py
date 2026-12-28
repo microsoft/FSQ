@@ -12,7 +12,14 @@ from pathlib import Path
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.application.contracts.cases import CaseFormatBatchRequest, CaseFormatBatchResult, CaseFormatDiagnostic, CaseFormatRequest, CaseFormatResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
-from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer, check_case_hygiene, is_fsq_case_file, validate_case_lifecycle_references
+from fsq_agent.case_dsl import (
+    FsqCaseLoader,
+    FsqCaseSerializer,
+    check_case_hygiene,
+    extract_inherited_lifecycle_header,
+    is_fsq_case_file,
+    validate_case_lifecycle_references,
+)
 from fsq_agent.models import ConfigurationError
 
 
@@ -25,11 +32,13 @@ def format_case(request: CaseFormatRequest) -> CaseFormatResult:
             _invalid("Unsupported Case filename.", "case.suffix")
         before = path.read_bytes()
         source_stat = path.stat()
-        case = FsqCaseLoader().load_text(before.decode("utf-8"), path)
+        before_text = before.decode("utf-8")
+        inherited_header = extract_inherited_lifecycle_header(before_text)
+        case = FsqCaseLoader().load_text(before_text, path)
         if case.config.platform not in {"web", "android", "windows", "macos", "ios"}:
             _invalid("Unsupported platform.", "case.platform", ["platform"])
         snapshot = build_capability_registry(platform=case.config.platform).snapshot()
-        canonical = FsqCaseSerializer(snapshot).serialize(case)
+        canonical = FsqCaseSerializer(snapshot).serialize(case, header_comment=inherited_header)
         validate_case_lifecycle_references(case)
         hygiene_warnings = check_case_hygiene(case)
     except (ConfigurationError, UnicodeError, FileNotFoundError) as exc:

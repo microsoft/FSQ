@@ -13,7 +13,7 @@ from fsq_agent.ai_services import build_quick_test_intent_analyzer, validate_qui
 from fsq_agent.application.contracts.quick_test import QuickTestCheck, QuickTestChoice, QuickTestContextRequest, QuickTestContextResult, QuickTestPrepareRequest, QuickTestPrepareResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.application.doctor import PlatformDiagnosticContext, diagnose_platform_settings
-from fsq_agent.case_dsl import FSQ_CASE_SUFFIX
+from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, format_inherited_lifecycle_comment
 from fsq_agent.config import (
     ProjectConfig,
     Settings,
@@ -27,6 +27,7 @@ from fsq_agent.config import (
     validate_runtime_settings,
 )
 from fsq_agent.environments import AndroidDeviceDiscovery, IOSDeviceDiscovery, PlatformRuntimeService
+from fsq_agent.execution import merge_platform_case_lifecycle
 from fsq_agent.models import (
     AndroidTarget,
     ConfigurationError,
@@ -732,6 +733,12 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
         resolved_project_root / "fsq-tests" / request.platform,
         knowledge_dirs=project_knowledge_dirs,
     )
+    if project_platform is not None and project_platform.case_lifecycle is not None:
+        settings.case_lifecycle = merge_platform_case_lifecycle(settings.case_lifecycle, project_platform.case_lifecycle)  # type: ignore[assignment]
+    inherited_lifecycle_comment = format_inherited_lifecycle_comment(
+        request.platform,
+        project_platform.case_lifecycle if project_platform is not None else None,
+    )
     cancel()
     return QuickTestPrepareResult(
         platform=request.platform,
@@ -744,6 +751,17 @@ def prepare_quick_test(request: QuickTestPrepareRequest, *, check_cancelled: Cal
         windows_preset_id=windows_preset_id,
         project_root=resolved_project_root,
         save_case=request.save_case,
+        platform_isolation=project_platform.isolation if project_platform is not None else None,
+        allow_shell_hooks=request.allow_shell_hooks,
+        inherited_lifecycle_comment=inherited_lifecycle_comment,
+        verify_on_save=request.verify_on_save,
+        request_app=request.app,
+        request_url=request.url,
+        request_launch_args=list(request.launch_args),
+        request_window_title_re=request.window_title_re,
+        request_external_popups=request.external_popups,
+        request_secret_env=list(request.secret_env),
+        user_config_root=request.user_config_root,
     )
 
 

@@ -71,8 +71,9 @@ from fsq_agent.application import (
     set_runtime_secret,
     show_run,
 )
-from fsq_agent.case_dsl import is_fsq_case_file
+from fsq_agent.case_dsl import format_inherited_lifecycle_comment, is_fsq_case_file
 from fsq_agent.config import load_project_config, resolve_run_store_root
+from fsq_agent.execution import resolve_effective_isolation
 from fsq_agent.models import ConfigurationError, ExternalPopupSettings
 
 from ._composition import create_case_agent
@@ -421,6 +422,7 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
     help="Save passing recorded Case to fsq-tests/<platform>/<module>/<slug>.fsq.yaml (bare --save derives module/slug via AI).",
 )
 @click.option("--allow-shell-hooks", is_flag=True, default=False, help="Authorize runShell lifecycle hooks on host direct execution (enabled by default in WSB guest).")
+@click.option("--verify-on-save", is_flag=True, default=False, help="Run one cold strict replay verification immediately after saving the recorded Case.")
 @click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
 def quick_test_run(
@@ -435,6 +437,7 @@ def quick_test_run(
     save_case: str | None,
     spec_source: str | None,
     allow_shell_hooks: bool = False,
+    verify_on_save: bool = False,
 ) -> None:
     """Execute one Explore goal and optionally save its passing recording."""
     creating = _context_operation(context) == "case.create"
@@ -499,8 +502,10 @@ def quick_test_run(
         project_directory=cwd,
         save_case=resolved_save_case,
         allow_shell_hooks=True if allow_shell_hooks else None,
+        verify_on_save=verify_on_save,
     )
     project_root = project_cfg.root_dir if project_cfg is not None else cwd
+    _emit_human_lifecycle_notice(context, platform=resolved_platform, project_cfg=project_cfg)
 
     if normalized_sandbox == "wsb":
         try:
@@ -573,7 +578,9 @@ def quick_test_run(
     try:
         progress.start()
         result = asyncio.run(run_quick_test(request, agent_factory=create_case_agent, event_sink=progress, check_cancelled=check_cancelled))
-        run_ok = result.status == "success" and getattr(result, "save_case_outcome", None) not in {"conflict", "naming_failed", "failed"}
+        verify_res = getattr(result, "verify_on_save", None)
+        verify_ok = verify_res is None or getattr(verify_res, "status", None) in {"success", "skipped"}
+        run_ok = result.status == "success" and getattr(result, "save_case_outcome", None) not in {"conflict", "naming_failed", "failed"} and verify_ok
         progress.finish(ok=run_ok)
         _emit_terminal(context, result.model_dump(mode="json"))
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -591,6 +598,9 @@ def quick_test_run(
         raise click.exceptions.Exit(_case_exit_code(result.status))
     if getattr(result, "save_case_outcome", None) in {"conflict", "naming_failed", "failed"}:
         raise click.exceptions.Exit(ExitCode.CASE_FAILED)
+    verify_res = getattr(result, "verify_on_save", None)
+    if verify_res is not None and getattr(verify_res, "status", None) not in {"success", "skipped"}:
+        raise click.exceptions.Exit(_case_exit_code(str(verify_res.status)))
 
 
 def _apply_host_sandbox_save_promotion(
@@ -766,6 +776,7 @@ def quick_test_replay(
     sandbox_spec = merged["sandbox_spec"]
 
     progress = _execution_progress(context)
+    _emit_human_lifecycle_notice(context, platform=effective_platform, project_cfg=project_cfg)
 
     suite_request = QuickTestSuiteReplayRequest(
         case_paths=[item.case_path for item in matched_cases],
@@ -1501,11 +1512,30 @@ def _inject_result_diagnosis(operation: str, value: object) -> object:
     return updated
 
 
+def _format_human_lifecycle_notice(*, platform: str, project_cfg: object | None) -> str:
+    platform_cfg = project_cfg.platform_config(platform) if project_cfg is not None else None  # type: ignore[union-attr]
+    effective_isolation = resolve_effective_isolation(None, getattr(platform_cfg, "isolation", None) if platform_cfg is not None else None)
+    inherited = format_inherited_lifecycle_comment(platform, getattr(platform_cfg, "case_lifecycle", None) if platform_cfg is not None else None)
+    if inherited is not None:
+        return f"Lifecycle: isolation={effective_isolation} | {inherited.removeprefix('# ')}"
+    return f"Lifecycle: isolation={effective_isolation} | inherited from fsq.yaml ({platform}): none"
+
+
+def _emit_human_lifecycle_notice(context: click.Context, *, platform: str, project_cfg: object | None) -> None:
+    if context.obj.get("output") != "human":
+        return
+    _safe_echo(_format_human_lifecycle_notice(platform=platform, project_cfg=project_cfg))
+
+
 def _machine_result_record(operation: str, payload: object) -> dict[str, object]:
     fields = payload if isinstance(payload, dict) else {}
     status = str(fields.get("status", "success"))
     save_failure = operation in {"quick-test.run", "case.create"} and status == "success" and fields.get("save_case_outcome") in {"conflict", "naming_failed", "failed"}
-    record = result_record(payload, operation=operation, status="failed" if save_failure else status, warnings=fields.get("warnings", []))
+    verify_obj = fields.get("verify_on_save") if isinstance(fields.get("verify_on_save"), dict) else None
+    verify_status = str(verify_obj.get("status")) if verify_obj and isinstance(verify_obj.get("status"), str) else None
+    verify_failure = operation in {"quick-test.run", "case.create"} and status == "success" and verify_status not in {None, "success", "skipped"}
+    effective_status = "failed" if save_failure else (verify_status if verify_failure and verify_status is not None else status)
+    record = result_record(payload, operation=operation, status=effective_status, warnings=fields.get("warnings", []))
     if save_failure and fields.get("save_case_outcome") == "conflict":
         record["error"] = {"code": "case.publication_conflict" if operation == "case.create" else "quick_test.save_case_conflict"}
     return record

@@ -573,6 +573,8 @@ class _RecordingCollector:
         starts_by_call_id: dict[str, RunEvent] = {}
         unpaired_starts: list[RunEvent] = []
         for event in events:
+            if event.payload.get("lifecycle_phase") in {"onCaseStart", "onCaseComplete"}:
+                continue
             if event.type == "tool_call_started":
                 if event.tool_call_id:
                     starts_by_call_id[event.tool_call_id] = event
@@ -837,6 +839,7 @@ def publish_recorded_case(
     case_name: str,
     publication_bytes: bytes | None = None,
     expected_candidate_sha256: str | None = None,
+    header_comment: str | None = None,
 ) -> tuple[Path | None, str]:
     """Publish a recording, or a verified host-safe derivative of a recovered recording."""
     recovered = publication_bytes is not None
@@ -878,7 +881,7 @@ def publish_recorded_case(
             context={"code": ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE},
         )
     case = case.model_copy(update={"config": case.config.model_copy(update={"name": name})})
-    content = FsqCaseSerializer(build_capability_registry(platform=platform).snapshot()).serialize(case)
+    content = FsqCaseSerializer(build_capability_registry(platform=platform).snapshot()).serialize(case, header_comment=header_comment)
     if candidate_path.read_bytes() != candidate_bytes:
         raise ConfigurationError("Recording source changed during publication.")
     outcome = "created"
@@ -1025,6 +1028,8 @@ def _commands_from_evidence(bundle, collector):
     commands = []
     mapping = []
     for result in bundle.steps:
+        if result.metadata.get("lifecycle_phase") in {"onCaseStart", "onCaseComplete"} or result.metadata.get("hook_origin") in {"config", "case"}:
+            continue
         invoke = next((phase for phase in result.phase_reports if phase.phase == "invoke"), None)
         if invoke is None:
             continue

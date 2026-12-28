@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Literal
 
+from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent._workspace_paths import resolve_workspace_cases_path
 from fsq_agent.case_dsl import FsqCaseLoader, FsqExecutableStepAdapter
 from fsq_agent.core import CapabilityRegistry, EvidenceRecorder, HarnessInterface, RuntimeSecretStore, StepRunner, StepSequenceRunner
@@ -33,6 +34,7 @@ from fsq_agent.models import (
     ConfigurationError,
     ExecutableStep,
     FsqCase,
+    FsqCaseConfig,
     FsqCaseHook,
     FsqCaseHookAction,
     FsqIsolationMode,
@@ -134,7 +136,7 @@ def cleanup_case_profile_dir(
     return False, detail
 
 
-def _configure_harness_isolation(
+def configure_harness_isolation(
     harness: object,
     *,
     isolation: FsqIsolationMode,
@@ -154,6 +156,36 @@ def _configure_harness_isolation(
         if callable(configure_profile):
             configure_profile(profile_dir)
             break
+
+
+_configure_harness_isolation = configure_harness_isolation
+
+
+def _dedupe_hooks(hooks: list[FsqCaseHook]) -> list[FsqCaseHook]:
+    seen: set[str] = set()
+    result: list[FsqCaseHook] = []
+    for hook in hooks:
+        key = json.dumps(hook.model_dump(mode="json", by_alias=True), sort_keys=True, ensure_ascii=False)
+        if key not in seen:
+            seen.add(key)
+            result.append(hook)
+    return result
+
+
+def merge_platform_case_lifecycle(base: object, platform_lifecycle: object | None) -> object:
+    """Merge fsq.yaml platform caseLifecycle into Settings.case_lifecycle without duplicating hooks."""
+    if platform_lifecycle is None:
+        return base
+    base_start = list(getattr(base, "on_case_start", []) or [])
+    base_complete = list(getattr(base, "on_case_complete", []) or [])
+    plat_start = list(getattr(platform_lifecycle, "on_case_start", []) or [])
+    plat_complete = list(getattr(platform_lifecycle, "on_case_complete", []) or [])
+    return base.model_copy(  # type: ignore[attr-defined]
+        update={
+            "on_case_start": _dedupe_hooks([*base_start, *plat_start]),
+            "on_case_complete": _dedupe_hooks([*plat_complete, *base_complete]),
+        }
+    )
 
 
 def _default_hook_timeout_seconds(phase: LifecyclePhase) -> float:
@@ -1389,3 +1421,170 @@ def _split_trailing_teardown_steps(steps: list[ExecutableStep]) -> tuple[list[Ex
 
 def _no_op() -> None:
     return None
+
+
+EXPLORE_PRE_START_LIFECYCLE_CONTEXT = (
+    "Prerequisite onCaseStart lifecycle hooks have already completed (the target application/window and isolated profile are ready). "
+    "Start directly from the current UI state to accomplish the user goal without repeating setup or relaunching unnecessarily."
+)
+
+
+class ExploreLifecycleSession:
+    """Coordinates fsq.yaml platform onCaseStart/onCaseComplete hooks for Explore (case create) parity."""
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        settings: Settings,
+        run_dir: Path,
+        run_id: str,
+        allow_shell_hooks: bool | None = None,
+        project_root: Path | None = None,
+        cancellation_check: CancellationCheck | None = None,
+    ) -> None:
+        self._task_id = task_id
+        self._settings = settings
+        self._run_dir = run_dir.resolve()
+        self._run_id = run_id
+        self._allow_shell_hooks = allow_shell_hooks
+        self._project_root = project_root
+        self._cancellation_check = cancellation_check or _no_op
+        self._virtual_case_path = (self._run_dir / "explore-root.fsq.yaml").resolve()
+        self._virtual_case = FsqCase(
+            path=self._virtual_case_path,
+            config=FsqCaseConfig(
+                schemaVersion="fsq.ai-test/v1",
+                name=task_id,
+                platform=settings.harness.platform,
+            ),
+            commands=[],
+        )
+        self._cases_by_path: dict[Path, FsqCase] = {self._virtual_case_path: self._virtual_case}
+        self._executor: _StrictLifecycleExecutor | None = None
+
+    @property
+    def has_start_hooks(self) -> bool:
+        return bool(self._settings.case_lifecycle.on_case_start)
+
+    @property
+    def has_complete_hooks(self) -> bool:
+        return bool(self._settings.case_lifecycle.on_case_complete)
+
+    @property
+    def has_any_hooks(self) -> bool:
+        return self.has_start_hooks or self.has_complete_hooks
+
+    @property
+    def requires_harness(self) -> bool:
+        hooks = [*self._settings.case_lifecycle.on_case_start, *self._settings.case_lifecycle.on_case_complete]
+        return any(action.action_name == "runCase" for hook in hooks for action in hook.actions)
+
+    def preflight(self) -> None:
+        if not self.has_any_hooks:
+            return
+        collected = collect_strict_lifecycle_cases(
+            case_path=self._virtual_case_path,
+            case=self._virtual_case,
+            settings=self._settings,
+            project_root=self._project_root,
+            allow_shell_hooks=self._allow_shell_hooks,
+        )
+        self._cases_by_path = {path.resolve(): loaded for path, loaded in collected}
+
+    def _ensure_executor(
+        self,
+        *,
+        recorder: EvidenceRecorder,
+        harness: HarnessInterface | None,
+        case_profile_dir: Path | None,
+        effective_isolation: FsqIsolationMode,
+    ) -> _StrictLifecycleExecutor:
+        if self._executor is not None:
+            return self._executor
+        registry = build_capability_registry(platform=self._settings.harness.platform)
+        snapshot = registry.snapshot()
+        secret_store = RuntimeSecretStore.from_settings(self._settings.runtime_secrets)
+        executor = _StrictLifecycleExecutor(
+            case_path=self._virtual_case_path,
+            case=self._virtual_case,
+            settings=self._settings,
+            harness=harness,  # type: ignore[arg-type]
+            output_dir=self._run_dir,
+            run_id=self._run_id,
+            registry=registry,
+            registry_snapshot=snapshot,
+            post_action_delay_seconds=self._settings.execution.post_action_delay_seconds,
+            runtime_secret_store=secret_store,
+            recorder=recorder,
+            resolve_steps=lambda steps, _case: list(steps),
+            resolved_steps_by_path={},
+            cases_by_path=dict(self._cases_by_path),
+            cancellation_check=self._cancellation_check,
+            allow_shell_hooks=self._allow_shell_hooks,
+            project_root=self._project_root,
+            platform_isolation=effective_isolation,
+        )
+        executor._case_profile_dir = case_profile_dir
+        executor._plan_case(self._virtual_case_path, self._virtual_case, (), None, ("root",))
+        executor._assert_shell_hooks_allowed()
+        self._executor = executor
+        return executor
+
+    def run_on_case_start(
+        self,
+        *,
+        recorder: EvidenceRecorder,
+        harness: HarnessInterface | None,
+        case_profile_dir: Path | None,
+        effective_isolation: FsqIsolationMode,
+    ) -> bool:
+        if not self.has_start_hooks:
+            return True
+        executor = self._ensure_executor(
+            recorder=recorder,
+            harness=harness,
+            case_profile_dir=case_profile_dir,
+            effective_isolation=effective_isolation,
+        )
+        return executor._execute_hooks(
+            self._virtual_case_path,
+            self._virtual_case,
+            "onCaseStart",
+            self._settings.case_lifecycle.on_case_start,
+            (self._virtual_case_path,),
+            hook_origin="config",
+            continue_after_failure=False,
+        )
+
+    def run_on_case_complete(
+        self,
+        *,
+        recorder: EvidenceRecorder,
+        harness: HarnessInterface | None,
+        case_profile_dir: Path | None,
+        effective_isolation: FsqIsolationMode,
+        ignore_cancellation: bool = False,
+    ) -> bool:
+        if not self.has_complete_hooks:
+            return True
+        executor = self._ensure_executor(
+            recorder=recorder,
+            harness=harness,
+            case_profile_dir=case_profile_dir,
+            effective_isolation=effective_isolation,
+        )
+        executor._completion_depth += 1
+        try:
+            return executor._execute_hooks(
+                self._virtual_case_path,
+                self._virtual_case,
+                "onCaseComplete",
+                self._settings.case_lifecycle.on_case_complete,
+                (self._virtual_case_path,),
+                hook_origin="config",
+                continue_after_failure=True,
+                ignore_cancellation=ignore_cancellation,
+            )
+        finally:
+            executor._completion_depth -= 1
