@@ -300,11 +300,19 @@ def test_lifecycle_preflight_blocks_run_shell_on_host_and_runs_with_allow_flag_a
         "}))\n",
         encoding="utf-8",
     )
-    py_exe = Path(sys.executable).as_posix()
-    script_cmd = f'"{py_exe}" scripts/dump_env.py "{out_file.as_posix()}"'
+    py_exe = str(sys.executable)
+    out_arg = str(out_file)
+    if sys.platform == "win32":
+        py_ps = py_exe.replace("'", "''")
+        out_ps = out_arg.replace("'", "''")
+        script_cmd = f"& '{py_ps}' scripts/dump_env.py '{out_ps}'"
+    else:
+        py_sh = py_exe.replace("'", "'\"'\"'")
+        out_sh = out_arg.replace("'", "'\"'\"'")
+        script_cmd = f"'{py_sh}' scripts/dump_env.py '{out_sh}'"
     case_path = cases_dir / "demo.fsq.yaml"
     case_path.write_text(
-        f"schemaVersion: fsq.ai-test/v1\nname: Demo\nplatform: android\nappId: com.example.app\nonCaseStart:\n  - runShell: '{script_cmd}'\n---\n- launchApp: {{}}\n",
+        f"schemaVersion: fsq.ai-test/v1\nname: Demo\nplatform: android\nappId: com.example.app\nonCaseStart:\n  - runShell: {json.dumps(script_cmd)}\n---\n- launchApp: {{}}\n",
         encoding="utf-8",
     )
     case = FsqCaseLoader().load_case(case_path)
