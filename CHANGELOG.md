@@ -4,6 +4,12 @@ All notable changes are documented here. FSQ follows Semantic Versioning after p
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-28
+
+- Add opt-in synchronous Azure Application Insights telemetry (`fsq_agent/telemetry/`) configured via `APPLICATIONINSIGHTS_CONNECTION_STRING` and optional `TELEMETRY_CUSTOM_PROPERTIES` for both Strict and Explore execution (`TestStepExecuted` step metrics and `TestCaseExecuted` case events), with host-side Windows Sandbox persisted-run reporting and guest environment isolation (#131).
+- Fix Windows `press_key` focus handling so `window.type_keys` passes `set_foreground=True` when the bound main window itself is foreground (`fg_hwnd == hwnd`) or `hwnd is None`, while keeping `set_foreground=False` when an authorized same-process popup/overlay is foreground (#123).
+- Refresh bilingual READMEs, Android/WSB showcase assets, GitHub Pages links and social preview metadata, and pin `actions/upload-pages-artifact` to `v5.0.1` (#124, #125, #126, #127, #128, #129, #130, #132).
+
 ## [0.5.5] - 2026-12-22
 
 - Update canonical repository URLs (`pyproject.toml` `[project.urls]`, `README.md`, `README.zh-CN.md`, `docs/getting-started.md`, `docs/getting-started.zh-CN.md`, and `.github/ISSUE_TEMPLATE/`) to `https://github.com/microsoft/FSQ`, and add PEP 740 PyPI publish provenance attestations (`astral-sh/attest-action` with `uv publish --trusted-publishing always`) to `.github/workflows/release.yml`.
