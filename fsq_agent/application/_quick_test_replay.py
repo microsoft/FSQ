@@ -50,7 +50,7 @@ from fsq_agent.application.runs import _contained_existing
 from fsq_agent.case_dsl import FsqCaseLoader, is_fsq_case_file
 from fsq_agent.config import ProjectConfig, Settings, load_platform_settings, load_project_config, load_windows_application_catalogue, merge_launch_args
 from fsq_agent.environments import PlatformRuntimeService
-from fsq_agent.execution import RunLifecycleService, load_run_metadata
+from fsq_agent.execution import RunLifecycleService, load_run_metadata, merge_platform_case_lifecycle
 from fsq_agent.models import (
     AndroidTarget,
     ConfigurationError,
@@ -278,12 +278,7 @@ def replay_quick_test(
     settings = load_platform_settings(platform, user_config_root=request.user_config_root, load_provider=False)
     _bind_runtime_paths(settings, quick_test_root, case_path.parent)
     if platform_cfg is not None and platform_cfg.case_lifecycle is not None:
-        settings.case_lifecycle = settings.case_lifecycle.model_copy(
-            update={
-                "on_case_start": [*settings.case_lifecycle.on_case_start, *platform_cfg.case_lifecycle.on_case_start],
-                "on_case_complete": [*platform_cfg.case_lifecycle.on_case_complete, *settings.case_lifecycle.on_case_complete],
-            }
-        )
+        settings.case_lifecycle = merge_platform_case_lifecycle(settings.case_lifecycle, platform_cfg.case_lifecycle)  # type: ignore[assignment]
     physical_ios = False
     android_serial: str | None = None
     ios_udid: str | None = None

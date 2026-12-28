@@ -10,12 +10,16 @@ from .deterministic import (
 )
 from .dynamic import DynamicExecutionRequest, DynamicExecutionResult, DynamicExecutionService
 from .lifecycle import (
+    EXPLORE_PRE_START_LIFECYCLE_CONTEXT,
+    ExploreLifecycleSession,
     LifecycleExecutionRequest,
     LifecycleExecutionResult,
     LifecycleExecutionService,
     cleanup_case_profile_dir,
     collect_strict_lifecycle_cases,
+    configure_harness_isolation,
     create_case_profile_dir,
+    merge_platform_case_lifecycle,
     resolve_effective_isolation,
     run_strict_lifecycle_case,
 )
@@ -36,12 +40,14 @@ from .runs import (
 )
 
 __all__ = [
+    "EXPLORE_PRE_START_LIFECYCLE_CONTEXT",
     "DeterministicExecutionRequest",
     "DeterministicExecutionResult",
     "DeterministicExecutionService",
     "DynamicExecutionRequest",
     "DynamicExecutionResult",
     "DynamicExecutionService",
+    "ExploreLifecycleSession",
     "LifecycleExecutionRequest",
     "LifecycleExecutionResult",
     "LifecycleExecutionService",
@@ -57,8 +63,10 @@ __all__ = [
     "allocate_run",
     "cleanup_case_profile_dir",
     "collect_strict_lifecycle_cases",
+    "configure_harness_isolation",
     "create_case_profile_dir",
     "load_run_metadata",
+    "merge_platform_case_lifecycle",
     "publish_recorded_case",
     "resolve_effective_isolation",
     "run_fsq_core_case",

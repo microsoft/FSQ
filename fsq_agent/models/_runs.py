@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ._fsq import FsqIsolationMode
 from ._task import StepResult, Task, VerificationResult
 
 SafeText = str | None
@@ -155,6 +156,10 @@ class RunExecutionContext(BaseModel):
     workspace_name: str = ""
     provenance: dict[str, Any] = Field(default_factory=dict)
     capture_action_before: bool = False
+    isolation: FsqIsolationMode = "clean"
+    case_profile_dir: Path | None = Field(default=None, exclude=True)
+    pre_start_lifecycle_context: str | None = None
+    shared_harness: Any = Field(default=None, exclude=True, repr=False)
 
 
 class DynamicAgentOutcome(BaseModel):

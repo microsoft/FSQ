@@ -12,6 +12,7 @@ from fsq_agent.models import (
     AndroidDevice,
     AndroidTarget,
     ExternalPopupSettings,
+    FsqIsolationMode,
     IOSDevice,
     IOSTarget,
     MacOSTarget,
@@ -70,6 +71,7 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     project_directory: Path | None = None
     save_case: str | bool | None = None
     allow_shell_hooks: bool | None = None
+    verify_on_save: bool = False
 
     @field_validator("secret_env")
     @classmethod
@@ -164,6 +166,31 @@ class QuickTestPrepareResult(BaseModel):
     windows_preset_id: str | None = None
     project_root: Path | None = None
     save_case: str | bool | None = None
+    platform_isolation: FsqIsolationMode | None = None
+    allow_shell_hooks: bool | None = None
+    inherited_lifecycle_comment: str | None = None
+    verify_on_save: bool = False
+    request_app: str | None = Field(default=None, exclude=True)
+    request_url: str | None = Field(default=None, exclude=True)
+    request_launch_args: list[str] = Field(default_factory=list, exclude=True)
+    request_window_title_re: str | None = Field(default=None, exclude=True)
+    request_external_popups: ExternalPopupSettings | None = Field(default=None, exclude=True)
+    request_secret_env: list[str] = Field(default_factory=list, exclude=True)
+    user_config_root: Path | None = Field(default=None, exclude=True)
+
+
+class QuickTestVerifyOnSaveResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    status: Literal["success", "failed", "inconclusive", "cancelled", "error", "skipped"]
+    summary: str
+    run_id: str | None = None
+    case_path: Path | None = None
+    duration_ms: int | None = None
+    report_path: Path | None = None
+    execution_result_path: Path | None = None
+    evidence_manifest_path: Path | None = None
+    diagnosis: "QuickTestDiagnosis | None" = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class QuickTestRunResult(BaseModel):
@@ -185,6 +212,7 @@ class QuickTestRunResult(BaseModel):
     recording_draft: bool | None = None
     saved_case_path: Path | None = None
     save_case_outcome: Literal["created", "unchanged", "conflict", "skipped", "naming_failed", "failed"] | None = None
+    verify_on_save: QuickTestVerifyOnSaveResult | None = None
     diagnosis: "QuickTestDiagnosis | None" = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -470,6 +498,7 @@ class QuickTestDiagnosis(BaseModel):
     report_path: str | None = None
 
 
+QuickTestVerifyOnSaveResult.model_rebuild()
 QuickTestRunResult.model_rebuild()
 QuickTestReplayResult.model_rebuild()
 QuickTestSuiteReplayResult.model_rebuild()

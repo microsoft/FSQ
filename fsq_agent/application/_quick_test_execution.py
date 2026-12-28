@@ -13,11 +13,17 @@ from fsq_agent.ai_services import build_quick_test_case_naming_analyzer
 from fsq_agent.application._quick_test import prepare_quick_test, resolve_explicit_save_destination
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_run_diagnosis
 from fsq_agent.application._result_summary import _safe_encoded_values, _safe_text, primary_summary
-from fsq_agent.application.contracts.quick_test import QuickTestPrepareRequest, QuickTestPrepareResult, QuickTestRunResult
+from fsq_agent.application.contracts.quick_test import (
+    QuickTestPrepareRequest,
+    QuickTestPrepareResult,
+    QuickTestReplayRequest,
+    QuickTestRunResult,
+    QuickTestVerifyOnSaveResult,
+)
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.application.doctor import diagnose_platform_settings
-from fsq_agent.case_dsl import FsqCaseLoader
-from fsq_agent.config import resolve_run_store_root, validate_runtime_settings
+from fsq_agent.case_dsl import FsqCaseLoader, format_inherited_lifecycle_comment
+from fsq_agent.config import load_project_config, resolve_run_store_root, validate_runtime_settings
 from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, load_run_metadata, publish_recorded_case
 from fsq_agent.models import ConfigurationError, Task, VerificationResult
 from fsq_agent.telemetry import create_telemetry_reporter
@@ -122,6 +128,9 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
                 quick_test_target_id=prepared.target_id,
                 quick_test_application=prepared.application,
                 windows_preset_id=prepared.windows_preset_id,
+                platform_isolation=prepared.platform_isolation,
+                allow_shell_hooks=prepared.allow_shell_hooks,
+                project_root=prepared.project_root,
             )
         )
     except (asyncio.CancelledError, KeyboardInterrupt, Exception) as error:
@@ -207,6 +216,16 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
             recording=recording,
         )
         warnings.extend(safe(item) for item in save_warnings)
+    verify_on_save_result: QuickTestVerifyOnSaveResult | None = None
+    if prepared.verify_on_save:
+        verify_on_save_result = await _run_verify_on_save(
+            prepared=prepared,
+            saved_case_path=saved_case_path,
+            save_case_outcome=save_case_outcome,
+            event_sink=event_sink,
+            check_cancelled=check_cancelled,
+            safe=safe,
+        )
     final_summary = safe(primary_summary(result))
     run_diagnosis = build_quick_test_run_diagnosis(
         status=result.status,
@@ -232,8 +251,84 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         recording_draft=recording.draft if recording else None,
         saved_case_path=saved_case_path,
         save_case_outcome=save_case_outcome,  # type: ignore[arg-type]
+        verify_on_save=verify_on_save_result,
         diagnosis=run_diagnosis,
         warnings=warnings,
+    )
+
+
+async def _run_verify_on_save(
+    *,
+    prepared: QuickTestPrepareResult,
+    saved_case_path: Path | None,
+    save_case_outcome: str | None,
+    event_sink,
+    check_cancelled: Callable[[], None] | None,
+    safe: Callable[[object], str],
+) -> QuickTestVerifyOnSaveResult:
+    if saved_case_path is None or save_case_outcome not in {"created", "unchanged"}:
+        return QuickTestVerifyOnSaveResult(
+            status="skipped",
+            summary="Verify-on-save skipped because no Case was saved.",
+            case_path=saved_case_path,
+        )
+    await _emit(
+        event_sink,
+        {
+            "phase": "verifying",
+            "message": f"Running cold strict replay verification for {saved_case_path.name}...",
+            "case_path": str(saved_case_path),
+        },
+    )
+    from fsq_agent.application._quick_test_replay import replay_quick_test
+
+    project_root = (prepared.project_root or saved_case_path.parent).resolve()
+    replay_device: str | None = None
+    if prepared.platform in {"android", "ios", "web"} and prepared.target_id and prepared.target_id != f"{prepared.platform}-app":
+        replay_device = prepared.target_id
+    replay_request = QuickTestReplayRequest(
+        case_path=saved_case_path,
+        current_directory=project_root,
+        app=prepared.request_app,
+        device=replay_device,
+        url=prepared.request_url if prepared.platform == "web" else None,
+        launch_args=list(prepared.request_launch_args) if prepared.platform == "windows" else [],
+        window_title_re=prepared.request_window_title_re if prepared.platform == "windows" else None,
+        external_popups=prepared.request_external_popups if prepared.platform == "windows" else None,
+        secret_env=list(prepared.request_secret_env),
+        user_config_root=prepared.user_config_root,
+        allow_shell_hooks=prepared.allow_shell_hooks,
+    )
+
+    def _cancel_flag() -> bool:
+        if check_cancelled is None:
+            return False
+        try:
+            check_cancelled()
+        except BaseException:  # noqa: BLE001
+            return True
+        return False
+
+    try:
+        replay_result = replay_quick_test(replay_request, cancel_check=_cancel_flag if check_cancelled is not None else None)
+    except ApplicationError as exc:
+        return QuickTestVerifyOnSaveResult(
+            status="error",
+            summary=safe(exc.message),
+            case_path=saved_case_path,
+            warnings=[exc.code.value],
+        )
+    return QuickTestVerifyOnSaveResult(
+        status=replay_result.status,
+        summary=safe(replay_result.summary),
+        run_id=replay_result.run_id,
+        case_path=replay_result.case_path,
+        duration_ms=replay_result.duration_ms,
+        report_path=replay_result.report_path,
+        execution_result_path=replay_result.execution_result_path,
+        evidence_manifest_path=replay_result.evidence_manifest_path,
+        diagnosis=replay_result.diagnosis,
+        warnings=[safe(item) for item in replay_result.warnings],
     )
 
 
@@ -307,6 +402,7 @@ def _promote_quick_test_case(
             destination_directory=destination_dir,
             platform=settings.harness.platform,
             case_name=case_slug,
+            header_comment=prepared.inherited_lifecycle_comment,
         )
     except ConfigurationError as exc:
         code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
@@ -381,6 +477,13 @@ def promote_recorded_quick_test_candidate(
             )
         except (ConfigurationError, ValueError):
             return None, "failed", ["quick_test.save_invalid_destination"]
+    header_comment: str | None = None
+    try:
+        project_cfg = load_project_config(resolved_project_root)
+        platform_cfg = project_cfg.platform_config(platform) if project_cfg is not None else None
+        header_comment = format_inherited_lifecycle_comment(platform, platform_cfg.case_lifecycle if platform_cfg is not None else None)
+    except ConfigurationError:
+        header_comment = None
     try:
         published_path, outcome = publish_recorded_case(
             candidate_path=candidate_path,
@@ -389,6 +492,7 @@ def promote_recorded_quick_test_candidate(
             case_name=case_slug,
             publication_bytes=publication_bytes,
             expected_candidate_sha256=expected_candidate_sha256,
+            header_comment=header_comment,
         )
     except ConfigurationError as exc:
         code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None

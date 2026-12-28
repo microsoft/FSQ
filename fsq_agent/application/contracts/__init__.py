@@ -45,6 +45,7 @@ from fsq_agent.application.contracts.quick_test import (
     QuickTestSuiteReplayRequest,
     QuickTestSuiteReplayResult,
     QuickTestTargetSpec,
+    QuickTestVerifyOnSaveResult,
 )
 from fsq_agent.application.contracts.runs import (
     ExportRunReportRequest,
@@ -130,6 +131,7 @@ __all__ = [
     "QuickTestSuiteReplayRequest",
     "QuickTestSuiteReplayResult",
     "QuickTestTargetSpec",
+    "QuickTestVerifyOnSaveResult",
     "ReadRunLogsRequest",
     "ReadRunLogsResult",
     "ResolveRunArtifactRequest",

@@ -17,12 +17,13 @@ from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from fsq_agent.agent import Verifier
-from fsq_agent.core import RuntimeSecretStore
+from fsq_agent.core import ArtifactStore, HarnessFactory, HarnessInterface, RuntimeSecretStore
 from fsq_agent.core.evidence import EvidenceRecorder
 from fsq_agent.models import (
     ConfigurationError,
     DynamicAgentOutcome,
     EvidenceBundle,
+    FsqIsolationMode,
     ReportArtifact,
     ReportGenerationError,
     RunEvent,
@@ -33,10 +34,19 @@ from fsq_agent.models import (
     RunSource,
     TaskResult,
     ToolExecutionError,
+    VerificationResult,
 )
 from fsq_agent.observation import ExecutionLogger
 from fsq_agent.report import ReportGenerator, RunReportService
 
+from .lifecycle import (
+    EXPLORE_PRE_START_LIFECYCLE_CONTEXT,
+    ExploreLifecycleSession,
+    cleanup_case_profile_dir,
+    configure_harness_isolation,
+    create_case_profile_dir,
+    resolve_effective_isolation,
+)
 from .recording import RecordingResult, RecordingService
 from .runs import RunLifecycleService, allocate_run, transition_run
 
@@ -67,6 +77,10 @@ class DynamicExecutionRequest:
     quick_test_target_id: str | None = None
     quick_test_application: str | None = None
     windows_preset_id: str | None = None
+    platform_isolation: FsqIsolationMode | None = None
+    allow_shell_hooks: bool | None = None
+    project_root: Path | None = None
+    harness_factory: Callable[[str], HarnessInterface] | None = None
 
 
 @dataclass(frozen=True)
@@ -183,13 +197,103 @@ class DynamicExecutionService:
             metadata = lifecycle.snapshot_sources(
                 run_dir, metadata, sources={"goal": request.task.planning_reference_text or request.task.description}, secret_values=secret_values, configuration=configuration
             )
+            effective_isolation = resolve_effective_isolation(None, request.platform_isolation)
+            lifecycle_session = ExploreLifecycleSession(
+                task_id=safe_task.id,
+                settings=settings,
+                run_dir=run_dir,
+                run_id=metadata.run_id,
+                allow_shell_hooks=request.allow_shell_hooks,
+                project_root=request.project_root,
+                cancellation_check=check_cancellation,
+            )
+            lifecycle_session.preflight()
             metadata = transition_run(run_dir, metadata, "running")
             lifecycle.heartbeat(run_dir)
             heartbeat = asyncio.create_task(self._heartbeat(run_dir))
-            recorder = EvidenceRecorder(run_id=metadata.run_id, output_dir=run_dir, secret_values=secret_values)
-            context = lifecycle.context(run_dir, metadata)
-            outcome = await self._agent.run_in_context(safe_task, context, relay, evidence_sink=recorder, cancellation_check=check_cancellation)
-            _validate_outcome_identity(outcome, safe_task)
+            recorder = EvidenceRecorder(
+                run_id=metadata.run_id,
+                output_dir=run_dir,
+                metadata={"isolation": effective_isolation},
+                secret_values=secret_values,
+            )
+            has_lifecycle_override = lifecycle_session.has_any_hooks or request.platform_isolation is not None or request.project_root is not None
+            case_profile_dir: Path | None = create_case_profile_dir(safe_task.id) if (has_lifecycle_override and effective_isolation == "clean") else None
+            shared_harness: HarnessInterface | None = None
+            interrupted_for_complete = False
+            try:
+                if lifecycle_session.requires_harness:
+                    if request.harness_factory is not None:
+                        shared_harness = request.harness_factory(metadata.run_id)
+                    else:
+                        shared_harness = HarnessFactory().create_harness(
+                            platform=settings.harness.platform,
+                            harness_settings=settings.harness,
+                            artifact_store=ArtifactStore(run_dir, secret_values=secret_values),
+                            runtime_secret_settings=settings.runtime_secrets,
+                            app_id=settings.harness.android.app_id if settings.harness.platform == "android" else None,
+                            serial=settings.harness.android.serial if settings.harness.platform == "android" else None,
+                            bundle_id=(settings.harness.ios.bundle_id if settings.harness.platform == "ios" else settings.harness.macos.bundle_id if settings.harness.platform == "macos" else None),
+                            udid=settings.harness.ios.udid if settings.harness.platform == "ios" else None,
+                        )
+                    configure_harness_isolation(shared_harness, isolation=effective_isolation, profile_dir=case_profile_dir)
+                start_ok = lifecycle_session.run_on_case_start(
+                    recorder=recorder,
+                    harness=shared_harness,
+                    case_profile_dir=case_profile_dir,
+                    effective_isolation=effective_isolation,
+                )
+                if not start_ok:
+                    outcome = DynamicAgentOutcome(
+                        task=safe_task,
+                        steps=[],
+                        verification=VerificationResult(
+                            status="failed",
+                            summary="Prerequisite onCaseStart lifecycle hook failed before Explore Agent started.",
+                            diagnostics=["lifecycle_start_failed"],
+                        ),
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                    )
+                else:
+                    pre_start_context = EXPLORE_PRE_START_LIFECYCLE_CONTEXT if lifecycle_session.has_start_hooks else None
+                    context = lifecycle.context(run_dir, metadata)
+                    if has_lifecycle_override:
+                        context = context.model_copy(
+                            update={
+                                "isolation": effective_isolation,
+                                "case_profile_dir": case_profile_dir,
+                                "pre_start_lifecycle_context": pre_start_context,
+                                "shared_harness": shared_harness,
+                            }
+                        )
+                    outcome = await self._agent.run_in_context(safe_task, context, relay, evidence_sink=recorder, cancellation_check=check_cancellation)
+                    _validate_outcome_identity(outcome, safe_task)
+            except BaseException:
+                interrupted_for_complete = True
+                raise
+            finally:
+                with suppress(Exception):
+                    lifecycle_session.run_on_case_complete(
+                        recorder=recorder,
+                        harness=shared_harness,
+                        case_profile_dir=case_profile_dir,
+                        effective_isolation=effective_isolation,
+                        ignore_cancellation=interrupted_for_complete,
+                    )
+                if shared_harness is not None:
+                    with suppress(Exception):
+                        configure_harness_isolation(shared_harness, isolation=effective_isolation, profile_dir=None)
+                    with suppress(Exception):
+                        shared_harness.close()
+                if case_profile_dir is not None:
+                    cleaned, cleanup_error = cleanup_case_profile_dir(case_profile_dir)
+                    if not cleaned:
+                        logging.getLogger(__name__).warning("Case profile cleanup failed for %s (%s)", safe_task.id, cleanup_error)
+                        raw_meta = getattr(recorder, "metadata", None)
+                        if isinstance(raw_meta, dict):
+                            raw_meta["profile_cleanup_failed"] = True
+                            if cleanup_error:
+                                raw_meta["profile_cleanup_error"] = cleanup_error[:300]
             check_cancellation()
             in_memory_bundle = recorder.build_bundle()
             if not in_memory_bundle.steps and not in_memory_bundle.events and not in_memory_bundle.planned_steps and not (run_dir / "evidence-manifest.json").is_file():
