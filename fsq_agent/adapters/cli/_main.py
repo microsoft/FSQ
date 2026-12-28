@@ -433,8 +433,8 @@ def quick_test_run(
     sandbox: str | None,
     secret_envs: tuple[str, ...],
     save_case: str | None,
-    allow_shell_hooks: bool,
     spec_source: str | None,
+    allow_shell_hooks: bool = False,
 ) -> None:
     """Execute one Explore goal and optionally save its passing recording."""
     creating = _context_operation(context) == "case.create"
@@ -689,9 +689,9 @@ def quick_test_replay(
     url: str | None,
     sandbox: str | None,
     secret_envs: tuple[str, ...],
-    allow_shell_hooks: bool,
     spec_source: str | None,
     suggest: bool = False,
+    allow_shell_hooks: bool = False,
 ) -> None:
     """Strictly replay Case files and directories without modifying them."""
     testing = _context_operation(context) == "case.test"
