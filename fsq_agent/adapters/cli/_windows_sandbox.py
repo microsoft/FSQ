@@ -710,7 +710,7 @@ def _execute_in_locked_sandbox(
         if artifacts_recorded:
             suite_exports = _publish_suite_exports(spec, terminal_record, staging_dir, path_rebases)
             harvest_artifacts(staging_root, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports)
-            _emit_sandbox_strict_telemetry(spec, terminal_record, host_user_root=host_user_root)
+            _emit_sandbox_run_telemetry(spec, terminal_record, host_user_root=host_user_root)
         if spec.recover_candidate or spec.save_case not in (None, False):
             recovered_candidate = _recover_sandbox_recorded_case(
                 host_mount_root=host_mount_root,
@@ -756,13 +756,13 @@ def _extract_sandbox_run_ids(terminal_record: dict[str, object] | None) -> list[
     return run_ids
 
 
-def _emit_sandbox_strict_telemetry(
+def _emit_sandbox_run_telemetry(
     spec: SandboxCommandSpec,
     terminal_record: dict[str, object] | None,
     *,
     host_user_root: Path,
 ) -> None:
-    if spec.kind not in {"case_test", "quick_test_replay"}:
+    if spec.kind not in {"case_test", "quick_test_replay", "case_create", "quick_test_run"}:
         return
     run_ids = _extract_sandbox_run_ids(terminal_record)
     if not run_ids:
@@ -1095,7 +1095,7 @@ def _execute_attached(
                 # The mirror is quiescent now but harvesting may clear it before reporting a failure.
                 diagnostic_run_id = _corroborated_run_id(mirror, last_run_id)
                 harvest_artifacts(lease.staging_dir, rebase_artifact=_copy_run_artifact, suite_exports=suite_exports, diagnose_io=True)
-                _emit_sandbox_strict_telemetry(spec, status_result, host_user_root=host_user_root)
+                _emit_sandbox_run_telemetry(spec, status_result, host_user_root=host_user_root)
             if healthy and sys.exception() is not None:
                 _cleanup_staging_dir_best_effort(staging_dir)
         except _ArtifactFinalizationError as exc:

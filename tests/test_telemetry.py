@@ -15,8 +15,9 @@ if TYPE_CHECKING:
 
     import pytest
 
-from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, _emit_sandbox_strict_telemetry
+from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, _emit_sandbox_run_telemetry
 from fsq_agent.adapters.cli._wsb_guest import _merge_child_environment
+from fsq_agent.application._quick_test_execution import _emit_explore_run_telemetry
 from fsq_agent.core.runner import StepRunner
 from fsq_agent.models import (
     ExecutableStep,
@@ -411,7 +412,7 @@ def test_wsb_host_emits_persisted_strict_run_telemetry(tmp_path: Path, monkeypat
         output_format="human",
         non_interactive=True,
     )
-    _emit_sandbox_strict_telemetry(spec, {"type": "result", "result": {"run_id": run_id}}, host_user_root=tmp_path)
+    _emit_sandbox_run_telemetry(spec, {"type": "result", "result": {"run_id": run_id}}, host_user_root=tmp_path)
 
     assert len(captured) == 2  # 1 executed leaf step + 1 case event
     assert captured[0]["data"]["baseType"] == "MetricData"
@@ -422,7 +423,36 @@ def test_wsb_host_emits_persisted_strict_run_telemetry(tmp_path: Path, monkeypat
     assert captured[1]["data"]["baseData"]["properties"]["CaseName"] == "guid-case-wsb"
     assert captured[1]["data"]["baseData"]["properties"]["SandboxBackend"] == "wsb"
 
-    # Explore commands must not emit telemetry
+    # Explore commands (case_create / quick_test_run) also emit telemetry with CaseName="" and never Goal text
+    explore_run_id = "explore-goal-20261228T030000Z-123456"
+    explore_dir = tmp_path / "quick-test" / ".fsq" / "runs" / "windows" / explore_run_id
+    explore_dir.mkdir(parents=True)
+    explore_metadata = RunMetadata(
+        run_id=explore_run_id,
+        workspace={"name": "quick-test"},
+        platform="windows",
+        mode="explore",
+        status="success",
+        started_at=datetime.now(UTC),
+        source=RunSource(kind="goal", goal_summary="private goal text that must never be uploaded"),
+    )
+    explore_result = RunExecutionResult(
+        run_id=explore_run_id,
+        platform="windows",
+        mode="explore",
+        outcome="success",
+        summary="Passed.",
+        counts=RunStepCounts(total=1, attempt_count=1, passed=1),
+        verification={"status": "success", "summary": "Verified."},
+        evidence={"status": "complete", "required_missing": 0, "failed": 0},
+        duration_ms=5100,
+        steps=[
+            {"step_id": "s1", "action_name": "click_on", "kind": "action", "status": "passed", "duration_ms": 800, "metadata": {}},
+        ],
+    )
+    (explore_dir / "run.json").write_text(explore_metadata.model_dump_json(), encoding="utf-8")
+    (explore_dir / "execution-result.json").write_text(explore_result.model_dump_json(), encoding="utf-8")
+
     captured.clear()
     explore_spec = SandboxCommandSpec(
         kind="case_create",
@@ -430,5 +460,67 @@ def test_wsb_host_emits_persisted_strict_run_telemetry(tmp_path: Path, monkeypat
         output_format="human",
         non_interactive=True,
     )
-    _emit_sandbox_strict_telemetry(explore_spec, {"type": "result", "result": {"run_id": run_id}}, host_user_root=tmp_path)
-    assert captured == []
+    _emit_sandbox_run_telemetry(explore_spec, {"type": "result", "result": {"run_id": explore_run_id}}, host_user_root=tmp_path)
+    assert len(captured) == 2
+    assert captured[0]["data"]["baseData"]["properties"]["ExecutionMode"] == "explore"
+    assert captured[0]["data"]["baseData"]["properties"]["SandboxBackend"] == "wsb"
+    assert captured[0]["data"]["baseData"]["properties"]["CaseName"] == ""
+    assert captured[1]["data"]["baseData"]["properties"]["ExecutionMode"] == "explore"
+    assert captured[1]["data"]["baseData"]["properties"]["SandboxBackend"] == "wsb"
+    assert captured[1]["data"]["baseData"]["properties"]["CaseName"] == ""
+    assert "private goal text" not in json.dumps(captured)
+
+
+def test_direct_explore_emits_persisted_run_telemetry_without_goal_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id = "explore-direct-20261228T031000Z-654321"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir(parents=True)
+    metadata = RunMetadata(
+        run_id=run_id,
+        workspace={"name": "quick-test"},
+        platform="windows",
+        mode="explore",
+        status="success",
+        started_at=datetime.now(UTC),
+        source=RunSource(kind="goal", goal_summary="confidential prompt text"),
+    )
+    execution_result = RunExecutionResult(
+        run_id=run_id,
+        platform="windows",
+        mode="explore",
+        outcome="success",
+        summary="Passed.",
+        counts=RunStepCounts(total=1, attempt_count=1, passed=1),
+        verification={"status": "success", "summary": "Verified."},
+        evidence={"status": "complete", "required_missing": 0, "failed": 0},
+        duration_ms=3300,
+        steps=[
+            {"step_id": "s1", "action_name": "launch_app", "kind": "action", "status": "passed", "duration_ms": 1100, "metadata": {}},
+        ],
+    )
+    (run_dir / "run.json").write_text(metadata.model_dump_json(), encoding="utf-8")
+    (run_dir / "execution-result.json").write_text(execution_result.model_dump_json(), encoding="utf-8")
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8"))[0])
+        return httpx.Response(200)
+
+    monkeypatch.setenv("APPLICATIONINSIGHTS_CONNECTION_STRING", _SAMPLE_CONN)
+    monkeypatch.setattr(
+        "fsq_agent.application._quick_test_execution.create_telemetry_reporter",
+        lambda: create_telemetry_reporter(http_client=httpx.Client(transport=httpx.MockTransport(handler))),
+    )
+
+    _emit_explore_run_telemetry(run_dir)
+    assert len(captured) == 2
+    assert captured[0]["data"]["baseType"] == "MetricData"
+    assert captured[0]["data"]["baseData"]["properties"]["ExecutionMode"] == "explore"
+    assert captured[0]["data"]["baseData"]["properties"]["SandboxBackend"] == "none"
+    assert captured[0]["data"]["baseData"]["properties"]["CaseName"] == ""
+    assert captured[1]["data"]["baseType"] == "EventData"
+    assert captured[1]["data"]["baseData"]["properties"]["ExecutionMode"] == "explore"
+    assert captured[1]["data"]["baseData"]["properties"]["SandboxBackend"] == "none"
+    assert captured[1]["data"]["baseData"]["properties"]["CaseName"] == ""
+    assert "confidential prompt text" not in json.dumps(captured)
