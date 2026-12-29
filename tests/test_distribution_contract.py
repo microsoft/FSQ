@@ -17,6 +17,16 @@ from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
 EXACT_REQUIREMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?==[^;\s]+(?:\s*;.*)?$")
+SKILL_RESOURCES = (
+    "fsq_agent/resources/skills/fsq/SKILL.md",
+    "fsq_agent/resources/skills/fsq/references/windows.md",
+    "fsq_agent/resources/skills/fsq/references/web.md",
+    "fsq_agent/resources/skills/fsq/references/mobile-and-macos.md",
+    "fsq_agent/resources/skills/fsq/references/install-and-upgrade.md",
+    "fsq_agent/resources/skills/fsq/references/provider-setup.md",
+    "fsq_agent/resources/skills/fsq/references/knowledge-and-drift-triage.md",
+    "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
+)
 
 
 def _load_workflow(name: str) -> tuple[str, dict[str, Any]]:
@@ -173,10 +183,23 @@ def test_release_workflow_is_manual_safe_and_uses_oidc_trusted_publishing() -> N
     for command in (
         "python -m venv",
         'python -c "import fsq_agent"',
+        "& $fsq --output json --non-interactive init --agent skill",
         "fsq",
         "fsq-agent",
     ):
         assert command in install_smoke_commands
+    for skill_rel in (
+        "SKILL.md",
+        "references/windows.md",
+        "references/web.md",
+        "references/mobile-and-macos.md",
+        "references/install-and-upgrade.md",
+        "references/provider-setup.md",
+        "references/knowledge-and-drift-triage.md",
+        "assets/getting-started.web.fsq.yaml",
+    ):
+        assert skill_rel in install_smoke_commands
+    assert "references/platform-and-sandbox.md" not in install_smoke_commands
     assert "load_platform_settings" in install_smoke_commands
     verify = workflow["jobs"]["verify"]
     assert any(step.get("uses", "").startswith("actions/upload-artifact@") for step in verify["steps"])
@@ -193,9 +216,22 @@ def test_release_workflow_is_manual_safe_and_uses_oidc_trusted_publishing() -> N
         "tests/test_distribution_contract.py",
         '"$RUNNER_TEMP/fsq-release-smoke/bin/fsq" --help',
         '"$RUNNER_TEMP/fsq-release-smoke/bin/fsq-agent" --help',
+        '"$RUNNER_TEMP/fsq-release-smoke/bin/fsq" --output json --non-interactive init --agent skill',
         "load_platform_settings",
     ):
         assert command in commands
+    for skill_rel in (
+        "SKILL.md",
+        "references/windows.md",
+        "references/web.md",
+        "references/mobile-and-macos.md",
+        "references/install-and-upgrade.md",
+        "references/provider-setup.md",
+        "references/knowledge-and-drift-triage.md",
+        "assets/getting-started.web.fsq.yaml",
+    ):
+        assert skill_rel in commands
+    assert "references/platform-and-sandbox.md" not in commands
     assert "uv sync --extra dev --reinstall-package fsq-agent" in commands
     assert "--frozen" not in commands
     assert "--locked" not in commands
@@ -241,6 +277,7 @@ def test_release_install_smoke_checks_every_native_command_exit() -> None:
         "& $fsq --version",
         "& $fsqAgent --help",
         "& $fsqAgent --version",
+        "& $fsq --output json --non-interactive init --agent skill",
         "$resourceSmoke | & $python -",
     ):
         command_index = lines.index(command)
@@ -291,17 +328,13 @@ def test_sdist_uses_tracked_package_runtime_resources() -> None:
         ROOT / "fsq_agent/resources/skills/macos-harness.md",
         ROOT / "fsq_agent/resources/skills/ios-harness.md",
         ROOT / "fsq_agent/resources/skills/automation-basics.md",
-        ROOT / "fsq_agent/resources/skills/fsq/SKILL.md",
-        ROOT / "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
+        *(ROOT / resource for resource in SKILL_RESOURCES),
     ):
         assert path.is_file()
 
 
 def test_canonical_skill_resources_are_checked_out_with_lf() -> None:
-    resources = (
-        "fsq_agent/resources/skills/fsq/SKILL.md",
-        "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
-    )
+    resources = SKILL_RESOURCES
     result = subprocess.run(  # noqa: S603 - Fixed Git query against repository-owned paths.
         ["git", "check-attr", "-z", "text", "eol", "--", *resources],  # noqa: S607 - Git is provided by CI.
         cwd=ROOT,
@@ -315,6 +348,7 @@ def test_canonical_skill_resources_are_checked_out_with_lf() -> None:
     for resource in resources:
         assert attributes[(resource, "text")] == "set"
         assert attributes[(resource, "eol")] == "lf"
+        assert b"\r\n" not in (ROOT / resource).read_bytes(), resource
 
 
 def _markdown_section(document: str, heading: str) -> str:
@@ -498,7 +532,10 @@ def test_changelog_keeps_released_skill_behavior_historical() -> None:
 
 
 def test_ci_verifies_all_runtime_package_resources() -> None:
-    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    workflow_raw, ci = _load_workflow("ci.yml")
+    quality_step = _workflow_step(ci, "quality", "Verify clean checkout package resource ownership")["run"]
+    tests_step = _workflow_step(ci, "tests", "Verify clean checkout package resource ownership")["run"]
+    package_step = _workflow_step(ci, "package", "Verify distribution contracts")["run"]
 
     for resource in (
         "fsq_agent/config/config.android.yaml",
@@ -513,10 +550,20 @@ def test_ci_verifies_all_runtime_package_resources() -> None:
         "fsq_agent/resources/skills/macos-harness.md",
         "fsq_agent/resources/skills/ios-harness.md",
         "fsq_agent/resources/skills/automation-basics.md",
+        *SKILL_RESOURCES,
+    ):
+        assert resource in quality_step
+        assert resource in tests_step
+        assert resource in package_step
+
+    for resource in (
         "fsq_agent/agent/templates/agent_instructions.j2",
         "fsq_agent/agent/templates/task_input.j2",
     ):
-        assert resource in workflow
+        assert resource in package_step
+
+    workflow = workflow_raw
+    assert "references/platform-and-sandbox.md" not in workflow
 
     for contract in (
         "Verify clean checkout package resource ownership",

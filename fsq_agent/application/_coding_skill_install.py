@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass
@@ -24,8 +25,28 @@ from fsq_agent.application.contracts import (
 from fsq_agent.case_dsl import FsqCaseLoader, FsqCaseSerializer
 from fsq_agent.core import CapabilityDefinitionFactory, CapabilityRegistry, CommonPlatformTools
 
-_MANIFEST = ("SKILL.md", "assets/getting-started.web.fsq.yaml")
-_DESCRIPTION = "Guide FSQ UI testing from a natural-language goal using Case creation, strict replay, readiness checks, and persisted evidence."
+_MANIFEST = (
+    "SKILL.md",
+    "references/windows.md",
+    "references/web.md",
+    "references/mobile-and-macos.md",
+    "references/install-and-upgrade.md",
+    "references/provider-setup.md",
+    "references/knowledge-and-drift-triage.md",
+    "assets/getting-started.web.fsq.yaml",
+)
+_TREE_DIRS = (
+    ".agents",
+    ".agents/skills",
+    ".agents/skills/fsq",
+    ".agents/skills/fsq/assets",
+    ".agents/skills/fsq/references",
+)
+_DESCRIPTION = (
+    "Records and replays E2E UI test cases across Windows, Web, macOS, Android, and iOS "
+    "from natural-language descriptions into reliably replayable YAML tests. Use when asked "
+    "to create, record, run, or replay UI or E2E tests on a real app, or use FSQ."
+)
 
 
 @dataclass(frozen=True)
@@ -97,11 +118,16 @@ def _load_and_validate_resources() -> dict[str, bytes]:
             raise ValueError(f"Packaged Coding Agent Skill resource is unavailable: {value}")
         resources[value] = resource.read_bytes()
     _validate_skill_document(resources["SKILL.md"])
+    for value in _MANIFEST:
+        if value.startswith("references/") and value.endswith(".md"):
+            _validate_reference_document(resources[value], value)
     _validate_case(resources["assets/getting-started.web.fsq.yaml"])
     return resources
 
 
 def _validate_skill_document(content: bytes) -> None:
+    if len(_DESCRIPTION.split()) > 60 or len(_DESCRIPTION) >= 256 or "Use when " not in _DESCRIPTION:
+        raise ValueError("Coding Agent Skill description violates trigger metadata constraints.")
     text = content.decode("utf-8")
     if not text.startswith("---\n"):
         raise ValueError("Coding Agent Skill must begin with portable YAML frontmatter.")
@@ -111,8 +137,21 @@ def _validate_skill_document(content: bytes) -> None:
     frontmatter = yaml.safe_load(text[4:marker])
     if frontmatter != {"name": "fsq", "description": _DESCRIPTION}:
         raise ValueError("Coding Agent Skill frontmatter does not match the package manifest.")
-    if not text[marker + 5 :].strip():
+    body = text[marker + 5 :]
+    if not body.strip():
         raise ValueError("Coding Agent Skill instructions must not be empty.")
+    manifest_references = {entry for entry in _MANIFEST if entry.startswith("references/") and entry.endswith(".md")}
+    for link in re.findall(r"\]\(((?:\./)?references/[^)\s#]+)\)", body):
+        if link not in manifest_references:
+            raise ValueError(f"Coding Agent Skill reference link is not in the package manifest: {link}")
+
+
+def _validate_reference_document(content: bytes, relative_path: str) -> None:
+    text = content.decode("utf-8")
+    if not text.strip():
+        raise ValueError(f"Coding Agent Skill reference instructions must not be empty: {relative_path}")
+    if re.search(r"\]\((?!https?://|mailto:|#)[^)\s#]*\.md(?:[#)])", text) is not None:
+        raise ValueError(f"Coding Agent Skill reference must not contain nested Markdown links: {relative_path}")
 
 
 def _validate_case(content: bytes) -> None:
@@ -130,8 +169,7 @@ def _validate_case(content: bytes) -> None:
 
 
 def _validate_tree(project: Path) -> None:
-    current = project
-    for relative in (".agents", ".agents/skills", ".agents/skills/fsq"):
+    for relative in _TREE_DIRS:
         current = project / relative
         if os.path.lexists(current):
             mode = current.lstat().st_mode
@@ -159,7 +197,8 @@ def _prepare_files(skill_root: Path, resources: dict[str, bytes], no_overwrite: 
 
 
 def _ensure_tree(project: Path) -> None:
-    for path in (project / ".agents", project / ".agents" / "skills", project / ".agents" / "skills" / "fsq", project / ".agents" / "skills" / "fsq" / "assets"):
+    for relative in _TREE_DIRS:
+        path = project / relative
         try:
             path.mkdir()
         except FileExistsError:

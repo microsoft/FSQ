@@ -72,6 +72,14 @@ jobs:
               Path("fsq_agent/resources/skills/macos-harness.md"),
               Path("fsq_agent/resources/skills/ios-harness.md"),
               Path("fsq_agent/resources/skills/automation-basics.md"),
+              Path("fsq_agent/resources/skills/fsq/SKILL.md"),
+              Path("fsq_agent/resources/skills/fsq/references/windows.md"),
+              Path("fsq_agent/resources/skills/fsq/references/web.md"),
+              Path("fsq_agent/resources/skills/fsq/references/mobile-and-macos.md"),
+              Path("fsq_agent/resources/skills/fsq/references/install-and-upgrade.md"),
+              Path("fsq_agent/resources/skills/fsq/references/provider-setup.md"),
+              Path("fsq_agent/resources/skills/fsq/references/knowledge-and-drift-triage.md"),
+              Path("fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml"),
           )
           missing = [str(path) for path in package_resources if not path.is_file()]
           if missing:
@@ -144,6 +152,14 @@ jobs:
             Path("fsq_agent/resources/skills/macos-harness.md"),
             Path("fsq_agent/resources/skills/ios-harness.md"),
             Path("fsq_agent/resources/skills/automation-basics.md"),
+            Path("fsq_agent/resources/skills/fsq/SKILL.md"),
+            Path("fsq_agent/resources/skills/fsq/references/windows.md"),
+            Path("fsq_agent/resources/skills/fsq/references/web.md"),
+            Path("fsq_agent/resources/skills/fsq/references/mobile-and-macos.md"),
+            Path("fsq_agent/resources/skills/fsq/references/install-and-upgrade.md"),
+            Path("fsq_agent/resources/skills/fsq/references/provider-setup.md"),
+            Path("fsq_agent/resources/skills/fsq/references/knowledge-and-drift-triage.md"),
+            Path("fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml"),
           )
           missing = [str(path) for path in package_resources if not path.is_file()]
           if missing:
@@ -280,6 +296,14 @@ jobs:
               "fsq_agent/resources/skills/macos-harness.md",
               "fsq_agent/resources/skills/ios-harness.md",
               "fsq_agent/resources/skills/automation-basics.md",
+              "fsq_agent/resources/skills/fsq/SKILL.md",
+              "fsq_agent/resources/skills/fsq/references/windows.md",
+              "fsq_agent/resources/skills/fsq/references/web.md",
+              "fsq_agent/resources/skills/fsq/references/mobile-and-macos.md",
+              "fsq_agent/resources/skills/fsq/references/install-and-upgrade.md",
+              "fsq_agent/resources/skills/fsq/references/provider-setup.md",
+              "fsq_agent/resources/skills/fsq/references/knowledge-and-drift-triage.md",
+              "fsq_agent/resources/skills/fsq/assets/getting-started.web.fsq.yaml",
               "fsq_agent/agent/templates/agent_instructions.j2",
               "fsq_agent/agent/templates/task_input.j2",
           )
