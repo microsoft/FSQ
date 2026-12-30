@@ -3868,6 +3868,21 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
                 return point, retried, bounds
 
+    @staticmethod
+    def _title_matches_literal(actual_title: str | None, expected: str) -> bool:
+        if actual_title is None:
+            return False
+        return actual_title == expected or actual_title.strip() == expected
+
+    @staticmethod
+    def _title_matches_pattern(actual_title: str | None, pattern: re.Pattern[str]) -> bool:
+        if actual_title is None:
+            return False
+        if pattern.search(actual_title) is not None:
+            return True
+        stripped = actual_title.strip()
+        return stripped != actual_title and pattern.search(stripped) is not None
+
     def _visible_matching_controls(
         self,
         scope: Any,
@@ -3879,6 +3894,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         resolved_scope = self._resolve_scope_wrapper(scope)
         matched = self._matching_controls(resolved_scope, allow_children_fallback=False, **kwargs)
         visible = [control for control in matched if self._control_is_visible(control)]
+        if not visible and isinstance(kwargs.get("title"), str):
+            stripped_kwargs = dict(kwargs)
+            stripped_kwargs["control_title"] = stripped_kwargs.pop("title")
+            if allow_children_fallback or any(key in stripped_kwargs for key in ("control_type", "class_name", "automation_id")):
+                stripped_matched = self._matching_controls(resolved_scope, allow_children_fallback=False, **stripped_kwargs)
+                visible = [control for control in stripped_matched if self._control_is_visible(control)]
         if visible or not allow_children_fallback:
             return visible
         fallback_matches = self._children_fallback_controls(
@@ -3963,17 +3984,30 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     ) -> list[Any]:
         resolved_scope = self._resolve_scope_wrapper(scope)
         candidates = self._control_descendants(resolved_scope, **kwargs)
-        if automation_id is None and title_re is None and control_title is None:
+        pattern = re.compile(title_re) if title_re is not None else None
+        if automation_id is None and pattern is None and control_title is None:
             matched = candidates
         else:
-            pattern = re.compile(title_re) if title_re is not None else None
             matched = [
                 control
                 for control in candidates
                 if (automation_id is None or self._control_matches_automation_id(control, automation_id))
-                and (control_title is None or self._control_title(control) == control_title)
-                and (pattern is None or ((title := self._control_title(control)) is not None and pattern.search(title) is not None))
+                and (control_title is None or self._title_matches_literal(self._control_title(control), control_title))
+                and (pattern is None or self._title_matches_pattern(self._control_title(control), pattern))
             ]
+        if not matched and isinstance(kwargs.get("title"), str):
+            raw_title = kwargs["title"]
+            without_title = {key: value for key, value in kwargs.items() if key != "title"}
+            if allow_children_fallback or automation_id is not None or any(key in without_title for key in ("control_type", "class_name")):
+                broad_candidates = self._control_descendants(resolved_scope, **without_title)
+                matched = [
+                    control
+                    for control in broad_candidates
+                    if (automation_id is None or self._control_matches_automation_id(control, automation_id))
+                    and self._title_matches_literal(self._control_title(control), raw_title)
+                    and (control_title is None or self._title_matches_literal(self._control_title(control), control_title))
+                    and (pattern is None or self._title_matches_pattern(self._control_title(control), pattern))
+                ]
         if matched or not allow_children_fallback:
             return matched
         return self._children_fallback_controls(
@@ -4005,11 +4039,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             return False
         if title is not None or control_title is not None or pattern is not None:
             actual_title = self._control_title(control)
-            if title is not None and actual_title != title:
+            if title is not None and not self._title_matches_literal(actual_title, title):
                 return False
-            if control_title is not None and actual_title != control_title:
+            if control_title is not None and not self._title_matches_literal(actual_title, control_title):
                 return False
-            if pattern is not None and (actual_title is None or pattern.search(actual_title) is None):
+            if pattern is not None and not self._title_matches_pattern(actual_title, pattern):
                 return False
         return True
 

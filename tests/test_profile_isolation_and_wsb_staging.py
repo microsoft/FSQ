@@ -353,6 +353,84 @@ def test_cleanup_case_profile_dir_retries_transient_winerror32_and_caps_backoff(
     assert sum(stuck_sleeps) == pytest.approx(2.8)
 
 
+def test_strict_lifecycle_closes_harness_after_on_case_complete_and_before_profile_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fsq_agent.execution import lifecycle as lifecycle_mod
+
+    hooks_dir = tmp_path / "fsq-tests" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    cleanup_hook = hooks_dir / "after.fsq.yaml"
+    cleanup_hook.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: AfterHook\nplatform: windows\n---\n- killApp\n",
+        encoding="utf-8",
+    )
+    case_path = tmp_path / "clean-order.fsq.yaml"
+    case_path.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: CleanOrderCase\nplatform: windows\nisolation: clean\nonCaseComplete:\n  - runCase: '@hooks/after.fsq.yaml'\n---\n- launchApp\n",
+        encoding="utf-8",
+    )
+    case = FsqCaseLoader().load_case(case_path)
+    hook_case = FsqCaseLoader().load_case(cleanup_hook)
+    registry = _make_minimal_strict_registry()
+    snapshot = registry.snapshot()
+    adapter = FsqExecutableStepAdapter(registry_snapshot=snapshot)
+    case_steps = adapter.to_executable_steps(case)
+    hook_steps = adapter.to_executable_steps(hook_case)
+
+    events: list[str] = []
+    driver, _ = _make_stubbed_windows_driver(app_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+
+    class _OrderHarness(_ProfileObservingHarness):
+        def __init__(self) -> None:
+            super().__init__(driver)
+            self.closed = False
+
+        def invoke_action(self, step, _context) -> HarnessActionResult:
+            assert not self.closed, "harness must stay open during body and onCaseComplete"
+            events.append(f"action:{step.action_name}")
+            return super().invoke_action(step, _context)
+
+        def close(self) -> None:
+            self.closed = True
+            events.append("harness_close")
+            self.driver.close()
+
+    real_cleanup = lifecycle_mod.cleanup_case_profile_dir
+
+    def tracked_cleanup(profile_dir: Path | None) -> tuple[bool, str | None]:
+        events.append("cleanup_case_profile_dir")
+        return real_cleanup(profile_dir)
+
+    monkeypatch.setattr(lifecycle_mod, "cleanup_case_profile_dir", tracked_cleanup)
+
+    settings = Settings()
+    settings.harness.platform = "windows"
+    settings.cases.dir = tmp_path
+    harness = _OrderHarness()
+    run_dir = tmp_path / "run-order"
+    run_dir.mkdir()
+
+    run_strict_lifecycle_case(
+        case_path=case_path,
+        case=case,
+        settings=settings,
+        harness=harness,  # type: ignore[arg-type]
+        output_dir=run_dir,
+        run_id="run-clean-order",
+        registry=registry,
+        registry_snapshot=snapshot,
+        resolve_steps=lambda steps, _c: steps,
+        resolved_steps_by_path={case_path.resolve(): case_steps, cleanup_hook.resolve(): hook_steps},
+        cases_by_path={case_path.resolve(): case, cleanup_hook.resolve(): hook_case},
+        project_root=tmp_path,
+    )
+
+    assert events == ["action:launch_app", "action:kill_app", "harness_close", "cleanup_case_profile_dir"]
+    assert harness.closed is True
+
+
 def test_isolation_none_does_not_inject_user_data_dir(tmp_path: Path) -> None:
     case_path = tmp_path / "no-isolation.fsq.yaml"
     case_path.write_text(

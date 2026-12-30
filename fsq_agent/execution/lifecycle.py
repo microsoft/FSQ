@@ -562,6 +562,16 @@ class _StrictLifecycleExecutor:
                             profile_dir=None,
                         )
                     if self._case_profile_dir is not None:
+                        close_harness = getattr(self._harness, "close", None)
+                        if callable(close_harness):
+                            with suppress(Exception):
+                                close_harness()
+                        else:
+                            driver = getattr(self._harness, "driver", None)
+                            close_driver = getattr(driver, "close", None) if driver is not None else None
+                            if callable(close_driver):
+                                with suppress(Exception):
+                                    close_driver()
                         cleaned, cleanup_error = cleanup_case_profile_dir(self._case_profile_dir)
                         if not cleaned:
                             self._profile_cleanup_failed = True
