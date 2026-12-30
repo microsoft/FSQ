@@ -1514,6 +1514,102 @@ def test_record_dynamic_windows_sanitizes_volatile_browser_locators(tmp_path: Pa
     assert order_elements[1]["locator"] == {"control_type": "Button", "title": "New tab"}
 
 
+def test_sanitize_tab_item_title_re_preserves_valid_regex_and_validates_with_windows_locator(tmp_path: Path) -> None:
+    from fsq_agent.execution.recording import _sanitize_locator_dict
+    from fsq_agent.models import WindowsLocator
+
+    cases: list[tuple[dict[str, object], dict[str, object]]] = [
+        (
+            {"title_re": "^Google(?: - Memory usage|$)", "control_type": "TabItem", "class_name": "EdgeTab"},
+            {"title_re": "^Google(?: - Memory usage|$)", "control_type": "TabItem", "class_name": "EdgeTab"},
+        ),
+        (
+            {"title_re": r"^Bing - Memory usage - 90\.1 MB$", "control_type": "TabItem"},
+            {"title_re": "^Bing", "control_type": "TabItem"},
+        ),
+        (
+            {"title_re": "^Edge - Memory usage.*$", "control_type": "TabItem"},
+            {"title_re": "^Edge", "control_type": "TabItem"},
+        ),
+        (
+            {"title_re": "^Google| - Memory usage", "control_type": "TabItem"},
+            {"title_re": "^Google| - Memory usage", "control_type": "TabItem"},
+        ),
+        (
+            {"title": "Google - Memory usage - 90.1 MB", "control_type": "TabItem"},
+            {"title_re": "^Google", "control_type": "TabItem"},
+        ),
+        (
+            {"title": "Google", "control_type": "TabItem"},
+            {"title": "Google", "control_type": "TabItem"},
+        ),
+    ]
+    for raw_locator, expected in cases:
+        sanitized = _sanitize_locator_dict(raw_locator)
+        assert sanitized == expected
+        validated = WindowsLocator.model_validate(sanitized)
+        assert validated.control_type == "TabItem"
+
+    # End-to-end recording must succeed without ConfigurationError on grouped TabItem title_re.
+    run_dir = tmp_path / "run-tabitem-regex"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    events_path = run_dir / "events.jsonl"
+    locator = {"title_re": "^Google(?: - Memory usage|$)", "control_type": "TabItem", "class_name": "EdgeTab"}
+    _write_event(
+        events_path,
+        RunEvent(
+            run_id="win-tabitem-regex",
+            task_id="task-1",
+            type="tool_call_started",
+            title="Click Google tab",
+            tool_name="click_on",
+            tool_call_id="call-0",
+            tool_arguments={"locator": locator},
+            payload={"tool_origin": "platform", "capability_name": "click_on", "replay": {"kind": "fsq_command", "alias": "clickOn"}},
+        ),
+    )
+    _write_event(
+        events_path,
+        RunEvent(
+            run_id="win-tabitem-regex",
+            task_id="task-1",
+            type="tool_call_completed",
+            title="Click Google tab",
+            tool_name="click_on",
+            tool_call_id="call-0",
+            payload={
+                "tool_origin": "platform",
+                "capability_name": "click_on",
+                "step_kind": "action",
+                "status": "passed",
+                "replay": {"kind": "fsq_command", "alias": "clickOn"},
+                "safe_replay_params": {"locator": locator},
+                "result": {"status": "passed"},
+            },
+        ),
+    )
+    settings = Settings()
+    settings.harness.platform = "windows"
+    result = TaskResult(
+        task_id="task-1",
+        status="success",
+        steps=[],
+        verification=VerificationResult(status="success", summary="ok"),
+        report=ReportArtifact(run_id="win-tabitem-regex", path=run_dir / "report.md"),
+    )
+    recording = _record_with_service(
+        run_dir=run_dir,
+        task=Task(id="task-1", description="Click tab with grouped memory usage regex"),
+        result=result,
+        settings=settings,
+        publication_directory=None,
+    )
+    assert recording.status == "recorded"
+    assert recording.recorded_case_path is not None
+    commands = list(yaml.safe_load_all(recording.recorded_case_path.read_text(encoding="utf-8")))[1]
+    assert commands == [{"clickOn": {"locator": locator}}]
+
+
 def test_prune_recorded_detours_conservative_rules_and_end_to_end_recording(tmp_path: Path) -> None:
     from fsq_agent.execution.recording import _prune_recorded_detours
 

@@ -4377,3 +4377,568 @@ def test_press_key_set_foreground_preserves_same_process_popups_and_focuses_main
         assert calls == [{"key": "^t", "with_spaces": True, "set_foreground": expected_set_foreground}]
     finally:
         driver.close()
+
+
+def test_auxiliary_window_children_fallback_resolves_nested_submenu_and_parent_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from fsq_agent.models import WindowsAssertNotVisibleParams
+
+    class _FakeUiaElement:
+        def __init__(
+            self,
+            *,
+            name: str,
+            control_type: str,
+            class_name: str = "",
+            automation_id: str = "",
+            visible: bool = True,
+            runtime_id: tuple[int, ...] = (),
+            find_all_results: list[object] | None = None,
+        ) -> None:
+            self.CurrentName = name
+            self.CurrentClassName = ""
+            self.CurrentAutomationId = automation_id
+            self.CurrentIsOffscreen = not visible
+            self._control_type = control_type
+            self._class_name = class_name
+            self._runtime_id = runtime_id
+            self._find_all_results = find_all_results or []
+
+        def FindAll(self, _scope: object, _condition: object) -> object:
+            results = self._find_all_results
+            return SimpleNamespace(Length=len(results), GetElement=lambda idx: results[idx])
+
+    class _FakeWrapper:
+        def __init__(
+            self,
+            native_el: _FakeUiaElement,
+            *,
+            children: list[_FakeWrapper] | None = None,
+            backend: object | None = None,
+        ) -> None:
+            self._children = children or []
+            self.children_calls = 0
+            self.backend = backend
+            self.element_info = SimpleNamespace(
+                element=native_el,
+                control_type=native_el._control_type,
+                class_name=native_el._class_name,
+                automation_id=native_el.CurrentAutomationId,
+                runtime_id=native_el._runtime_id,
+            )
+
+        def children(self) -> list[_FakeWrapper]:
+            self.children_calls += 1
+            return list(self._children)
+
+        def window_text(self) -> str:
+            return self.element_info.element.CurrentName
+
+        def is_visible(self) -> bool:
+            return not self.element_info.element.CurrentIsOffscreen
+
+    uia = SimpleNamespace(tree_scope={"descendants": 4}, build_condition=lambda **kwargs: kwargs)
+    monkeypatch.setitem(sys.modules, "pywinauto.uia_defines", SimpleNamespace(IUIA=lambda: uia))
+
+    backend = SimpleNamespace(
+        element_info_class=lambda native_el: SimpleNamespace(
+            element=native_el,
+            control_type=native_el._control_type,
+            class_name=native_el._class_name,
+            automation_id=native_el.CurrentAutomationId,
+            runtime_id=native_el._runtime_id,
+        ),
+        generic_wrapper_class=lambda info: _FakeWrapper(info.element, backend=None),
+    )
+
+    opened_item = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Opened",
+            control_type="MenuItem",
+            class_name="MenuItemView",
+            automation_id="saved_group_opened",
+            visible=True,
+            runtime_id=(1, 10),
+        ),
+        backend=backend,
+    )
+    hidden_item = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Opened",
+            control_type="MenuItem",
+            class_name="MenuItemView",
+            visible=False,
+            runtime_id=(1, 11),
+        ),
+        backend=backend,
+    )
+    delete_item = _FakeWrapper(
+        _FakeUiaElement(name="Delete", control_type="MenuItem", class_name="MenuItemView", visible=True, runtime_id=(1, 12)),
+        backend=backend,
+    )
+    closed_item = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Closed",
+            control_type="MenuItem",
+            class_name="MenuItemView",
+            visible=True,
+            runtime_id=(1, 13),
+        ),
+        backend=backend,
+    )
+    submenu_view = _FakeWrapper(
+        _FakeUiaElement(name="SavedTabGroup", control_type="Menu", class_name="SubmenuView", visible=True, runtime_id=(1, 3)),
+        children=[hidden_item, opened_item, delete_item, closed_item],
+        backend=backend,
+    )
+    scroll_container = _FakeWrapper(
+        _FakeUiaElement(name="", control_type="Pane", class_name="MenuScrollViewContainer", visible=True, runtime_id=(1, 2)),
+        children=[submenu_view],
+        backend=backend,
+    )
+    # Auxiliary popup whose FindAll(TreeScope_Descendants) returns empty, but children() exposes the nested submenu.
+    aux_popup = _FakeWrapper(
+        _FakeUiaElement(name="Tab groups", control_type="Window", class_name="Chrome_WidgetWin_1", visible=True, runtime_id=(1, 1)),
+        children=[scroll_container],
+        backend=backend,
+    )
+
+    class _EmptyMainWindow:
+        def child_window(self, **_kwargs: object) -> object:
+            return SimpleNamespace(exists=lambda: False)
+
+        def descendants(self, **_kwargs: object) -> list[object]:
+            return []
+
+    driver = PywinautoWindowsDriver()
+    main_window = _EmptyMainWindow()
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_should_prioritize_auxiliary_popups", lambda _w: True)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [aux_popup])
+
+    try:
+        # 1. Exact title + control_type + class_name resolves nested MenuItemView and skips invisible duplicate.
+        found_opened = driver._resolve_control_once({"title": "Google group - Opened", "control_type": "MenuItem", "class_name": "MenuItemView"})
+        assert found_opened is opened_item
+
+        # 2. title_re resolves nested MenuItem.
+        found_delete = driver._resolve_control_once({"title_re": "^Delete$", "control_type": "MenuItem"})
+        assert found_delete is delete_item
+
+        # 3. parent_* scoped lookup resolves parent Menu and nested MenuItemView via children() fallback.
+        found_closed = driver._resolve_control_once(
+            {
+                "parent_control_type": "Menu",
+                "parent_title": "SavedTabGroup",
+                "title": "Google group - Closed",
+                "control_type": "MenuItem",
+                "class_name": "MenuItemView",
+            }
+        )
+        assert found_closed is closed_item
+
+        # 4. assert_not_visible also detects visible nested submenu items in auxiliary windows.
+        not_visible_result = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google group - Opened", "control_type": "MenuItem"}))
+        assert not_visible_result["status"] == "failed"
+        assert not_visible_result["failure_category"] == "assertion_error"
+
+        # 5. Fast path: when FindAll already finds the control, children() fallback is NOT invoked.
+        direct_native = _FakeUiaElement(name="FastItem", control_type="MenuItem", class_name="MenuItemView", visible=True, runtime_id=(2, 2))
+        fast_aux = _FakeWrapper(
+            _FakeUiaElement(
+                name="FastMenu",
+                control_type="Window",
+                visible=True,
+                runtime_id=(2, 1),
+                find_all_results=[direct_native],
+            ),
+            children=[opened_item],
+            backend=backend,
+        )
+        monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [fast_aux])
+        found_fast = driver._resolve_control_once({"title": "FastItem", "control_type": "MenuItem"})
+        assert found_fast.window_text() == "FastItem"
+        assert fast_aux.children_calls == 0
+
+        # 6. Bounded node cap stops traversal safely on oversized trees.
+        monkeypatch.setattr(_pywinauto, "_CHILDREN_FALLBACK_MAX_NODES", 3)
+        deep_leaf = _FakeWrapper(
+            _FakeUiaElement(name="TooDeep", control_type="MenuItem", visible=True, runtime_id=(3, 99)),
+            backend=backend,
+        )
+        chain = deep_leaf
+        for idx in range(5):
+            chain = _FakeWrapper(
+                _FakeUiaElement(name=f"Layer{idx}", control_type="Pane", visible=True, runtime_id=(3, idx + 1)),
+                children=[chain],
+                backend=backend,
+            )
+        capped_aux = _FakeWrapper(
+            _FakeUiaElement(name="DeepMenu", control_type="Window", visible=True, runtime_id=(3, 0)),
+            children=[chain],
+            backend=backend,
+        )
+        monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [capped_aux])
+        with pytest.raises(LookupError):
+            driver._resolve_control_once({"title": "TooDeep", "control_type": "MenuItem"})
+    finally:
+        driver.close()
+
+
+def test_main_window_and_aux_root_children_fallback_matches_edge_tab_groups_snapshot_structure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    class _FakeUiaElement:
+        def __init__(
+            self,
+            *,
+            name: str,
+            control_type: str,
+            class_name: str = "",
+            visible: bool = True,
+            enabled: bool = True,
+            runtime_id: tuple[int, ...] = (),
+            find_all_results: list[object] | None = None,
+            empty_text_pattern: bool = False,
+        ) -> None:
+            self.CurrentName = name
+            self.CurrentClassName = class_name if empty_text_pattern else ""
+            self.CurrentAutomationId = ""
+            self.CurrentIsOffscreen = not visible
+            self._enabled = enabled
+            self._control_type = control_type
+            self._class_name = class_name
+            self._runtime_id = runtime_id
+            self._find_all_results = find_all_results or []
+            self._empty_text_pattern = empty_text_pattern
+
+        def FindAll(self, _scope: object, _condition: object) -> object:
+            results = self._find_all_results
+            return SimpleNamespace(Length=len(results), GetElement=lambda idx: results[idx])
+
+        def GetCurrentPropertyValue(self, _prop_id: object) -> bool:
+            return self._empty_text_pattern
+
+        def GetCurrentPattern(self, _pattern_id: object) -> object:
+            native_text = SimpleNamespace(DocumentRange=SimpleNamespace(GetText=lambda _: ""))
+            return SimpleNamespace(QueryInterface=lambda _: native_text)
+
+    class _FakeWrapper:
+        def __init__(
+            self,
+            native_el: _FakeUiaElement,
+            *,
+            children: list[_FakeWrapper] | None = None,
+            backend: object | None = None,
+        ) -> None:
+            self._children = children or []
+            self.backend = backend
+            self.element_info = SimpleNamespace(
+                element=native_el,
+                control_type=native_el._control_type,
+                class_name=native_el._class_name,
+                automation_id=native_el.CurrentAutomationId,
+                runtime_id=native_el._runtime_id,
+            )
+
+        def child_window(self, **_kwargs: object) -> object:
+            return SimpleNamespace(exists=lambda: False)
+
+        def children(self) -> list[_FakeWrapper]:
+            return list(self._children)
+
+        def window_text(self) -> str:
+            return self.element_info.element.CurrentName
+
+        def is_visible(self) -> bool:
+            return not self.element_info.element.CurrentIsOffscreen
+
+    uia = SimpleNamespace(
+        tree_scope={"descendants": 4},
+        build_condition=lambda **kwargs: kwargs,
+        UIA_dll=SimpleNamespace(UIA_IsTextPatternAvailablePropertyId=30040, UIA_TextPatternId=10014),
+        ui_automation_client=SimpleNamespace(IUIAutomationTextPattern=object()),
+    )
+    monkeypatch.setitem(sys.modules, "pywinauto.uia_defines", SimpleNamespace(IUIA=lambda: uia))
+
+    backend = SimpleNamespace(
+        element_info_class=lambda native_el: SimpleNamespace(
+            element=native_el,
+            control_type=native_el._control_type,
+            class_name=native_el._class_name,
+            automation_id=native_el.CurrentAutomationId,
+            runtime_id=native_el._runtime_id,
+        ),
+        generic_wrapper_class=lambda info: _FakeWrapper(info.element, backend=None),
+    )
+
+    # Mirror real Edge #74/#75 UIA layout under main window: disabled Intermediate D3D Window + MenuItemView with empty TextPattern.
+    closed_item = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Closed",
+            control_type="MenuItem",
+            class_name="MenuItemView",
+            visible=True,
+            runtime_id=(10, 4),
+            empty_text_pattern=True,
+        ),
+        backend=backend,
+    )
+    d3d_pane = _FakeWrapper(
+        _FakeUiaElement(
+            name="",
+            control_type="Pane",
+            class_name="Intermediate D3D Window",
+            visible=False,
+            enabled=False,
+            runtime_id=(10, 3),
+        ),
+        children=[closed_item],
+        backend=backend,
+    )
+    tab_groups_menu = _FakeWrapper(
+        _FakeUiaElement(name="Tab groups", control_type="Menu", class_name="SubmenuView", visible=True, runtime_id=(10, 2)),
+        children=[d3d_pane],
+        backend=backend,
+    )
+    invisible_findall_hit = _FakeUiaElement(
+        name="Google group - Closed",
+        control_type="MenuItem",
+        class_name="MenuItemView",
+        visible=False,
+        runtime_id=(10, 99),
+    )
+    main_window = _FakeWrapper(
+        _FakeUiaElement(
+            name="Microsoft Edge",
+            control_type="Window",
+            class_name="Chrome_WidgetWin_1",
+            visible=True,
+            runtime_id=(10, 1),
+            find_all_results=[invisible_findall_hit],
+        ),
+        children=[tab_groups_menu],
+        backend=backend,
+    )
+
+    # Auxiliary window whose root ITSELF is the Menu parent ("Google group - Opened") containing "Delete".
+    delete_item = _FakeWrapper(
+        _FakeUiaElement(name="Delete", control_type="MenuItem", class_name="MenuItemView", visible=True, runtime_id=(20, 2)),
+        backend=backend,
+    )
+    aux_menu_root = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Opened",
+            control_type="Menu",
+            class_name="SubmenuView",
+            visible=True,
+            runtime_id=(20, 1),
+            find_all_results=[invisible_findall_hit],
+        ),
+        children=[delete_item],
+        backend=backend,
+    )
+
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_should_prioritize_auxiliary_popups", lambda _w: False)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [])
+
+    try:
+        # 1. Exact title under main window resolves through disabled/invisible container & empty TextPattern.
+        found_exact = driver._resolve_control_once({"class_name": "MenuItemView", "control_type": "MenuItem", "title": "Google group - Closed"})
+        assert found_exact is closed_item
+
+        # 2. title_re under main window resolves even when FindAll only returned an invisible duplicate.
+        found_re = driver._resolve_control_once({"class_name": "MenuItemView", "control_type": "MenuItem", "title_re": r"^Google group\b"})
+        assert found_re is closed_item
+
+        # 3. parent_* scoped lookup under main window resolves parent Menu and nested MenuItemView.
+        found_parented = driver._resolve_control_once(
+            {
+                "class_name": "MenuItemView",
+                "control_type": "MenuItem",
+                "parent_control_type": "Menu",
+                "parent_title": "Tab groups",
+                "title_re": r"^Google group\b",
+            }
+        )
+        assert found_parented is closed_item
+
+        # 4. Auxiliary window whose root itself is the Menu parent resolves parent_* + child MenuItemView.
+        monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [aux_menu_root])
+        found_delete = driver._resolve_control_once(
+            {
+                "class_name": "MenuItemView",
+                "control_type": "MenuItem",
+                "parent_control_type": "Menu",
+                "parent_title": "Google group - Opened",
+                "title": "Delete",
+            }
+        )
+        assert found_delete is delete_item
+    finally:
+        driver.close()
+
+
+def test_locator_matches_leading_whitespace_uia_titles_across_title_title_re_and_parent_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from fsq_agent.models import WindowsAssertNotVisibleParams
+
+    class _FakeUiaElement:
+        def __init__(
+            self,
+            *,
+            name: str,
+            control_type: str,
+            class_name: str = "",
+            visible: bool = True,
+            runtime_id: tuple[int, ...] = (),
+            descendants: list[_FakeUiaElement] | None = None,
+        ) -> None:
+            self.CurrentName = name
+            self.CurrentClassName = ""
+            self.CurrentAutomationId = ""
+            self.CurrentIsOffscreen = not visible
+            self._control_type = control_type
+            self._class_name = class_name
+            self._runtime_id = runtime_id
+            self._descendants = descendants or []
+
+        def FindAll(self, _scope: object, condition: dict[str, object]) -> object:
+            # Simulate real UIA NamePropertyId exact equality (fails when leading space differs).
+            matched: list[_FakeUiaElement] = []
+            for item in self._descendants:
+                if "name" in condition and item.CurrentName != condition["name"]:
+                    continue
+                if "control_type" in condition and item._control_type != condition["control_type"]:
+                    continue
+                if "class_name" in condition and item._class_name != condition["class_name"]:
+                    continue
+                matched.append(item)
+            return SimpleNamespace(Length=len(matched), GetElement=lambda idx: matched[idx])
+
+    class _FakeWrapper:
+        def __init__(self, native_el: _FakeUiaElement, *, backend: object | None = None) -> None:
+            self.backend = backend
+            self.element_info = SimpleNamespace(
+                element=native_el,
+                control_type=native_el._control_type,
+                class_name=native_el._class_name,
+                automation_id=native_el.CurrentAutomationId,
+                runtime_id=native_el._runtime_id,
+            )
+
+        def child_window(self, **_kwargs: object) -> object:
+            return SimpleNamespace(exists=lambda: False)
+
+        def children(self) -> list[_FakeWrapper]:
+            return []
+
+        def window_text(self) -> str:
+            return self.element_info.element.CurrentName
+
+        def is_visible(self) -> bool:
+            return not self.element_info.element.CurrentIsOffscreen
+
+    uia = SimpleNamespace(tree_scope={"descendants": 4}, build_condition=lambda **kwargs: kwargs)
+    monkeypatch.setitem(sys.modules, "pywinauto.uia_defines", SimpleNamespace(IUIA=lambda: uia))
+
+    backend = SimpleNamespace(
+        element_info_class=lambda native_el: SimpleNamespace(
+            element=native_el,
+            control_type=native_el._control_type,
+            class_name=native_el._class_name,
+            automation_id=native_el.CurrentAutomationId,
+            runtime_id=native_el._runtime_id,
+        ),
+        generic_wrapper_class=lambda info: _FakeWrapper(info.element, backend=backend),
+    )
+
+    delete_native = _FakeUiaElement(name="Delete", control_type="MenuItem", class_name="MenuItemView", runtime_id=(30, 3))
+    opened_menu_native = _FakeUiaElement(
+        name=" Google group - Opened",
+        control_type="Menu",
+        class_name="SubmenuView",
+        runtime_id=(30, 2),
+        descendants=[delete_native],
+    )
+    closed_item_native = _FakeUiaElement(
+        name=" Google group - Closed",
+        control_type="MenuItem",
+        class_name="MenuItemView",
+        runtime_id=(30, 4),
+    )
+    aux_popup = _FakeWrapper(
+        _FakeUiaElement(
+            name="Tab groups",
+            control_type="Window",
+            class_name="Chrome_WidgetWin_1",
+            runtime_id=(30, 1),
+            descendants=[opened_menu_native, closed_item_native, delete_native],
+        ),
+        backend=backend,
+    )
+    main_window = _FakeWrapper(
+        _FakeUiaElement(name="Microsoft Edge", control_type="Window", runtime_id=(30, 0)),
+        backend=backend,
+    )
+
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_should_prioritize_auxiliary_popups", lambda _w: True)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [aux_popup])
+
+    try:
+        # 1. Stripped literal title matches UIA CurrentName with leading U+0020 space.
+        found_closed = driver._resolve_control_once({"title": "Google group - Closed", "control_type": "MenuItem", "class_name": "MenuItemView"})
+        assert found_closed.window_text() == " Google group - Closed"
+
+        # 2. Anchored title_re matches stripped UIA CurrentName.
+        found_re = driver._resolve_control_once({"title_re": r"^Google group\b", "control_type": "MenuItem", "class_name": "MenuItemView"})
+        assert found_re.window_text() == " Google group - Closed"
+
+        # 3. parent_title matches Menu whose UIA CurrentName has leading U+0020 space.
+        found_delete = driver._resolve_control_once(
+            {
+                "parent_control_type": "Menu",
+                "parent_title": "Google group - Opened",
+                "title": "Delete",
+                "control_type": "MenuItem",
+                "class_name": "MenuItemView",
+            }
+        )
+        assert found_delete.window_text() == "Delete"
+
+        # 4. parent_title_re with ^ anchor matches stripped parent Menu title.
+        found_delete_re = driver._resolve_control_once(
+            {
+                "parent_control_type": "Menu",
+                "parent_title_re": r"^Google group - Opened$",
+                "title": "Delete",
+                "control_type": "MenuItem",
+            }
+        )
+        assert found_delete_re.window_text() == "Delete"
+
+        # 5. Raw exact title (including leading space) still matches with zero regression.
+        found_raw = driver._resolve_control_once({"title": " Google group - Closed", "control_type": "MenuItem", "class_name": "MenuItemView"})
+        assert found_raw.window_text() == " Google group - Closed"
+
+        # 6. assert_not_visible detects leading-space visible control as present (assertion_error).
+        not_visible = driver.assert_not_visible(WindowsAssertNotVisibleParams(locator={"title": "Google group - Closed", "control_type": "MenuItem", "class_name": "MenuItemView"}))
+        assert not_visible["status"] == "failed"
+        assert not_visible["failure_category"] == "assertion_error"
+    finally:
+        driver.close()

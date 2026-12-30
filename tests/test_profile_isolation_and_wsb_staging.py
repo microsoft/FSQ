@@ -230,6 +230,207 @@ def test_clean_case_reuses_same_profile_dir_across_multiple_launches_and_cleans_
     assert manifest["metadata"]["isolation"] == "clean"
 
 
+def test_clean_chromium_profile_preconfigures_isolated_downloads_and_preserves_on_relaunch(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "case-profile"
+    profile_dir.mkdir()
+    driver, cmds = _make_stubbed_windows_driver(
+        app_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        case_profile_dir=profile_dir,
+    )
+    try:
+        # 1. First launch creates <profile_dir>/Downloads and <profile_dir>/Default/Preferences.
+        first = driver._launch_app(WindowsLaunchAppParams())
+        assert first["status"] == "passed"
+        downloads_dir = profile_dir / "Downloads"
+        prefs_path = profile_dir / "Default" / "Preferences"
+        assert downloads_dir.is_dir()
+        assert prefs_path.is_file()
+        prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        assert prefs["download"] == {
+            "default_directory": str(downloads_dir),
+            "directory_upgrade": True,
+            "prompt_for_download": False,
+        }
+        assert prefs["savefile"] == {"default_directory": str(downloads_dir)}
+        assert f"--user-data-dir={profile_dir}" in cmds[0]
+
+        # 2. Simulate a file downloaded during the Case and browser-written preference keys.
+        downloaded_file = downloads_dir / "sample-1.pdf"
+        downloaded_file.write_bytes(b"%PDF-1.4")
+        prefs["browser"] = {"check_default_browser": False}
+        prefs["download"]["extensions_to_open"] = "pdf"
+        prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+
+        # 3. Second launch within the same Case reuses Downloads without clearing files or overwriting keys.
+        second = driver._launch_app(WindowsLaunchAppParams())
+        assert second["status"] == "passed"
+        assert downloaded_file.read_bytes() == b"%PDF-1.4"
+        merged_prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        assert merged_prefs["browser"] == {"check_default_browser": False}
+        assert merged_prefs["download"]["extensions_to_open"] == "pdf"
+        assert merged_prefs["download"]["default_directory"] == str(downloads_dir)
+        assert merged_prefs["download"]["directory_upgrade"] is True
+        assert merged_prefs["download"]["prompt_for_download"] is False
+        assert merged_prefs["savefile"]["default_directory"] == str(downloads_dir)
+    finally:
+        driver.close()
+
+    # 4. Non-Chromium apps do not get Chromium Preferences or Downloads created inside profile_dir.
+    non_chromium_profile = tmp_path / "notepad-profile"
+    non_chromium_profile.mkdir()
+    notepad_driver, _ = _make_stubbed_windows_driver(
+        app_path=r"C:\Windows\System32\notepad.exe",
+        case_profile_dir=non_chromium_profile,
+    )
+    try:
+        res = notepad_driver._launch_app(WindowsLaunchAppParams())
+        assert res["status"] == "passed"
+        assert not (non_chromium_profile / "Downloads").exists()
+        assert not (non_chromium_profile / "Default" / "Preferences").exists()
+    finally:
+        notepad_driver.close()
+
+    # 5. Cleanup removes profile_dir including Downloads.
+    ok, err = cleanup_case_profile_dir(profile_dir)
+    assert ok is True
+    assert err is None
+    assert not profile_dir.exists()
+
+
+def test_cleanup_case_profile_dir_retries_transient_winerror32_and_caps_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from fsq_agent.execution import lifecycle as lifecycle_mod
+
+    profile_dir = tmp_path / "locked-profile"
+    profile_dir.mkdir()
+    (profile_dir / "journal.baj").write_bytes(b"cache")
+
+    real_rmtree = shutil.rmtree
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_rmtree(path: Path, *args: object, **kwargs: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            exc = PermissionError(13, "The process cannot access the file because it is being used by another process")
+            exc.winerror = 32  # type: ignore[attr-defined]
+            raise exc
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(lifecycle_mod.time, "sleep", sleeps.append)
+
+    ok, err = cleanup_case_profile_dir(profile_dir)
+    assert ok is True
+    assert err is None
+    assert not profile_dir.exists()
+    assert attempts == 3
+    assert sleeps == [0.15, 0.30]
+
+    # Exhausting retries returns (False, detail) safely without raising and stays within max_total_wait_seconds.
+    stuck_dir = tmp_path / "stuck-profile"
+    stuck_dir.mkdir()
+    stuck_sleeps: list[float] = []
+
+    def always_locked(_path: Path, *_args: object, **_kwargs: object) -> None:
+        exc = PermissionError(13, "[WinError 32] locked")
+        exc.winerror = 32  # type: ignore[attr-defined]
+        raise exc
+
+    monkeypatch.setattr(lifecycle_mod.shutil, "rmtree", always_locked)
+    monkeypatch.setattr(lifecycle_mod.time, "sleep", stuck_sleeps.append)
+
+    ok_stuck, err_stuck = cleanup_case_profile_dir(stuck_dir)
+    assert ok_stuck is False
+    assert err_stuck is not None
+    assert "PermissionError" in err_stuck
+    assert len(stuck_sleeps) == 5
+    assert sum(stuck_sleeps) == pytest.approx(2.8)
+
+
+def test_strict_lifecycle_closes_harness_after_on_case_complete_and_before_profile_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fsq_agent.execution import lifecycle as lifecycle_mod
+
+    hooks_dir = tmp_path / "fsq-tests" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    cleanup_hook = hooks_dir / "after.fsq.yaml"
+    cleanup_hook.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: AfterHook\nplatform: windows\n---\n- killApp\n",
+        encoding="utf-8",
+    )
+    case_path = tmp_path / "clean-order.fsq.yaml"
+    case_path.write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: CleanOrderCase\nplatform: windows\nisolation: clean\nonCaseComplete:\n  - runCase: '@hooks/after.fsq.yaml'\n---\n- launchApp\n",
+        encoding="utf-8",
+    )
+    case = FsqCaseLoader().load_case(case_path)
+    hook_case = FsqCaseLoader().load_case(cleanup_hook)
+    registry = _make_minimal_strict_registry()
+    snapshot = registry.snapshot()
+    adapter = FsqExecutableStepAdapter(registry_snapshot=snapshot)
+    case_steps = adapter.to_executable_steps(case)
+    hook_steps = adapter.to_executable_steps(hook_case)
+
+    events: list[str] = []
+    driver, _ = _make_stubbed_windows_driver(app_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+
+    class _OrderHarness(_ProfileObservingHarness):
+        def __init__(self) -> None:
+            super().__init__(driver)
+            self.closed = False
+
+        def invoke_action(self, step, _context) -> HarnessActionResult:
+            assert not self.closed, "harness must stay open during body and onCaseComplete"
+            events.append(f"action:{step.action_name}")
+            return super().invoke_action(step, _context)
+
+        def close(self) -> None:
+            self.closed = True
+            events.append("harness_close")
+            self.driver.close()
+
+    real_cleanup = lifecycle_mod.cleanup_case_profile_dir
+
+    def tracked_cleanup(profile_dir: Path | None) -> tuple[bool, str | None]:
+        events.append("cleanup_case_profile_dir")
+        return real_cleanup(profile_dir)
+
+    monkeypatch.setattr(lifecycle_mod, "cleanup_case_profile_dir", tracked_cleanup)
+
+    settings = Settings()
+    settings.harness.platform = "windows"
+    settings.cases.dir = tmp_path
+    harness = _OrderHarness()
+    run_dir = tmp_path / "run-order"
+    run_dir.mkdir()
+
+    run_strict_lifecycle_case(
+        case_path=case_path,
+        case=case,
+        settings=settings,
+        harness=harness,  # type: ignore[arg-type]
+        output_dir=run_dir,
+        run_id="run-clean-order",
+        registry=registry,
+        registry_snapshot=snapshot,
+        resolve_steps=lambda steps, _c: steps,
+        resolved_steps_by_path={case_path.resolve(): case_steps, cleanup_hook.resolve(): hook_steps},
+        cases_by_path={case_path.resolve(): case, cleanup_hook.resolve(): hook_case},
+        project_root=tmp_path,
+    )
+
+    assert events == ["action:launch_app", "action:kill_app", "harness_close", "cleanup_case_profile_dir"]
+    assert harness.closed is True
+
+
 def test_isolation_none_does_not_inject_user_data_dir(tmp_path: Path) -> None:
     case_path = tmp_path / "no-isolation.fsq.yaml"
     case_path.write_text(
