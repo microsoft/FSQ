@@ -17,16 +17,18 @@ if TYPE_CHECKING:
     from fsq_agent.models import HarnessContext
 
 
+def build_optional_visual_assertion_evaluator(settings: Settings) -> AIAssertionEvaluatorProtocol | None:
+    """Build a provider-backed visual assertion evaluator when configured; return None when unavailable."""
+    try:
+        validate_provider_settings(settings)
+        return build_ai_assertion_evaluator(settings)
+    except ConfigurationError:
+        return None
+
+
 def prepare_strict_visual_evaluator(settings: Settings, *, requires_ai_assertion: bool) -> AIAssertionEvaluatorProtocol | None:
     """Prepare only for authored visual assertions; Provider readiness is not frame authorization."""
-    evaluator = None
-    if requires_ai_assertion:
-        try:
-            validate_provider_settings(settings)
-            evaluator = build_ai_assertion_evaluator(settings)
-        except ConfigurationError:
-            # Strict replay records the assertion as unverified instead of rejecting startup.
-            pass
+    evaluator = build_optional_visual_assertion_evaluator(settings) if requires_ai_assertion else None
     target = getattr(settings.harness, settings.harness.platform)
     target.visual_assertion_policy = target.visual_assertion_policy.model_copy(update={"provider_available": evaluator is not None})
     return evaluator

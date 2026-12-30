@@ -16,6 +16,7 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import unquote, unquote_plus, urlsplit
 
+from fsq_agent._strict_visual import build_default_visual_assertion_policy_resolver, build_optional_visual_assertion_evaluator
 from fsq_agent.agent import Verifier
 from fsq_agent.core import ArtifactStore, HarnessFactory, HarnessInterface, RuntimeSecretStore
 from fsq_agent.core.evidence import EvidenceRecorder
@@ -54,7 +55,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fsq_agent.config import Settings
-    from fsq_agent.models import EvidenceArtifactRef, RunEventSink, Task
+    from fsq_agent.core.interfaces import AIAssertionEvaluatorProtocol
+    from fsq_agent.models import AndroidVisualAssertionPolicy, EvidenceArtifactRef, HarnessContext, RunEventSink, Task
 
 
 class DynamicAgent(Protocol):
@@ -81,6 +83,8 @@ class DynamicExecutionRequest:
     allow_shell_hooks: bool | None = None
     project_root: Path | None = None
     harness_factory: Callable[[str], HarnessInterface] | None = None
+    ai_assertion_evaluator: AIAssertionEvaluatorProtocol | None = None
+    visual_assertion_policy_resolver: Callable[[HarnessContext, int], AndroidVisualAssertionPolicy | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -226,10 +230,21 @@ class DynamicExecutionService:
                     if request.harness_factory is not None:
                         shared_harness = request.harness_factory(metadata.run_id)
                     else:
+                        evaluator = request.ai_assertion_evaluator if request.ai_assertion_evaluator is not None else build_optional_visual_assertion_evaluator(settings)
+                        effective_policy_resolver = (
+                            request.visual_assertion_policy_resolver
+                            if request.visual_assertion_policy_resolver is not None
+                            else build_default_visual_assertion_policy_resolver(settings)
+                            if evaluator is not None
+                            else None
+                        )
                         shared_harness = HarnessFactory().create_harness(
                             platform=settings.harness.platform,
                             harness_settings=settings.harness,
                             artifact_store=ArtifactStore(run_dir, secret_values=secret_values),
+                            ai_assertion_evaluator=evaluator,
+                            visual_assertion_policy_resolver=effective_policy_resolver,
+                            visual_ai_eligible=True if evaluator is not None else None,
                             runtime_secret_settings=settings.runtime_secrets,
                             app_id=settings.harness.android.app_id if settings.harness.platform == "android" else None,
                             serial=settings.harness.android.serial if settings.harness.platform == "android" else None,

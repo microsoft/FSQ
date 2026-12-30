@@ -722,3 +722,249 @@ def test_execute_prepared_quick_test_verify_on_save_skipped_when_save_disabled(t
     assert run_result.status == "success"
     assert run_result.verify_on_save is not None
     assert run_result.verify_on_save.status == "skipped"
+
+
+def test_explore_shared_harness_wires_visual_evaluator_and_records_assert_with_ai(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import yaml
+
+    from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+    from fsq_agent.core import HarnessFactory
+    from fsq_agent.execution import dynamic as dynamic_module
+    from fsq_agent.models import (
+        AIAssertionResult,
+        AndroidVisualAssertionPolicy,
+        AssertionBudget,
+        ExecutableStep,
+        HarnessContext,
+        RunnerEvent,
+        RunnerStepResult,
+        StepPhaseReport,
+    )
+
+    hook_dir = tmp_path / "fsq-tests" / "hooks" / "windows"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "setup.fsq.yaml").write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: setup\nplatform: windows\n---\n- waitMs:\n    duration_ms: 1\n",
+        encoding="utf-8",
+    )
+
+    executable = tmp_path / "msedge.exe"
+    executable.touch()
+    settings = Settings()
+    settings.harness.platform = "windows"
+    settings.harness.windows.app_path = executable
+    settings.workspace.root_dir = tmp_path / "store"
+    settings.output.runs_dir = tmp_path / "store" / ".fsq" / "runs" / "windows"
+    custom_budget = AssertionBudget(max_image_pixels=4_000_000, max_image_height=2048)
+    settings.harness.windows.visual_assertion_policy = AndroidVisualAssertionPolicy(
+        allow_provider_upload=False,
+        frame_sensitivity="unknown",
+        budget=custom_budget,
+    )
+    settings.case_lifecycle = CaseLifecycleSettings(on_case_start=[FsqCaseHook(actions=[FsqCaseHookAction(action_name="runCase", value="@hooks/windows/setup.fsq.yaml")])])
+
+    class _FakeEvaluator:
+        def evaluate(self, request: Any, *, cancellation_check: Any = None) -> AIAssertionResult:
+            return AIAssertionResult(status="passed", outcome="passed", passed=True, explanation="Strikethrough visible")
+
+        def inspect(self, request: Any, *, cancellation_check: Any = None) -> dict[str, Any]:
+            return {"status": "passed"}
+
+        def close(self) -> None:
+            pass
+
+    evaluator = _FakeEvaluator()
+    captured: dict[str, Any] = {}
+    orig_create = HarnessFactory.create_harness
+
+    def _spy_create(self: HarnessFactory, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return orig_create(self, **kwargs)
+
+    monkeypatch.setattr(dynamic_module, "build_optional_visual_assertion_evaluator", lambda _settings: evaluator)
+    monkeypatch.setattr(HarnessFactory, "create_harness", _spy_create)
+
+    visual_params = {
+        "assertion": "The text 'Hello' is rendered with a strikethrough line.",
+        "surface": "appearance",
+        "full_screen_reason": "Strikethrough styling is only observable visually in the rendered window.",
+    }
+    observed: dict[str, Any] = {}
+
+    class _VisualExploreAgent:
+        async def run_in_context(
+            self,
+            task: Task,
+            context: Any,
+            event_sink: Any = None,
+            *,
+            evidence_sink: EvidenceRecorder,
+            cancellation_check: Any = None,
+        ) -> DynamicAgentOutcome:
+            shared = context.shared_harness
+            observed["shared_harness"] = shared
+            adapter = HarnessToolAdapter(shared, run_id=context.run_id, platform="windows")
+            observed["eligible_tools"] = adapter.eligible_scoped_visual_tools()
+            step = evidence_sink.allocate_step_identity(ExecutableStep(step_id="visual-1", action_name="assert_with_ai", kind="assertion", params=visual_params))
+            evidence_sink.record_event(
+                RunnerEvent(
+                    event_type="step_start",
+                    run_id=context.run_id,
+                    **step.model_dump(include={"step_id", "source_step_id", "step_execution_id", "invocation_path", "attempt_index"}),
+                )
+            )
+            evidence_sink.record_step_result(
+                RunnerStepResult(
+                    step_id=step.step_id,
+                    source_step_id=step.source_step_id,
+                    step_execution_id=step.step_execution_id,
+                    invocation_path=step.invocation_path,
+                    action_name=step.action_name,
+                    kind="assertion",
+                    status="passed",
+                    phase_reports=[
+                        StepPhaseReport(
+                            step_id=step.step_id,
+                            phase="invoke",
+                            status="passed",
+                            metadata={
+                                "step_kind": "assertion",
+                                "replay": {"kind": "fsq_command", "alias": "assertWithAI"},
+                                "safe_replay_params": visual_params,
+                                "harness_metadata": {
+                                    "ai_assertion": {"outcome": "passed", "passed": True, "explanation": "Strikethrough visible"},
+                                },
+                            },
+                        )
+                    ],
+                )
+            )
+            return DynamicAgentOutcome(
+                task=task,
+                steps=[],
+                verification=VerificationResult(status="success", summary="Strikethrough verified via assertWithAI."),
+                duration_ms=15,
+            )
+
+    task = Task(
+        id="explore-visual-strikethrough",
+        name="Verify strikethrough styling",
+        description="Verify strikethrough styling",
+        planning_reference_kind="goal",
+        planning_reference_text="Verify strikethrough styling",
+    )
+    execution = asyncio.run(
+        DynamicExecutionService(agent=_VisualExploreAgent()).execute(
+            DynamicExecutionRequest(
+                task=task,
+                settings=settings,
+                record=True,
+                project_root=tmp_path,
+            )
+        )
+    )
+
+    assert execution.task_result.status == "success"
+    assert captured["ai_assertion_evaluator"] is evaluator
+    assert captured["visual_ai_eligible"] is True
+    resolver = captured["visual_assertion_policy_resolver"]
+    assert callable(resolver)
+    resolved_policy = resolver(HarnessContext(platform="windows"), 1)
+    assert resolved_policy == AndroidVisualAssertionPolicy(
+        allow_provider_upload=True,
+        frame_sensitivity="non_sensitive",
+        budget=custom_budget,
+    )
+    # Shared settings remain unmutated.
+    assert settings.harness.windows.visual_assertion_policy.allow_provider_upload is False
+    assert settings.harness.windows.visual_assertion_policy.frame_sensitivity == "unknown"
+    assert observed["eligible_tools"] == ("assert_with_ai", "inspect_with_ai")
+
+    assert execution.recording is not None
+    assert execution.recording.status == "recorded"
+    assert execution.recording.draft is False
+    assert execution.recording.recorded_case_path is not None
+    docs = list(yaml.safe_load_all(execution.recording.recorded_case_path.read_text(encoding="utf-8")))
+    assert docs[1] == [{"assertWithAI": visual_params}]
+
+
+def test_explore_shared_harness_degrades_safely_without_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fsq_agent.adapters.coding_agent._harness_tools import HarnessToolAdapter
+    from fsq_agent.core import HarnessFactory
+
+    hook_dir = tmp_path / "fsq-tests" / "hooks" / "windows"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "setup.fsq.yaml").write_text(
+        "schemaVersion: fsq.ai-test/v1\nname: setup\nplatform: windows\n---\n- waitMs:\n    duration_ms: 1\n",
+        encoding="utf-8",
+    )
+
+    executable = tmp_path / "msedge.exe"
+    executable.touch()
+    settings = Settings()
+    settings.agent_runtime.provider = None
+    settings.harness.platform = "windows"
+    settings.harness.windows.app_path = executable
+    settings.workspace.root_dir = tmp_path / "store"
+    settings.output.runs_dir = tmp_path / "store" / ".fsq" / "runs" / "windows"
+    settings.case_lifecycle = CaseLifecycleSettings(on_case_start=[FsqCaseHook(actions=[FsqCaseHookAction(action_name="runCase", value="@hooks/windows/setup.fsq.yaml")])])
+
+    captured: dict[str, Any] = {}
+    orig_create = HarnessFactory.create_harness
+
+    def _spy_create(self: HarnessFactory, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return orig_create(self, **kwargs)
+
+    monkeypatch.setattr(HarnessFactory, "create_harness", _spy_create)
+    observed: dict[str, Any] = {}
+
+    class _OfflineExploreAgent:
+        async def run_in_context(
+            self,
+            task: Task,
+            context: Any,
+            event_sink: Any = None,
+            *,
+            evidence_sink: EvidenceRecorder,
+            cancellation_check: Any = None,
+        ) -> DynamicAgentOutcome:
+            adapter = HarnessToolAdapter(context.shared_harness, run_id=context.run_id, platform="windows")
+            observed["eligible_tools"] = adapter.eligible_scoped_visual_tools()
+            return DynamicAgentOutcome(
+                task=task,
+                steps=[],
+                verification=VerificationResult(status="success", summary="Completed offline."),
+                duration_ms=5,
+            )
+
+    task = Task(
+        id="explore-offline-degrade",
+        name="Offline explore",
+        description="Offline explore",
+        planning_reference_kind="goal",
+        planning_reference_text="Offline explore",
+    )
+    execution = asyncio.run(
+        DynamicExecutionService(agent=_OfflineExploreAgent()).execute(
+            DynamicExecutionRequest(
+                task=task,
+                settings=settings,
+                project_root=tmp_path,
+            )
+        )
+    )
+
+    assert execution.task_result.status == "success"
+    assert captured["ai_assertion_evaluator"] is None
+    assert captured["visual_assertion_policy_resolver"] is None
+    assert captured["visual_ai_eligible"] is None
+    assert observed["eligible_tools"] == ()
+
+
+def test_agent_instructions_guide_assert_with_ai_for_visual_goals() -> None:
+    template = Path("fsq_agent/agent/templates/agent_instructions.j2").read_text(encoding="utf-8")
+    assert "Prefer deterministic structural, text, or state assertions" in template
+    assert "invoke assert_with_ai" in template
+    assert "do not wait for separate prompt-level upload approval" in template
+    assert "full_screen_reason" in template
