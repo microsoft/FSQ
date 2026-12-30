@@ -102,34 +102,46 @@ def create_case_profile_dir(case_id: str) -> Path:
 
 
 def _make_writable_and_retry(func: Callable[..., object], path: str, _exc_info: object) -> None:
+    target = Path(path)
     with suppress(OSError):
-        Path(path).chmod(stat.S_IWRITE | stat.S_IREAD)
+        mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if target.is_dir() else 0)
+        target.chmod(mode)
     func(path)
 
 
 def cleanup_case_profile_dir(
     profile_dir: Path | None,
     *,
-    max_attempts: int = 5,
-    base_delay_seconds: float = 0.1,
+    max_attempts: int = 6,
+    base_delay_seconds: float = 0.15,
+    max_total_wait_seconds: float = 2.8,
 ) -> tuple[bool, str | None]:
-    """Remove a Case temporary profile directory with bounded retries (tolerant of Windows file locks).
+    """Remove a Case temporary profile directory with bounded exponential-backoff retries.
 
-    Never raises; returns ``(True, None)`` on success or ``(False, error_message)`` on failure.
+    Tolerates transient Windows file locks (e.g. ``WinError 32`` / ``WinError 5`` / ``EACCES`` / ``EBUSY``)
+    while browser background processes finish exiting. Never raises; returns ``(True, None)`` on success
+    or ``(False, error_message)`` on failure.
     """
     if profile_dir is None or not profile_dir.exists():
         return True, None
     last_error: OSError | None = None
     attempts = max(1, max_attempts)
+    waited_seconds = 0.0
     for attempt in range(attempts):
+        if not profile_dir.exists():
+            return True, None
         try:
             shutil.rmtree(profile_dir, onerror=_make_writable_and_retry)
         except FileNotFoundError:
             return True, None
         except OSError as exc:
             last_error = exc
-            if attempt + 1 < attempts and base_delay_seconds > 0:
-                time.sleep(base_delay_seconds * (attempt + 1))
+            if attempt + 1 < attempts and base_delay_seconds > 0 and max_total_wait_seconds > 0:
+                remaining = max_total_wait_seconds - waited_seconds
+                if remaining > 0:
+                    delay = min(base_delay_seconds * (2**attempt), remaining)
+                    time.sleep(delay)
+                    waited_seconds += delay
         else:
             return True, None
     detail = f"{type(last_error).__name__}: {last_error}" if last_error is not None else "unknown error"

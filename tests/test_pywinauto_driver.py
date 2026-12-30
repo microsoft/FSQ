@@ -4587,3 +4587,202 @@ def test_auxiliary_window_children_fallback_resolves_nested_submenu_and_parent_s
             driver._resolve_control_once({"title": "TooDeep", "control_type": "MenuItem"})
     finally:
         driver.close()
+
+
+def test_main_window_and_aux_root_children_fallback_matches_edge_tab_groups_snapshot_structure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    class _FakeUiaElement:
+        def __init__(
+            self,
+            *,
+            name: str,
+            control_type: str,
+            class_name: str = "",
+            visible: bool = True,
+            enabled: bool = True,
+            runtime_id: tuple[int, ...] = (),
+            find_all_results: list[object] | None = None,
+            empty_text_pattern: bool = False,
+        ) -> None:
+            self.CurrentName = name
+            self.CurrentClassName = class_name if empty_text_pattern else ""
+            self.CurrentAutomationId = ""
+            self.CurrentIsOffscreen = not visible
+            self._enabled = enabled
+            self._control_type = control_type
+            self._class_name = class_name
+            self._runtime_id = runtime_id
+            self._find_all_results = find_all_results or []
+            self._empty_text_pattern = empty_text_pattern
+
+        def FindAll(self, _scope: object, _condition: object) -> object:
+            results = self._find_all_results
+            return SimpleNamespace(Length=len(results), GetElement=lambda idx: results[idx])
+
+        def GetCurrentPropertyValue(self, _prop_id: object) -> bool:
+            return self._empty_text_pattern
+
+        def GetCurrentPattern(self, _pattern_id: object) -> object:
+            native_text = SimpleNamespace(DocumentRange=SimpleNamespace(GetText=lambda _: ""))
+            return SimpleNamespace(QueryInterface=lambda _: native_text)
+
+    class _FakeWrapper:
+        def __init__(
+            self,
+            native_el: _FakeUiaElement,
+            *,
+            children: list[_FakeWrapper] | None = None,
+            backend: object | None = None,
+        ) -> None:
+            self._children = children or []
+            self.backend = backend
+            self.element_info = SimpleNamespace(
+                element=native_el,
+                control_type=native_el._control_type,
+                class_name=native_el._class_name,
+                automation_id=native_el.CurrentAutomationId,
+                runtime_id=native_el._runtime_id,
+            )
+
+        def child_window(self, **_kwargs: object) -> object:
+            return SimpleNamespace(exists=lambda: False)
+
+        def children(self) -> list[_FakeWrapper]:
+            return list(self._children)
+
+        def window_text(self) -> str:
+            return self.element_info.element.CurrentName
+
+        def is_visible(self) -> bool:
+            return not self.element_info.element.CurrentIsOffscreen
+
+    uia = SimpleNamespace(
+        tree_scope={"descendants": 4},
+        build_condition=lambda **kwargs: kwargs,
+        UIA_dll=SimpleNamespace(UIA_IsTextPatternAvailablePropertyId=30040, UIA_TextPatternId=10014),
+        ui_automation_client=SimpleNamespace(IUIAutomationTextPattern=object()),
+    )
+    monkeypatch.setitem(sys.modules, "pywinauto.uia_defines", SimpleNamespace(IUIA=lambda: uia))
+
+    backend = SimpleNamespace(
+        element_info_class=lambda native_el: SimpleNamespace(
+            element=native_el,
+            control_type=native_el._control_type,
+            class_name=native_el._class_name,
+            automation_id=native_el.CurrentAutomationId,
+            runtime_id=native_el._runtime_id,
+        ),
+        generic_wrapper_class=lambda info: _FakeWrapper(info.element, backend=None),
+    )
+
+    # Mirror real Edge #74/#75 UIA layout under main window: disabled Intermediate D3D Window + MenuItemView with empty TextPattern.
+    closed_item = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Closed",
+            control_type="MenuItem",
+            class_name="MenuItemView",
+            visible=True,
+            runtime_id=(10, 4),
+            empty_text_pattern=True,
+        ),
+        backend=backend,
+    )
+    d3d_pane = _FakeWrapper(
+        _FakeUiaElement(
+            name="",
+            control_type="Pane",
+            class_name="Intermediate D3D Window",
+            visible=False,
+            enabled=False,
+            runtime_id=(10, 3),
+        ),
+        children=[closed_item],
+        backend=backend,
+    )
+    tab_groups_menu = _FakeWrapper(
+        _FakeUiaElement(name="Tab groups", control_type="Menu", class_name="SubmenuView", visible=True, runtime_id=(10, 2)),
+        children=[d3d_pane],
+        backend=backend,
+    )
+    invisible_findall_hit = _FakeUiaElement(
+        name="Google group - Closed",
+        control_type="MenuItem",
+        class_name="MenuItemView",
+        visible=False,
+        runtime_id=(10, 99),
+    )
+    main_window = _FakeWrapper(
+        _FakeUiaElement(
+            name="Microsoft Edge",
+            control_type="Window",
+            class_name="Chrome_WidgetWin_1",
+            visible=True,
+            runtime_id=(10, 1),
+            find_all_results=[invisible_findall_hit],
+        ),
+        children=[tab_groups_menu],
+        backend=backend,
+    )
+
+    # Auxiliary window whose root ITSELF is the Menu parent ("Google group - Opened") containing "Delete".
+    delete_item = _FakeWrapper(
+        _FakeUiaElement(name="Delete", control_type="MenuItem", class_name="MenuItemView", visible=True, runtime_id=(20, 2)),
+        backend=backend,
+    )
+    aux_menu_root = _FakeWrapper(
+        _FakeUiaElement(
+            name="Google group - Opened",
+            control_type="Menu",
+            class_name="SubmenuView",
+            visible=True,
+            runtime_id=(20, 1),
+            find_all_results=[invisible_findall_hit],
+        ),
+        children=[delete_item],
+        backend=backend,
+    )
+
+    driver = PywinautoWindowsDriver()
+    monkeypatch.setattr(driver, "_require_window", lambda: main_window)
+    monkeypatch.setattr(driver, "_should_prioritize_auxiliary_popups", lambda _w: False)
+    monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [])
+
+    try:
+        # 1. Exact title under main window resolves through disabled/invisible container & empty TextPattern.
+        found_exact = driver._resolve_control_once({"class_name": "MenuItemView", "control_type": "MenuItem", "title": "Google group - Closed"})
+        assert found_exact is closed_item
+
+        # 2. title_re under main window resolves even when FindAll only returned an invisible duplicate.
+        found_re = driver._resolve_control_once({"class_name": "MenuItemView", "control_type": "MenuItem", "title_re": r"^Google group\b"})
+        assert found_re is closed_item
+
+        # 3. parent_* scoped lookup under main window resolves parent Menu and nested MenuItemView.
+        found_parented = driver._resolve_control_once(
+            {
+                "class_name": "MenuItemView",
+                "control_type": "MenuItem",
+                "parent_control_type": "Menu",
+                "parent_title": "Tab groups",
+                "title_re": r"^Google group\b",
+            }
+        )
+        assert found_parented is closed_item
+
+        # 4. Auxiliary window whose root itself is the Menu parent resolves parent_* + child MenuItemView.
+        monkeypatch.setattr(driver, "_active_auxiliary_windows", lambda _w: [aux_menu_root])
+        found_delete = driver._resolve_control_once(
+            {
+                "class_name": "MenuItemView",
+                "control_type": "MenuItem",
+                "parent_control_type": "Menu",
+                "parent_title": "Google group - Opened",
+                "title": "Delete",
+            }
+        )
+        assert found_delete is delete_item
+    finally:
+        driver.close()

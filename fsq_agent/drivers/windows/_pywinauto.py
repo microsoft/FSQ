@@ -146,7 +146,7 @@ UI_SNAPSHOT_MAX_NODES = 2500
 UI_SNAPSHOT_MAX_CHILDREN = 250
 UI_SNAPSHOT_MAX_XML_CHARS = 80_000
 _CHILDREN_FALLBACK_MAX_DEPTH = UI_SNAPSHOT_MAX_DEPTH
-_CHILDREN_FALLBACK_MAX_NODES = 1000
+_CHILDREN_FALLBACK_MAX_NODES = UI_SNAPSHOT_MAX_NODES
 _CHILDREN_FALLBACK_MAX_CHILDREN = UI_SNAPSHOT_MAX_CHILDREN
 WINDOWS_COMPACT_DEPTH_STEPDOWNS = (24, 16, 12, 8, 6)
 WINDOWS_COMPACT_SIBLING_STEPDOWNS = (None, 120, 60, 30, 15)
@@ -3591,19 +3591,77 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     locator,
                     exact_control_titles=exact_titles,
                     allow_children_fallback=True,
+                    include_self_in_parent_fallback=True,
                 )
             except LookupError as exc:
                 if "Multiple visible" in str(exc):
                     raise
         return None
 
+    def _resolve_in_scope_children_fallback(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool) -> Any | None:
+        resolved_scope = self._resolve_scope_wrapper(scope)
+        if not callable(getattr(resolved_scope, "children", None)):
+            return None
+        parent_kwargs = self._parent_locator_kwargs(locator)
+        if parent_kwargs:
+            if exact_control_titles and "title" in parent_kwargs:
+                parent_kwargs["control_title"] = parent_kwargs.pop("title")
+            parent_matches = self._children_fallback_controls(
+                resolved_scope,
+                title=parent_kwargs.get("title"),
+                control_type=parent_kwargs.get("control_type"),
+                class_name=parent_kwargs.get("class_name"),
+                automation_id=parent_kwargs.get("automation_id"),
+                title_re=parent_kwargs.get("title_re"),
+                control_title=parent_kwargs.get("control_title"),
+            )
+            visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
+            if not visible_parents:
+                return None
+            if len(visible_parents) > 1:
+                raise self._control_lookup_error(locator, "Multiple visible parent controls matched the Windows locator scope.")
+            resolved_scope = visible_parents[0]
+
+        target_kwargs = self._target_locator_kwargs(locator)
+        if exact_control_titles and "title" in target_kwargs:
+            target_kwargs["control_title"] = target_kwargs.pop("title")
+        target_matches = self._children_fallback_controls(
+            resolved_scope,
+            title=target_kwargs.get("title"),
+            control_type=target_kwargs.get("control_type"),
+            class_name=target_kwargs.get("class_name"),
+            automation_id=target_kwargs.get("automation_id"),
+            title_re=target_kwargs.get("title_re"),
+            control_title=target_kwargs.get("control_title"),
+        )
+        visible_controls = [control for control in target_matches if self._control_is_visible(control)]
+        index = locator.get("index")
+        if index is None:
+            if len(visible_controls) == 1:
+                return visible_controls[0]
+            if len(visible_controls) > 1:
+                raise self._control_lookup_error(locator, "Multiple visible Windows controls matched; refine the locator or supply an index.")
+            return None
+        if 1 <= index <= len(visible_controls):
+            return visible_controls[index - 1]
+        return None
+
     def _resolve_control_once(self, locator: dict[str, Any]) -> Any:
         window = self._require_window()
+        exact_titles = not ("title_re" in locator or bool(self._parent_locator_kwargs(locator)))
         if self._should_prioritize_auxiliary_popups(window):
             found = self._resolve_in_auxiliary_windows(self._active_auxiliary_windows(window), locator)
             if found is not None:
                 return found
-            return self._resolve_in_main_window(window, locator)
+            try:
+                return self._resolve_in_main_window(window, locator)
+            except LookupError as exc:
+                if "Multiple visible" in str(exc):
+                    raise
+                fallback = self._resolve_in_scope_children_fallback(window, locator, exact_control_titles=exact_titles)
+                if fallback is not None:
+                    return fallback
+                raise
 
         try:
             return self._resolve_in_main_window(window, locator)
@@ -3613,6 +3671,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             found = self._resolve_in_auxiliary_windows(self._active_auxiliary_windows(window), locator)
             if found is not None:
                 return found
+            fallback = self._resolve_in_scope_children_fallback(window, locator, exact_control_titles=exact_titles)
+            if fallback is not None:
+                return fallback
             raise
 
     @staticmethod
@@ -3807,6 +3868,31 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
                 return point, retried, bounds
 
+    def _visible_matching_controls(
+        self,
+        scope: Any,
+        *,
+        allow_children_fallback: bool = False,
+        include_self_in_fallback: bool = False,
+        **kwargs: Any,
+    ) -> list[Any]:
+        resolved_scope = self._resolve_scope_wrapper(scope)
+        matched = self._matching_controls(resolved_scope, allow_children_fallback=False, **kwargs)
+        visible = [control for control in matched if self._control_is_visible(control)]
+        if visible or not allow_children_fallback:
+            return visible
+        fallback_matches = self._children_fallback_controls(
+            resolved_scope,
+            title=kwargs.get("title"),
+            control_type=kwargs.get("control_type"),
+            class_name=kwargs.get("class_name"),
+            automation_id=kwargs.get("automation_id"),
+            title_re=kwargs.get("title_re"),
+            control_title=kwargs.get("control_title"),
+            include_self=include_self_in_fallback,
+        )
+        return [control for control in fallback_matches if self._control_is_visible(control)]
+
     def _visible_control_from_locator(
         self,
         scope: Any,
@@ -3814,39 +3900,40 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         *,
         exact_control_titles: bool = False,
         allow_children_fallback: bool = False,
+        include_self_in_parent_fallback: bool = False,
     ) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)
         if parent_kwargs:
             if exact_control_titles and "title" in parent_kwargs:
                 parent_kwargs["control_title"] = parent_kwargs.pop("title")
-            visible_parents = filter(
-                self._control_is_visible,
-                self._matching_controls(scope, allow_children_fallback=allow_children_fallback, **parent_kwargs),
+            visible_parents = self._visible_matching_controls(
+                scope,
+                allow_children_fallback=allow_children_fallback,
+                include_self_in_fallback=include_self_in_parent_fallback,
+                **parent_kwargs,
             )
-            scope = next(visible_parents, None)
-            if scope is None:
+            if not visible_parents:
                 raise self._control_lookup_error(locator, "No visible parent control matched the Windows locator scope.")
-            if next(visible_parents, None) is not None:
+            if len(visible_parents) > 1:
                 raise self._control_lookup_error(locator, "Multiple visible parent controls matched the Windows locator scope.")
+            scope = visible_parents[0]
 
         target_kwargs = self._target_locator_kwargs(locator)
         if exact_control_titles and "title" in target_kwargs:
             target_kwargs["control_title"] = target_kwargs.pop("title")
-        visible_controls = filter(
-            self._control_is_visible,
-            self._matching_controls(scope, allow_children_fallback=allow_children_fallback or bool(parent_kwargs), **target_kwargs),
+        visible_controls = self._visible_matching_controls(
+            scope,
+            allow_children_fallback=allow_children_fallback or bool(parent_kwargs),
+            **target_kwargs,
         )
         index = locator.get("index")
         if index is None:
-            control = next(visible_controls, None)
-            if control is not None:
-                if next(visible_controls, None) is not None:
-                    raise self._control_lookup_error(locator, "Multiple visible Windows controls matched; refine the locator or supply an index.")
-                return control
-        else:
-            for position, control in enumerate(visible_controls, start=1):
-                if position == index:
-                    return control
+            if len(visible_controls) == 1:
+                return visible_controls[0]
+            if len(visible_controls) > 1:
+                raise self._control_lookup_error(locator, "Multiple visible Windows controls matched; refine the locator or supply an index.")
+        elif 1 <= index <= len(visible_controls):
+            return visible_controls[index - 1]
         raise self._control_lookup_error(locator)
 
     def _control_lookup_error(self, query: dict[str, Any], message: str = "Windows control was not found.") -> LookupError:
@@ -3936,6 +4023,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         automation_id: str | None = None,
         title_re: str | None = None,
         control_title: str | None = None,
+        include_self: bool = False,
     ) -> list[Any]:
         """Bounded pre-order children() traversal matching ui_snapshot when FindAll misses nested submenus."""
         pattern = re.compile(title_re) if title_re is not None else None
@@ -3943,8 +4031,11 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         seen_identities: set[int] = set()
         matches: list[Any] = []
         visited = 0
-        root_children = list(self._safe_call(getattr(scope, "children", None)) or [])[:_CHILDREN_FALLBACK_MAX_CHILDREN]
-        stack: list[tuple[Any, int]] = [(child, 1) for child in reversed(root_children)]
+        if include_self:
+            stack: list[tuple[Any, int]] = [(scope, 0)]
+        else:
+            root_children = list(self._safe_call(getattr(scope, "children", None)) or [])[:_CHILDREN_FALLBACK_MAX_CHILDREN]
+            stack = [(child, 1) for child in reversed(root_children)]
         while stack and visited < _CHILDREN_FALLBACK_MAX_NODES:
             child, depth = stack.pop()
             runtime_id = self._element_runtime_id(child)
@@ -4090,7 +4181,9 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             uia = IUIA()
             if element.GetCurrentPropertyValue(uia.UIA_dll.UIA_IsTextPatternAvailablePropertyId):
                 pattern = element.GetCurrentPattern(uia.UIA_dll.UIA_TextPatternId)
-                return pattern.QueryInterface(uia.ui_automation_client.IUIAutomationTextPattern).DocumentRange.GetText(-1)
+                text = pattern.QueryInterface(uia.ui_automation_client.IUIAutomationTextPattern).DocumentRange.GetText(-1)
+                if text:
+                    return text
         return element.CurrentName or ""
 
     @staticmethod

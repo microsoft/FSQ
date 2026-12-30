@@ -297,6 +297,62 @@ def test_clean_chromium_profile_preconfigures_isolated_downloads_and_preserves_o
     assert not profile_dir.exists()
 
 
+def test_cleanup_case_profile_dir_retries_transient_winerror32_and_caps_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from fsq_agent.execution import lifecycle as lifecycle_mod
+
+    profile_dir = tmp_path / "locked-profile"
+    profile_dir.mkdir()
+    (profile_dir / "journal.baj").write_bytes(b"cache")
+
+    real_rmtree = shutil.rmtree
+    attempts = 0
+    sleeps: list[float] = []
+
+    def flaky_rmtree(path: Path, *args: object, **kwargs: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            exc = PermissionError(13, "The process cannot access the file because it is being used by another process")
+            exc.winerror = 32  # type: ignore[attr-defined]
+            raise exc
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_mod.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(lifecycle_mod.time, "sleep", sleeps.append)
+
+    ok, err = cleanup_case_profile_dir(profile_dir)
+    assert ok is True
+    assert err is None
+    assert not profile_dir.exists()
+    assert attempts == 3
+    assert sleeps == [0.15, 0.30]
+
+    # Exhausting retries returns (False, detail) safely without raising and stays within max_total_wait_seconds.
+    stuck_dir = tmp_path / "stuck-profile"
+    stuck_dir.mkdir()
+    stuck_sleeps: list[float] = []
+
+    def always_locked(_path: Path, *_args: object, **_kwargs: object) -> None:
+        exc = PermissionError(13, "[WinError 32] locked")
+        exc.winerror = 32  # type: ignore[attr-defined]
+        raise exc
+
+    monkeypatch.setattr(lifecycle_mod.shutil, "rmtree", always_locked)
+    monkeypatch.setattr(lifecycle_mod.time, "sleep", stuck_sleeps.append)
+
+    ok_stuck, err_stuck = cleanup_case_profile_dir(stuck_dir)
+    assert ok_stuck is False
+    assert err_stuck is not None
+    assert "PermissionError" in err_stuck
+    assert len(stuck_sleeps) == 5
+    assert sum(stuck_sleeps) == pytest.approx(2.8)
+
+
 def test_isolation_none_does_not_inject_user_data_dir(tmp_path: Path) -> None:
     case_path = tmp_path / "no-isolation.fsq.yaml"
     case_path.write_text(
