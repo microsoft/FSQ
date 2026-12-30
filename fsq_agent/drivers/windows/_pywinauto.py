@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from collections.abc import Callable, Sequence
@@ -144,6 +145,9 @@ UI_SNAPSHOT_MAX_DEPTH = 48
 UI_SNAPSHOT_MAX_NODES = 2500
 UI_SNAPSHOT_MAX_CHILDREN = 250
 UI_SNAPSHOT_MAX_XML_CHARS = 80_000
+_CHILDREN_FALLBACK_MAX_DEPTH = UI_SNAPSHOT_MAX_DEPTH
+_CHILDREN_FALLBACK_MAX_NODES = 1000
+_CHILDREN_FALLBACK_MAX_CHILDREN = UI_SNAPSHOT_MAX_CHILDREN
 WINDOWS_COMPACT_DEPTH_STEPDOWNS = (24, 16, 12, 8, 6)
 WINDOWS_COMPACT_SIBLING_STEPDOWNS = (None, 120, 60, 30, 15)
 MOUSE_DRAG_STEP_PIXELS = 15
@@ -295,6 +299,57 @@ def _has_explicit_user_data_dir(launch_args: Sequence[str]) -> bool:
     return False
 
 
+def _prepare_chromium_isolated_profile_downloads(profile_dir: Path) -> Path:
+    """Provision a per-case Downloads directory and Default/Preferences inside an isolated Chromium profile."""
+    downloads_dir = profile_dir / "Downloads"
+    downloads_dir.mkdir(parents=True, exist_ok=True)
+    default_dir = profile_dir / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    preferences_path = default_dir / "Preferences"
+    prefs: dict[str, Any] = {}
+    if preferences_path.exists():
+        try:
+            raw = preferences_path.read_text(encoding="utf-8")
+        except OSError:
+            return downloads_dir
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, TypeError):
+                return downloads_dir
+            if not isinstance(parsed, dict):
+                return downloads_dir
+            prefs = parsed
+
+    downloads_dir_str = str(downloads_dir)
+    download_prefs = prefs.get("download")
+    if not isinstance(download_prefs, dict):
+        download_prefs = {}
+        prefs["download"] = download_prefs
+    download_prefs.setdefault("default_directory", downloads_dir_str)
+    download_prefs.setdefault("directory_upgrade", True)
+    download_prefs.setdefault("prompt_for_download", False)
+
+    savefile_prefs = prefs.get("savefile")
+    if not isinstance(savefile_prefs, dict):
+        savefile_prefs = {}
+        prefs["savefile"] = savefile_prefs
+    savefile_prefs.setdefault("default_directory", downloads_dir_str)
+
+    serialized = json.dumps(prefs, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=".Preferences.", suffix=".tmp", dir=default_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        tmp_path.replace(preferences_path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return downloads_dir
+
+
 def _parse_launch_window_isolation_flags(launch_args: list[str]) -> tuple[bool, bool]:
     requires_new_window = False
     requires_isolated_profile = False
@@ -426,6 +481,7 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
             params.extra_args or None,
         )
         if self._case_profile_dir is not None and _is_chromium_browser_executable(app_path) and not _has_explicit_user_data_dir(launch_args):
+            _prepare_chromium_isolated_profile_downloads(self._case_profile_dir)
             launch_args = [f"--user-data-dir={self._case_profile_dir}", *launch_args]
         requires_new_window, requires_isolated_profile = _parse_launch_window_isolation_flags(launch_args)
         cmd = subprocess.list2cmdline([app_path, *launch_args])
@@ -1492,7 +1548,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                 if parent_kwargs:
                     raw_parents: list[Any] = []
                     for candidate_window in windows:
-                        raw_parents.extend(self._matching_controls(candidate_window, **parent_kwargs))
+                        raw_parents.extend(
+                            self._matching_controls(
+                                candidate_window,
+                                allow_children_fallback=candidate_window is not window,
+                                **parent_kwargs,
+                            )
+                        )
                     parent_matches = self._deduplicate_controls_by_runtime_id(raw_parents)
                     visible_parents = [control for control in parent_matches if self._control_is_visible(control)]
                     if not visible_parents:
@@ -1512,7 +1574,13 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                     scopes = windows
                 raw_matches: list[Any] = []
                 for scope in scopes:
-                    raw_matches.extend(self._matching_controls(scope, **target_kwargs))
+                    raw_matches.extend(
+                        self._matching_controls(
+                            scope,
+                            allow_children_fallback=(scope is not window),
+                            **target_kwargs,
+                        )
+                    )
                 matches = self._deduplicate_controls_by_runtime_id(raw_matches)
                 visible_matches = [control for control in matches if self._control_is_visible(control)]
                 if not visible_matches:
@@ -1550,7 +1618,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     ) -> Any | None:
         for aux_window in aux_windows:
             try:
-                return self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
+                return self._visible_control_from_locator(
+                    aux_window,
+                    locator_dict,
+                    exact_control_titles=True,
+                    allow_children_fallback=True,
+                )
             except LookupError as exc:
                 if "Multiple visible" in str(exc):
                     return None
@@ -1586,7 +1659,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                                     aux_windows = self._active_auxiliary_windows(window)
                                 for aux_window in aux_windows:
                                     try:
-                                        control = self._visible_control_from_locator(aux_window, locator_dict, exact_control_titles=True)
+                                        control = self._visible_control_from_locator(
+                                            aux_window,
+                                            locator_dict,
+                                            exact_control_titles=True,
+                                            allow_children_fallback=True,
+                                        )
                                         break
                                     except LookupError as aux_exc:
                                         if "Multiple visible" in str(aux_exc):
@@ -3508,7 +3586,12 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         exact_titles = not ("title_re" in locator or bool(self._parent_locator_kwargs(locator)))
         for aux_window in aux_windows:
             try:
-                return self._visible_control_from_locator(aux_window, locator, exact_control_titles=exact_titles)
+                return self._visible_control_from_locator(
+                    aux_window,
+                    locator,
+                    exact_control_titles=exact_titles,
+                    allow_children_fallback=True,
+                )
             except LookupError as exc:
                 if "Multiple visible" in str(exc):
                     raise
@@ -3724,12 +3807,22 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
                             raise LookupError(f"Windows pointer coordinate ({point[0]}, {point[1]}) is outside the bound window bounds ({left}, {top}, {right}, {bottom}).")
                 return point, retried, bounds
 
-    def _visible_control_from_locator(self, scope: Any, locator: dict[str, Any], *, exact_control_titles: bool = False) -> Any:
+    def _visible_control_from_locator(
+        self,
+        scope: Any,
+        locator: dict[str, Any],
+        *,
+        exact_control_titles: bool = False,
+        allow_children_fallback: bool = False,
+    ) -> Any:
         parent_kwargs = self._parent_locator_kwargs(locator)
         if parent_kwargs:
             if exact_control_titles and "title" in parent_kwargs:
                 parent_kwargs["control_title"] = parent_kwargs.pop("title")
-            visible_parents = filter(self._control_is_visible, self._matching_controls(scope, **parent_kwargs))
+            visible_parents = filter(
+                self._control_is_visible,
+                self._matching_controls(scope, allow_children_fallback=allow_children_fallback, **parent_kwargs),
+            )
             scope = next(visible_parents, None)
             if scope is None:
                 raise self._control_lookup_error(locator, "No visible parent control matched the Windows locator scope.")
@@ -3739,7 +3832,10 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
         target_kwargs = self._target_locator_kwargs(locator)
         if exact_control_titles and "title" in target_kwargs:
             target_kwargs["control_title"] = target_kwargs.pop("title")
-        visible_controls = filter(self._control_is_visible, self._matching_controls(scope, **target_kwargs))
+        visible_controls = filter(
+            self._control_is_visible,
+            self._matching_controls(scope, allow_children_fallback=allow_children_fallback or bool(parent_kwargs), **target_kwargs),
+        )
         index = locator.get("index")
         if index is None:
             control = next(visible_controls, None)
@@ -3768,18 +3864,114 @@ class PywinautoWindowsDriver(AIAssertionBackendToolMixin):
     def _target_locator_kwargs(self, locator: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key in ("title", "title_re", "control_type", "automation_id", "class_name") if isinstance(value := locator.get(key), str) and value.strip()}
 
-    def _matching_controls(self, scope: Any, *, automation_id: str | None = None, title_re: str | None = None, control_title: str | None = None, **kwargs: Any) -> list[Any]:
-        candidates = self._control_descendants(self._resolve_scope_wrapper(scope), **kwargs)
+    def _matching_controls(
+        self,
+        scope: Any,
+        *,
+        automation_id: str | None = None,
+        title_re: str | None = None,
+        control_title: str | None = None,
+        allow_children_fallback: bool = False,
+        **kwargs: Any,
+    ) -> list[Any]:
+        resolved_scope = self._resolve_scope_wrapper(scope)
+        candidates = self._control_descendants(resolved_scope, **kwargs)
         if automation_id is None and title_re is None and control_title is None:
-            return candidates
+            matched = candidates
+        else:
+            pattern = re.compile(title_re) if title_re is not None else None
+            matched = [
+                control
+                for control in candidates
+                if (automation_id is None or self._control_matches_automation_id(control, automation_id))
+                and (control_title is None or self._control_title(control) == control_title)
+                and (pattern is None or ((title := self._control_title(control)) is not None and pattern.search(title) is not None))
+            ]
+        if matched or not allow_children_fallback:
+            return matched
+        return self._children_fallback_controls(
+            resolved_scope,
+            title=kwargs.get("title"),
+            control_type=kwargs.get("control_type"),
+            class_name=kwargs.get("class_name"),
+            automation_id=automation_id,
+            title_re=title_re,
+            control_title=control_title,
+        )
+
+    def _control_matches_fallback_filters(
+        self,
+        control: Any,
+        *,
+        title: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        automation_id: str | None = None,
+        pattern: re.Pattern[str] | None = None,
+        control_title: str | None = None,
+    ) -> bool:
+        if control_type is not None and self._element_attr(control, "control_type") != control_type:
+            return False
+        if class_name is not None and self._element_attr(control, "class_name") != class_name:
+            return False
+        if automation_id is not None and not self._control_matches_automation_id(control, automation_id):
+            return False
+        if title is not None or control_title is not None or pattern is not None:
+            actual_title = self._control_title(control)
+            if title is not None and actual_title != title:
+                return False
+            if control_title is not None and actual_title != control_title:
+                return False
+            if pattern is not None and (actual_title is None or pattern.search(actual_title) is None):
+                return False
+        return True
+
+    def _children_fallback_controls(
+        self,
+        scope: Any,
+        *,
+        title: str | None = None,
+        control_type: str | None = None,
+        class_name: str | None = None,
+        automation_id: str | None = None,
+        title_re: str | None = None,
+        control_title: str | None = None,
+    ) -> list[Any]:
+        """Bounded pre-order children() traversal matching ui_snapshot when FindAll misses nested submenus."""
         pattern = re.compile(title_re) if title_re is not None else None
-        return [
-            control
-            for control in candidates
-            if (automation_id is None or self._control_matches_automation_id(control, automation_id))
-            and (control_title is None or self._control_title(control) == control_title)
-            and (pattern is None or ((title := self._control_title(control)) is not None and pattern.search(title) is not None))
-        ]
+        seen_runtime_ids: set[tuple[Any, ...]] = set()
+        seen_identities: set[int] = set()
+        matches: list[Any] = []
+        visited = 0
+        root_children = list(self._safe_call(getattr(scope, "children", None)) or [])[:_CHILDREN_FALLBACK_MAX_CHILDREN]
+        stack: list[tuple[Any, int]] = [(child, 1) for child in reversed(root_children)]
+        while stack and visited < _CHILDREN_FALLBACK_MAX_NODES:
+            child, depth = stack.pop()
+            runtime_id = self._element_runtime_id(child)
+            if runtime_id is not None:
+                if runtime_id in seen_runtime_ids:
+                    continue
+                seen_runtime_ids.add(runtime_id)
+            else:
+                obj_id = id(child)
+                if obj_id in seen_identities:
+                    continue
+                seen_identities.add(obj_id)
+            visited += 1
+            if self._control_matches_fallback_filters(
+                child,
+                title=title,
+                control_type=control_type,
+                class_name=class_name,
+                automation_id=automation_id,
+                pattern=pattern,
+                control_title=control_title,
+            ):
+                matches.append(child)
+            if depth < _CHILDREN_FALLBACK_MAX_DEPTH:
+                sub_children = list(self._safe_call(getattr(child, "children", None)) or [])[:_CHILDREN_FALLBACK_MAX_CHILDREN]
+                stack.extend((sub_child, depth + 1) for sub_child in reversed(sub_children))
+        return matches
 
     def _control_descendants(self, scope: Any, **kwargs: Any) -> list[Any]:
         element = self._native_uia_element(scope)

@@ -39,6 +39,26 @@ _ESCAPE_KEY_VALUES = frozenset({"{esc}", "{escape}", "esc", "escape"})
 _CLICK_RETRY_ALIASES = frozenset({"clickOn", "rightClickOn"})
 
 
+def _ends_with_unescaped_alternation(pattern: str) -> bool:
+    if not pattern.endswith("|"):
+        return False
+    trailing_backslashes = len(pattern) - 1 - len(pattern[:-1].rstrip("\\"))
+    return trailing_backslashes % 2 == 0
+
+
+def _sanitize_tab_title_re(title_re: str) -> str:
+    if _TAB_MEMORY_USAGE_SUFFIX not in title_re:
+        return title_re
+    prefix = title_re.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
+    if not prefix or _ends_with_unescaped_alternation(prefix):
+        return title_re
+    try:
+        re.compile(prefix)
+    except re.error:
+        return title_re
+    return prefix
+
+
 def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
     sanitized = dict(locator)
     control_type = sanitized.get("control_type")
@@ -54,10 +74,8 @@ def _sanitize_locator_dict(locator: dict[str, Any]) -> dict[str, Any]:
             sanitized.pop("title", None)
     elif control_type == "TabItem":
         title_re = sanitized.get("title_re")
-        if isinstance(title_re, str) and _TAB_MEMORY_USAGE_SUFFIX in title_re:
-            prefix = title_re.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]
-            if prefix:
-                sanitized["title_re"] = prefix
+        if isinstance(title_re, str):
+            sanitized["title_re"] = _sanitize_tab_title_re(title_re)
         title = sanitized.get("title")
         if isinstance(title, str) and _TAB_MEMORY_USAGE_SUFFIX in title:
             prefix = title.split(_TAB_MEMORY_USAGE_SUFFIX, 1)[0]

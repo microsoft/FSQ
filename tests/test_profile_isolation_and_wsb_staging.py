@@ -230,6 +230,73 @@ def test_clean_case_reuses_same_profile_dir_across_multiple_launches_and_cleans_
     assert manifest["metadata"]["isolation"] == "clean"
 
 
+def test_clean_chromium_profile_preconfigures_isolated_downloads_and_preserves_on_relaunch(tmp_path: Path) -> None:
+    profile_dir = tmp_path / "case-profile"
+    profile_dir.mkdir()
+    driver, cmds = _make_stubbed_windows_driver(
+        app_path=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        case_profile_dir=profile_dir,
+    )
+    try:
+        # 1. First launch creates <profile_dir>/Downloads and <profile_dir>/Default/Preferences.
+        first = driver._launch_app(WindowsLaunchAppParams())
+        assert first["status"] == "passed"
+        downloads_dir = profile_dir / "Downloads"
+        prefs_path = profile_dir / "Default" / "Preferences"
+        assert downloads_dir.is_dir()
+        assert prefs_path.is_file()
+        prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        assert prefs["download"] == {
+            "default_directory": str(downloads_dir),
+            "directory_upgrade": True,
+            "prompt_for_download": False,
+        }
+        assert prefs["savefile"] == {"default_directory": str(downloads_dir)}
+        assert f"--user-data-dir={profile_dir}" in cmds[0]
+
+        # 2. Simulate a file downloaded during the Case and browser-written preference keys.
+        downloaded_file = downloads_dir / "sample-1.pdf"
+        downloaded_file.write_bytes(b"%PDF-1.4")
+        prefs["browser"] = {"check_default_browser": False}
+        prefs["download"]["extensions_to_open"] = "pdf"
+        prefs_path.write_text(json.dumps(prefs), encoding="utf-8")
+
+        # 3. Second launch within the same Case reuses Downloads without clearing files or overwriting keys.
+        second = driver._launch_app(WindowsLaunchAppParams())
+        assert second["status"] == "passed"
+        assert downloaded_file.read_bytes() == b"%PDF-1.4"
+        merged_prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+        assert merged_prefs["browser"] == {"check_default_browser": False}
+        assert merged_prefs["download"]["extensions_to_open"] == "pdf"
+        assert merged_prefs["download"]["default_directory"] == str(downloads_dir)
+        assert merged_prefs["download"]["directory_upgrade"] is True
+        assert merged_prefs["download"]["prompt_for_download"] is False
+        assert merged_prefs["savefile"]["default_directory"] == str(downloads_dir)
+    finally:
+        driver.close()
+
+    # 4. Non-Chromium apps do not get Chromium Preferences or Downloads created inside profile_dir.
+    non_chromium_profile = tmp_path / "notepad-profile"
+    non_chromium_profile.mkdir()
+    notepad_driver, _ = _make_stubbed_windows_driver(
+        app_path=r"C:\Windows\System32\notepad.exe",
+        case_profile_dir=non_chromium_profile,
+    )
+    try:
+        res = notepad_driver._launch_app(WindowsLaunchAppParams())
+        assert res["status"] == "passed"
+        assert not (non_chromium_profile / "Downloads").exists()
+        assert not (non_chromium_profile / "Default" / "Preferences").exists()
+    finally:
+        notepad_driver.close()
+
+    # 5. Cleanup removes profile_dir including Downloads.
+    ok, err = cleanup_case_profile_dir(profile_dir)
+    assert ok is True
+    assert err is None
+    assert not profile_dir.exists()
+
+
 def test_isolation_none_does_not_inject_user_data_dir(tmp_path: Path) -> None:
     case_path = tmp_path / "no-isolation.fsq.yaml"
     case_path.write_text(
