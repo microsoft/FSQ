@@ -3,7 +3,13 @@
 
 from fsq_agent.application._quick_test import get_quick_test_context, prepare_quick_test, resolve_explicit_save_destination
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_error_diagnosis, build_quick_test_run_diagnosis
-from fsq_agent.application._quick_test_execution import execute_prepared_quick_test, promote_recorded_quick_test_candidate, run_quick_test
+from fsq_agent.application._quick_test_execution import (
+    attempt_guarded_single_round_repair,
+    execute_prepared_quick_test,
+    promote_recorded_quick_test_candidate,
+    run_quick_test,
+    run_recorded_case_static_check,
+)
 from fsq_agent.application._quick_test_replay import (
     discover_quick_test_suite_cases,
     render_suite_junit_xml,
@@ -27,6 +33,7 @@ from fsq_agent.application.contracts.quick_test import (
     QuickTestSandboxMount,
     QuickTestSandboxSpec,
     QuickTestSpec,
+    QuickTestStaticCheckResult,
     QuickTestSuiteReplayRequest,
     QuickTestSuiteReplayResult,
     QuickTestTargetSpec,
@@ -49,10 +56,12 @@ __all__ = [
     "QuickTestSandboxMount",
     "QuickTestSandboxSpec",
     "QuickTestSpec",
+    "QuickTestStaticCheckResult",
     "QuickTestSuiteReplayRequest",
     "QuickTestSuiteReplayResult",
     "QuickTestTargetSpec",
     "QuickTestVerifyOnSaveResult",
+    "attempt_guarded_single_round_repair",
     "build_quick_test_error_diagnosis",
     "build_quick_test_run_diagnosis",
     "discover_quick_test_suite_cases",
@@ -66,4 +75,5 @@ __all__ = [
     "replay_quick_test_suite",
     "resolve_explicit_save_destination",
     "run_quick_test",
+    "run_recorded_case_static_check",
 ]

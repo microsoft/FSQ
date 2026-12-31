@@ -43,6 +43,7 @@ from fsq_agent.application.contracts import (
     QuickTestSandboxMount,
     QuickTestSandboxSpec,
     QuickTestSpec,
+    QuickTestStaticCheckResult,
     QuickTestSuiteReplayRequest,
     QuickTestSuiteReplayResult,
     QuickTestTargetSpec,
@@ -98,6 +99,7 @@ from fsq_agent.application.providers import (
     request_github_device_code,
 )
 from fsq_agent.application.quick_test import (
+    attempt_guarded_single_round_repair,
     build_quick_test_error_diagnosis,
     build_quick_test_run_diagnosis,
     discover_quick_test_suite_cases,
@@ -111,6 +113,7 @@ from fsq_agent.application.quick_test import (
     replay_quick_test_suite,
     resolve_explicit_save_destination,
     run_quick_test,
+    run_recorded_case_static_check,
 )
 from fsq_agent.application.runs import export_run_report, generate_run_html, get_run_report, list_runs, read_run_logs, resolve_run_artifact, show_run
 from fsq_agent.application.secrets import delete_runtime_secret, list_runtime_secrets, set_runtime_secret
@@ -168,6 +171,7 @@ __all__ = [
     "QuickTestSandboxMount",
     "QuickTestSandboxSpec",
     "QuickTestSpec",
+    "QuickTestStaticCheckResult",
     "QuickTestSuiteReplayRequest",
     "QuickTestSuiteReplayResult",
     "QuickTestTargetSpec",
@@ -190,6 +194,7 @@ __all__ = [
     "SandboxBackend",
     "ShowRunRequest",
     "ShowRunResult",
+    "attempt_guarded_single_round_repair",
     "build_quick_test_error_diagnosis",
     "build_quick_test_run_diagnosis",
     "check_knowledge",
@@ -237,6 +242,7 @@ __all__ = [
     "resolve_run_artifact",
     "result_record",
     "run_quick_test",
+    "run_recorded_case_static_check",
     "save_recorded_case",
     "set_runtime_secret",
     "show_run",

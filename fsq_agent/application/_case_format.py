@@ -13,14 +13,10 @@ from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.application.contracts.cases import CaseFormatBatchRequest, CaseFormatBatchResult, CaseFormatDiagnostic, CaseFormatRequest, CaseFormatResult
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.case_dsl import (
-    FsqCaseLoader,
-    FsqCaseSerializer,
-    check_case_hygiene,
     extract_inherited_lifecycle_header,
     is_fsq_case_file,
-    validate_case_lifecycle_references,
+    run_case_static_check,
 )
-from fsq_agent.models import ConfigurationError
 
 
 def format_case(request: CaseFormatRequest) -> CaseFormatResult:
@@ -29,25 +25,42 @@ def format_case(request: CaseFormatRequest) -> CaseFormatResult:
     base = {"path": path, "mode": request.mode, "warnings": ["case.suffix_deprecated: rename this Case to *.fsq.yaml"] if path.name.endswith(".codex.yaml") else []}
     try:
         if not is_fsq_case_file(path):
-            _invalid("Unsupported Case filename.", "case.suffix")
+            return CaseFormatResult(
+                **base,
+                valid=False,
+                diagnostics=[CaseFormatDiagnostic(code="case.suffix", message="Unsupported Case filename.", file=str(path), step_index=None, field_path=[])],
+            )
         before = path.read_bytes()
         source_stat = path.stat()
         before_text = before.decode("utf-8")
-        inherited_header = extract_inherited_lifecycle_header(before_text)
-        case = FsqCaseLoader().load_text(before_text, path)
-        if case.config.platform not in {"web", "android", "windows", "macos", "ios"}:
-            _invalid("Unsupported platform.", "case.platform", ["platform"])
-        snapshot = build_capability_registry(platform=case.config.platform).snapshot()
-        canonical = FsqCaseSerializer(snapshot).serialize(case, header_comment=inherited_header)
-        validate_case_lifecycle_references(case)
-        hygiene_warnings = check_case_hygiene(case)
-    except (ConfigurationError, UnicodeError, FileNotFoundError) as exc:
-        context = exc.context if isinstance(exc, ConfigurationError) else {}
-        errors = context.get("validation_errors") or [{"loc": context.get("field_path", []), "msg": str(exc) if isinstance(exc, ConfigurationError) else "Invalid or unavailable Case input."}]
+    except (UnicodeError, FileNotFoundError):
+        return CaseFormatResult(
+            **base,
+            valid=False,
+            diagnostics=[CaseFormatDiagnostic(code="case.invalid", message="Invalid or unavailable Case input.", file=str(path), step_index=None, field_path=[])],
+        )
+    inherited_header = extract_inherited_lifecycle_header(before_text)
+    static_result = run_case_static_check(
+        text=before_text,
+        path=path,
+        registry_snapshot_factory=lambda platform: build_capability_registry(platform=platform).snapshot(),
+        include_warnings=True,
+        header_comment=inherited_header,
+    )
+    if not static_result.valid or static_result.canonical_bytes is None:
         diagnostics = [
-            CaseFormatDiagnostic(code=context.get("code", "case.invalid"), message=error["msg"], file=str(path), step_index=context.get("step_index"), field_path=error["loc"]) for error in errors
+            CaseFormatDiagnostic(
+                code=item.code,
+                message=item.message,
+                file=item.file,
+                step_index=item.step_index,
+                field_path=list(item.field_path),
+            )
+            for item in static_result.errors
         ]
         return CaseFormatResult(**base, valid=False, diagnostics=diagnostics)
+    canonical = static_result.canonical_bytes
+    hygiene_warnings = list(static_result.warnings)
     different = before != canonical
     diff = (
         "".join(difflib.unified_diff(before.decode("utf-8").splitlines(keepends=True), canonical.decode("utf-8").splitlines(keepends=True), fromfile=str(path), tofile=str(path)))
@@ -82,10 +95,6 @@ def format_case(request: CaseFormatRequest) -> CaseFormatResult:
         needs_formatting=different,
         diff=diff,
     )
-
-
-def _invalid(message: str, code: str, field_path: list[str] | None = None) -> None:
-    raise ConfigurationError(message, context={"code": code, "field_path": field_path or []})
 
 
 def _discover_case_files_in_directory(root_dir: Path) -> list[Path]:

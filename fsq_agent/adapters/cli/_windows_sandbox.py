@@ -488,7 +488,9 @@ class SandboxCommandSpec:
     markdown_summary_path: Path | None = None
     suggest: bool = False
     save_case: str | bool | None = None
+    static_check: bool = True
     verify_on_save: bool = False
+    auto_repair: bool = False
     sandbox_spec: QuickTestSandboxSpec | None = None
     user_config_root: Path | None = None
     cli_wsb: bool = False

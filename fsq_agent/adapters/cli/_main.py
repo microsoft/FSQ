@@ -34,6 +34,7 @@ from fsq_agent.application import (
     QuickTestVerifyOnSaveResult,
     ReadRunLogsRequest,
     ShowRunRequest,
+    attempt_guarded_single_round_repair,
     build_quick_test_error_diagnosis,
     build_quick_test_run_diagnosis,
     check_knowledge,
@@ -69,6 +70,7 @@ from fsq_agent.application import (
     resolve_explicit_save_destination,
     result_record,
     run_quick_test,
+    run_recorded_case_static_check,
     set_runtime_secret,
     show_run,
 )
@@ -423,7 +425,9 @@ def quick_test_context(context: click.Context, platform: str, target_id: str | N
     help="Save passing recorded Case to fsq-tests/<platform>/<module>/<slug>.fsq.yaml (bare --save derives module/slug via AI).",
 )
 @click.option("--allow-shell-hooks", is_flag=True, default=False, help="Authorize runShell lifecycle hooks on host direct execution (enabled by default in WSB guest).")
-@click.option("--verify-on-save", is_flag=True, default=False, help="Run one cold strict replay verification immediately after saving the recorded Case.")
+@click.option("--static-check/--no-static-check", "static_check", default=True, help="Run Stage A static hygiene warnings before saving (hard errors are always enforced).")
+@click.option("--verify-on-save", is_flag=True, default=False, help="Run cold strict replay verification on the recorded candidate before saving to your repo.")
+@click.option("--auto-repair", is_flag=True, default=False, help="On cold replay failure, run one guarded action-path repair and re-verify before saving (implies --verify-on-save).")
 @click.option("--spec", "spec_source", default=None, metavar="-|FILE", help="Structured QuickTestSpec JSON or YAML file path, or '-' to read from stdin.")
 @click.pass_context
 def quick_test_run(
@@ -438,7 +442,9 @@ def quick_test_run(
     save_case: str | None,
     spec_source: str | None,
     allow_shell_hooks: bool = False,
+    static_check: bool = True,
     verify_on_save: bool = False,
+    auto_repair: bool = False,
 ) -> None:
     """Execute one Explore goal and optionally save its passing recording."""
     creating = _context_operation(context) == "case.create"
@@ -490,6 +496,7 @@ def quick_test_run(
     normalized_sandbox = merged["sandbox_backend"] if isinstance(merged["sandbox_backend"], str) else None
     sandbox_spec = merged["sandbox_spec"]
 
+    effective_verify_on_save = verify_on_save or auto_repair
     request = QuickTestPrepareRequest(
         platform=resolved_platform,
         goal=resolved_goal,
@@ -503,7 +510,9 @@ def quick_test_run(
         project_directory=cwd,
         save_case=resolved_save_case,
         allow_shell_hooks=True if allow_shell_hooks else None,
-        verify_on_save=verify_on_save,
+        static_check=static_check,
+        verify_on_save=effective_verify_on_save,
+        auto_repair=auto_repair,
     )
     project_root = project_cfg.root_dir if project_cfg is not None else cwd
     _emit_human_lifecycle_notice(context, platform=resolved_platform, project_cfg=project_cfg)
@@ -540,38 +549,37 @@ def quick_test_run(
                     external_popups=resolved_external_popups,
                     secret_env=tuple(resolved_secret_env),
                     save_case=request.save_case,
+                    static_check=request.static_check,
                     verify_on_save=request.verify_on_save,
+                    auto_repair=request.auto_repair,
                     sandbox_spec=sandbox_spec,  # type: ignore[arg-type]
                     cli_wsb=True,
                 ),
                 event_callback=progress,
             )
-            if request.save_case not in (None, False):
-                outcome = _apply_host_sandbox_save_promotion(
-                    outcome=outcome,
-                    platform=resolved_platform,
-                    goal=resolved_goal,
-                    save_case=request.save_case,
-                    project_root=project_root,
-                )
-            if request.verify_on_save:
-                outcome = _apply_host_sandbox_verify_on_save(
-                    outcome=outcome,
-                    current_directory=cwd,
-                    project_root=project_root,
-                    output_format=context.obj["output"],
-                    non_interactive=context.obj["non_interactive"],
-                    effective_app=effective_app,
-                    app_source=app_source,
-                    target_id=resolved_target_id,
-                    url=resolved_url,
-                    launch_args=tuple(resolved_launch_args),
-                    window_title_re=resolved_window_title_re,
-                    external_popups=resolved_external_popups,
-                    secret_env=tuple(resolved_secret_env),
-                    sandbox_spec=sandbox_spec,
-                    event_callback=progress,
-                )
+            outcome = _apply_host_sandbox_post_recording(
+                outcome=outcome,
+                platform=resolved_platform,
+                goal=resolved_goal,
+                save_case=request.save_case,
+                static_check=request.static_check,
+                verify_on_save=request.verify_on_save,
+                auto_repair=request.auto_repair,
+                current_directory=cwd,
+                project_root=project_root,
+                output_format=context.obj["output"],
+                non_interactive=context.obj["non_interactive"],
+                effective_app=effective_app,
+                app_source=app_source,
+                target_id=resolved_target_id,
+                url=resolved_url,
+                launch_args=tuple(resolved_launch_args),
+                window_title_re=resolved_window_title_re,
+                external_popups=resolved_external_popups,
+                secret_env=tuple(resolved_secret_env),
+                sandbox_spec=sandbox_spec,
+                event_callback=progress,
+            )
         except (KeyboardInterrupt, asyncio.CancelledError):
             progress.finish(ok=False)
             _application_error(
@@ -587,7 +595,12 @@ def quick_test_run(
             progress.finish(ok=False)
             _application_error(context, normalize_application_error(error))
         progress.finish(ok=outcome.exit_code == 0)
-        _emit_sandbox_outcome(context, outcome)
+        wsb_payload = outcome.terminal_record.get("result") if isinstance(outcome.terminal_record, dict) else None
+        try:
+            _emit_sandbox_outcome(context, outcome)
+        finally:
+            if isinstance(wsb_payload, dict):
+                _emit_human_case_create_post_notes(context, wsb_payload, verify_on_save_requested=effective_verify_on_save)
         return
 
     def check_cancelled():
@@ -602,7 +615,9 @@ def quick_test_run(
         verify_ok = verify_res is None or getattr(verify_res, "status", None) in {"success", "skipped"}
         run_ok = result.status == "success" and getattr(result, "save_case_outcome", None) not in {"conflict", "naming_failed", "failed"} and verify_ok
         progress.finish(ok=run_ok)
-        _emit_terminal(context, result.model_dump(mode="json"))
+        result_payload = result.model_dump(mode="json")
+        _emit_terminal(context, result_payload)
+        _emit_human_case_create_post_notes(context, result_payload, verify_on_save_requested=effective_verify_on_save)
     except (KeyboardInterrupt, asyncio.CancelledError):
         progress.finish(ok=False)
         _application_error(
@@ -748,9 +763,103 @@ def _build_sandbox_verify_on_save_result(
     )
 
 
-def _apply_host_sandbox_verify_on_save(
+def _emit_human_case_create_post_notes(
+    context: click.Context,
+    payload: dict[str, Any],
+    *,
+    verify_on_save_requested: bool,
+) -> None:
+    output_mode = str(context.obj.get("output") or "human").lower()
+    if output_mode != "human":
+        return
+    operation = _context_operation(context)
+    if operation not in {"case.create", "quick-test.run"}:
+        return
+    # Emit human-only post-notes on stderr so stdout remains pure JSON even in default human mode.
+    static_obj = payload.get("static_check")
+    if isinstance(static_obj, dict):
+        static_warnings = static_obj.get("warnings")
+        if isinstance(static_warnings, list) and static_warnings:
+            _safe_echo(f"Static check warnings ({len(static_warnings)}):", err=True)
+            for warning in static_warnings:
+                _safe_echo(f"  - {warning}", err=True)
+    verify_obj = payload.get("verify_on_save")
+    if isinstance(verify_obj, dict) and verify_obj.get("repaired") is True:
+        _safe_echo("Auto-repair succeeded (1 round):", err=True)
+        for item in verify_obj.get("repair_summary") or ():
+            _safe_echo(f"  - {item}", err=True)
+    if operation == "case.create" and payload.get("save_case_outcome") in {"created", "unchanged"} and not verify_on_save_requested:
+        _safe_echo("Tip: pass --verify-on-save --auto-repair to cold-replay and guard-repair before saving to your repo.", err=True)
+
+
+def _run_wsb_cold_replay_for_candidate(
+    *,
+    candidate_path: Path,
+    current_directory: Path,
+    project_root: Path,
+    output_format: str,
+    non_interactive: bool,
+    effective_app: str | None,
+    app_source: Literal["cli", "project_config"] | None,
+    target_id: str | None,
+    url: str | None,
+    launch_args: tuple[str, ...],
+    window_title_re: str | None,
+    external_popups: ExternalPopupSettings | None,
+    secret_env: tuple[str, ...],
+    sandbox_spec: Any,
+    event_callback: Any,
+) -> QuickTestVerifyOnSaveResult:
+    if event_callback is not None:
+        event_callback(
+            {
+                "phase": "verifying",
+                "message": f"Running cold strict replay verification for {candidate_path.name}...",
+                "case_path": str(candidate_path),
+            }
+        )
+    try:
+        replay_outcome = execute_in_windows_sandbox(
+            SandboxCommandSpec(
+                kind="case_test",
+                current_directory=current_directory,
+                project_root=project_root,
+                output_format=output_format,
+                non_interactive=non_interactive,
+                case_path=candidate_path,
+                case_paths=(candidate_path,),
+                app=effective_app,
+                app_source=app_source,
+                target_id=target_id,
+                url=url,
+                launch_args=launch_args,
+                window_title_re=window_title_re,
+                external_popups=external_popups,
+                secret_env=secret_env,
+                sandbox_spec=sandbox_spec,
+                cli_wsb=True,
+            ),
+            event_callback=event_callback,
+        )
+        return _build_sandbox_verify_on_save_result(replay_outcome, saved_path=candidate_path)
+    except ApplicationError as exc:
+        return QuickTestVerifyOnSaveResult(
+            status="error",
+            summary=exc.message,
+            case_path=candidate_path,
+            warnings=[exc.code.value],
+        )
+
+
+def _apply_host_sandbox_post_recording(
     *,
     outcome: SandboxExecutionOutcome,
+    platform: str,
+    goal: str,
+    save_case: str | bool | None,
+    static_check: bool,
+    verify_on_save: bool,
+    auto_repair: bool,
     current_directory: Path,
     project_root: Path,
     output_format: str,
@@ -773,67 +882,285 @@ def _apply_host_sandbox_verify_on_save(
     if not isinstance(payload, dict):
         return outcome
 
-    raw_saved = payload.get("saved_case_path")
-    saved_path = Path(raw_saved) if isinstance(raw_saved, str) and raw_saved else None
-    save_outcome = payload.get("save_case_outcome")
+    save_requested = save_case is not None and save_case is not False
+    effective_verify = verify_on_save or auto_repair
+    status = str(payload.get("status") or "error")
+    recording_draft = payload.get("recording_draft") if isinstance(payload.get("recording_draft"), bool) else None
+    candidate = outcome.recovered_candidate
+    candidate_eligible = status == "success" and recording_draft is not True and candidate is not None and candidate.path.is_file()
 
-    if saved_path is None or save_outcome not in {"created", "unchanged"}:
-        verify_result = QuickTestVerifyOnSaveResult(
+    if not save_requested:
+        if not effective_verify:
+            return outcome
+        updated_payload = dict(payload)
+        updated_payload["verify_on_save"] = QuickTestVerifyOnSaveResult(
             status="skipped",
             summary="Verify-on-save skipped because no Case was saved.",
-            case_path=saved_path,
+            case_path=None,
+        ).model_dump(mode="json")
+        updated_record = dict(record)
+        updated_record["result"] = updated_payload
+        return SandboxExecutionOutcome(
+            exit_code=outcome.exit_code,
+            terminal_record=updated_record,
+            stderr_text=outcome.stderr_text,
+            recovered_candidate=candidate,
         )
-    else:
+
+    if not candidate_eligible or candidate is None:
+        outcome = _apply_host_sandbox_save_promotion(
+            outcome=outcome,
+            platform=platform,
+            goal=goal,
+            save_case=save_case,
+            project_root=project_root,
+        )
+        if effective_verify and isinstance(outcome.terminal_record, dict) and isinstance(outcome.terminal_record.get("result"), dict):
+            updated_payload = dict(outcome.terminal_record["result"])
+            updated_payload["verify_on_save"] = QuickTestVerifyOnSaveResult(
+                status="skipped",
+                summary="Verify-on-save skipped because no Case was saved.",
+                case_path=None,
+            ).model_dump(mode="json")
+            updated_record = dict(outcome.terminal_record)
+            updated_record["result"] = updated_payload
+            return SandboxExecutionOutcome(
+                exit_code=outcome.exit_code,
+                terminal_record=updated_record,
+                stderr_text=outcome.stderr_text,
+                recovered_candidate=candidate,
+            )
+        return outcome
+
+    # Stage A: unified static check on recovered Run-local candidate before verification or publication.
+    try:
+        candidate_text = candidate.publication_bytes.decode("utf-8")
+    except UnicodeError:
+        candidate_text = None
+    static_res = run_recorded_case_static_check(
+        candidate.path,
+        include_warnings=static_check,
+        project_root=project_root,
+        text_override=candidate_text,
+    )
+    updated_payload = dict(payload)
+    updated_payload["static_check"] = static_res.model_dump(mode="json")
+    existing_warnings = list(updated_payload.get("warnings") or []) if isinstance(updated_payload.get("warnings"), list) else []
+    for warning in static_res.warnings:
+        if warning not in existing_warnings:
+            existing_warnings.append(warning)
+
+    if not static_res.passed:
+        for err in static_res.errors:
+            if err not in existing_warnings:
+                existing_warnings.append(err)
+        updated_payload["warnings"] = existing_warnings
+        updated_payload["saved_case_path"] = None
+        updated_payload["save_case_outcome"] = "failed"
+        if effective_verify:
+            updated_payload["verify_on_save"] = QuickTestVerifyOnSaveResult(
+                status="skipped",
+                summary="Verify-on-save skipped because Stage A static check failed.",
+                case_path=candidate.path,
+            ).model_dump(mode="json")
+        updated_record = dict(record)
+        updated_record["result"] = updated_payload
+        updated_record["warnings"] = existing_warnings
+        updated_record["status"] = "failed"
+        return SandboxExecutionOutcome(
+            exit_code=int(ExitCode.CASE_FAILED) if outcome.exit_code == 0 else outcome.exit_code,
+            terminal_record=updated_record,
+            stderr_text=outcome.stderr_text,
+            recovered_candidate=candidate,
+        )
+
+    updated_payload["warnings"] = existing_warnings
+    updated_record = dict(record)
+    updated_record["result"] = updated_payload
+    updated_record["warnings"] = existing_warnings
+    outcome = SandboxExecutionOutcome(
+        exit_code=outcome.exit_code,
+        terminal_record=updated_record,
+        stderr_text=outcome.stderr_text,
+        recovered_candidate=candidate,
+    )
+
+    if not effective_verify:
+        return _apply_host_sandbox_save_promotion(
+            outcome=outcome,
+            platform=platform,
+            goal=goal,
+            save_case=save_case,
+            project_root=project_root,
+        )
+
+    # Stage B: Verify-Before-Publish — replay Run-local candidate BEFORE writing to target repo.
+    first_verify = _run_wsb_cold_replay_for_candidate(
+        candidate_path=candidate.path,
+        current_directory=current_directory,
+        project_root=project_root,
+        output_format=output_format,
+        non_interactive=non_interactive,
+        effective_app=effective_app,
+        app_source=app_source,
+        target_id=target_id,
+        url=url,
+        launch_args=launch_args,
+        window_title_re=window_title_re,
+        external_popups=external_popups,
+        secret_env=secret_env,
+        sandbox_spec=sandbox_spec,
+        event_callback=event_callback,
+    )
+
+    verify_result: QuickTestVerifyOnSaveResult = first_verify
+    if first_verify.status == "success":
+        outcome = _apply_host_sandbox_save_promotion(
+            outcome=outcome,
+            platform=platform,
+            goal=goal,
+            save_case=save_case,
+            project_root=project_root,
+        )
+        promoted_payload = outcome.terminal_record["result"] if isinstance(outcome.terminal_record, dict) and isinstance(outcome.terminal_record.get("result"), dict) else updated_payload
+        raw_saved = promoted_payload.get("saved_case_path")
+        if isinstance(raw_saved, str) and raw_saved:
+            verify_result = first_verify.model_copy(update={"case_path": Path(raw_saved)})
+    elif auto_repair and first_verify.status not in {"cancelled", "skipped"}:
+        from fsq_agent.config import load_platform_settings
+
         if event_callback is not None:
             event_callback(
                 {
-                    "phase": "verifying",
-                    "message": f"Running cold strict replay verification for {saved_path.name}...",
-                    "case_path": str(saved_path),
+                    "phase": "repairing",
+                    "message": "Cold strict replay failed; running single-round guarded auto-repair...",
+                    "case_path": str(candidate.path),
                 }
             )
-        try:
-            replay_outcome = execute_in_windows_sandbox(
-                SandboxCommandSpec(
-                    kind="case_test",
-                    current_directory=current_directory,
-                    project_root=project_root,
-                    output_format=output_format,
-                    non_interactive=non_interactive,
-                    case_path=saved_path,
-                    case_paths=(saved_path,),
-                    app=effective_app,
-                    app_source=app_source,
-                    target_id=target_id,
-                    url=url,
-                    launch_args=launch_args,
-                    window_title_re=window_title_re,
-                    external_popups=external_popups,
-                    secret_env=secret_env,
-                    sandbox_spec=sandbox_spec,
-                    cli_wsb=True,
-                ),
+        host_settings = load_platform_settings(platform)
+        repaired_path, repair_summary, repair_error_code, repair_message = attempt_guarded_single_round_repair(
+            settings=host_settings,
+            goal=goal,
+            candidate_path=candidate.path,
+            replay_result=first_verify,
+            project_root=project_root,
+            candidate_text_override=candidate_text,
+        )
+        if repaired_path is None:
+            merged_warnings = list(first_verify.warnings)
+            if repair_error_code and repair_error_code not in merged_warnings:
+                merged_warnings.append(repair_error_code)
+            verify_result = first_verify.model_copy(
+                update={
+                    "status": "failed",
+                    "summary": repair_message,
+                    "repaired": False,
+                    "repair_summary": [],
+                    "repair_error_code": repair_error_code,
+                    "warnings": merged_warnings,
+                }
+            )
+            outcome = _set_wsb_unpromoted(outcome)
+        else:
+            second_verify = _run_wsb_cold_replay_for_candidate(
+                candidate_path=repaired_path,
+                current_directory=current_directory,
+                project_root=project_root,
+                output_format=output_format,
+                non_interactive=non_interactive,
+                effective_app=effective_app,
+                app_source=app_source,
+                target_id=target_id,
+                url=url,
+                launch_args=launch_args,
+                window_title_re=window_title_re,
+                external_popups=external_popups,
+                secret_env=secret_env,
+                sandbox_spec=sandbox_spec,
                 event_callback=event_callback,
             )
-            verify_result = _build_sandbox_verify_on_save_result(replay_outcome, saved_path=saved_path)
-        except ApplicationError as exc:
-            verify_result = QuickTestVerifyOnSaveResult(
-                status="error",
-                summary=exc.message,
-                case_path=saved_path,
-                warnings=[exc.code.value],
-            )
+            if second_verify.status == "success":
+                saved_path, save_outcome, save_warnings = promote_recorded_quick_test_candidate(
+                    platform=platform,
+                    goal=goal,
+                    status=status,
+                    candidate_path=repaired_path,
+                    recording_draft=recording_draft,
+                    save_case=save_case,
+                    project_root=project_root,
+                    repaired=True,
+                )
+                outcome = _apply_wsb_promotion_fields(outcome, saved_path=saved_path, save_outcome=save_outcome, save_warnings=save_warnings, status=status)
+                verify_result = second_verify.model_copy(
+                    update={
+                        "case_path": saved_path or repaired_path,
+                        "repaired": True,
+                        "repair_summary": repair_summary,
+                    }
+                )
+            else:
+                outcome = _set_wsb_unpromoted(outcome)
+                verify_result = second_verify.model_copy(update={"repaired": False, "repair_summary": repair_summary})
+    else:
+        outcome = _set_wsb_unpromoted(outcome)
 
-    updated_payload = dict(payload)
-    updated_payload["verify_on_save"] = verify_result.model_dump(mode="json")
-    updated_record = dict(record)
-    updated_record["result"] = updated_payload
+    final_record = dict(outcome.terminal_record) if isinstance(outcome.terminal_record, dict) else {}
+    final_payload = dict(final_record.get("result")) if isinstance(final_record.get("result"), dict) else {}
+    final_payload["verify_on_save"] = verify_result.model_dump(mode="json")
+    final_record["result"] = final_payload
     effective_exit = outcome.exit_code
     if verify_result.status not in {"success", "skipped"}:
-        if str(updated_payload.get("status") or "") == "success":
-            updated_record["status"] = verify_result.status
+        if str(final_payload.get("status") or "") == "success":
+            final_record["status"] = verify_result.status
         if effective_exit == 0:
             effective_exit = int(_case_exit_code(verify_result.status))
+    return SandboxExecutionOutcome(
+        exit_code=effective_exit,
+        terminal_record=final_record,
+        stderr_text=outcome.stderr_text,
+        recovered_candidate=outcome.recovered_candidate,
+    )
+
+
+def _set_wsb_unpromoted(outcome: SandboxExecutionOutcome) -> SandboxExecutionOutcome:
+    if not isinstance(outcome.terminal_record, dict) or not isinstance(outcome.terminal_record.get("result"), dict):
+        return outcome
+    updated_payload = dict(outcome.terminal_record["result"])
+    updated_payload["saved_case_path"] = None
+    updated_payload["save_case_outcome"] = "skipped"
+    updated_record = dict(outcome.terminal_record)
+    updated_record["result"] = updated_payload
+    return SandboxExecutionOutcome(
+        exit_code=outcome.exit_code,
+        terminal_record=updated_record,
+        stderr_text=outcome.stderr_text,
+        recovered_candidate=outcome.recovered_candidate,
+    )
+
+
+def _apply_wsb_promotion_fields(
+    outcome: SandboxExecutionOutcome,
+    *,
+    saved_path: Path | None,
+    save_outcome: str,
+    save_warnings: list[str],
+    status: str,
+) -> SandboxExecutionOutcome:
+    if not isinstance(outcome.terminal_record, dict) or not isinstance(outcome.terminal_record.get("result"), dict):
+        return outcome
+    updated_payload = dict(outcome.terminal_record["result"])
+    updated_payload["saved_case_path"] = str(saved_path) if saved_path is not None else None
+    updated_payload["save_case_outcome"] = save_outcome
+    existing_warnings = list(updated_payload.get("warnings") or []) if isinstance(updated_payload.get("warnings"), list) else []
+    updated_payload["warnings"] = [*existing_warnings, *save_warnings]
+    updated_record = dict(outcome.terminal_record)
+    updated_record["result"] = updated_payload
+    updated_record["warnings"] = updated_payload["warnings"]
+    effective_exit = outcome.exit_code
+    if save_outcome in {"conflict", "naming_failed", "failed"}:
+        updated_record["status"] = "failed"
+        if effective_exit == 0:
+            effective_exit = int(ExitCode.CASE_FAILED)
     return SandboxExecutionOutcome(
         exit_code=effective_exit,
         terminal_record=updated_record,

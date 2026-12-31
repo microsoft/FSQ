@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from fsq_agent.ai_services._ai_assertion import AIAssertionEvaluator
+from fsq_agent.ai_services._case_repair import CaseRepairAnalyzer
 from fsq_agent.ai_services._case_suggestion import CaseSuggestionAnalyzer
 from fsq_agent.ai_services._quick_test import QuickTestIntentAnalyzer
 from fsq_agent.ai_services._quick_test_naming import QuickTestCaseNamingAnalyzer
@@ -21,6 +22,10 @@ def build_ai_assertion_evaluator(settings: Settings) -> AIAssertionEvaluator:
 
 def build_case_suggestion_analyzer(settings: Settings) -> CaseSuggestionAnalyzer:
     return CaseSuggestionAnalyzer(build_model_provider_session(settings), reasoning_effort=settings.agent_runtime.reasoning_effort)
+
+
+def build_case_repair_analyzer(settings: Settings) -> CaseRepairAnalyzer:
+    return CaseRepairAnalyzer(build_model_provider_session(settings), reasoning_effort=settings.agent_runtime.reasoning_effort)
 
 
 def build_quick_test_intent_analyzer(settings: Settings) -> QuickTestIntentAnalyzer:

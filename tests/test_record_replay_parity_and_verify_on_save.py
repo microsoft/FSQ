@@ -646,7 +646,8 @@ def test_execute_prepared_quick_test_verify_on_save_invokes_replay_quick_test(tm
     saved_text = run_result.saved_case_path.read_text(encoding="utf-8")
     assert saved_text.startswith("# Inherited from fsq.yaml (web): onCaseStart=[@hooks/web/dismiss-fre.fsq.yaml]\n")
     assert len(replayed_requests) == 1
-    assert replayed_requests[0].case_path == run_result.saved_case_path
+    # Verify-Before-Publish: cold strict replay runs on the Run-local candidate BEFORE publishing to target repo.
+    assert replayed_requests[0].case_path == run_result.candidate_case_path
     assert run_result.verify_on_save is not None
     assert run_result.verify_on_save.status == "success"
     assert run_result.verify_on_save.run_id == "cold-replay-1"

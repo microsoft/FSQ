@@ -16,7 +16,16 @@ from typing import TYPE_CHECKING, Any, Literal
 import yaml
 
 from fsq_agent._capability_bootstrap import build_capability_registry
-from fsq_agent.case_dsl import FSQ_CASE_SUFFIX, FsqCaseLoader, FsqCaseSerializer, FsqExecutableStepAdapter, is_fsq_case_file
+from fsq_agent.case_dsl import (
+    ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE,
+    ABSOLUTE_COORDINATE_RECORDING_MESSAGE,
+    FSQ_CASE_SUFFIX,
+    FsqCaseLoader,
+    FsqCaseSerializer,
+    FsqExecutableStepAdapter,
+    find_absolute_coordinate_commands,
+    is_fsq_case_file,
+)
 from fsq_agent.config import load_windows_application_catalogue
 from fsq_agent.models import ConfigurationError, RunEvent, Task, TaskResult
 
@@ -28,10 +37,6 @@ if TYPE_CHECKING:
 
 RecordingStatus = Literal["recorded", "skipped", "failed"]
 _DEFAULT_PUBLICATION = object()
-ABSOLUTE_COORDINATE_RECORDING_ERROR_CODE = "recording.absolute_coordinates_unsupported"
-ABSOLUTE_COORDINATE_RECORDING_MESSAGE = (
-    "Automatically recorded Cases cannot persist absolute screen coordinates or pixel regions; the Explore Run result and evidence are preserved without publishing a Case."
-)
 _ADDRESS_BAR_AUTOMATION_IDS = frozenset({"view_1017"})
 _TAB_MEMORY_USAGE_SUFFIX = " - Memory usage"
 _MAX_MERGED_WAIT_MS = 5000
@@ -206,59 +211,7 @@ def _prune_recorded_detours(commands: list[Any]) -> tuple[list[Any], list[str]]:
     return pruned, notes
 
 
-def _has_xy_coordinate_mapping(value: Any) -> bool:
-    return (
-        isinstance(value, dict)
-        and isinstance(value.get("x"), (int, float))
-        and not isinstance(value.get("x"), bool)
-        and isinstance(value.get("y"), (int, float))
-        and not isinstance(value.get("y"), bool)
-    )
-
-
-def _has_pixel_rect_mapping(value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    rect = value.get("rect") if value.get("kind") == "image_rect" and isinstance(value.get("rect"), dict) else value
-    if not isinstance(rect, dict):
-        return False
-    return all(isinstance(rect.get(key), (int, float)) and not isinstance(rect.get(key), bool) for key in ("left", "top", "right", "bottom"))
-
-
-def _find_absolute_coordinate_fields(params: Any, *, prefix: str = "") -> list[str]:
-    """Detect absolute screen/display coordinates or pixel regions in Case command parameters across all platforms."""
-    if not isinstance(params, dict):
-        return []
-    hits: list[str] = []
-    for key, value in params.items():
-        path = f"{prefix}.{key}" if prefix else str(key)
-        if value is None:
-            continue
-        if (
-            (key == "reference_screen_size" and isinstance(value, dict))
-            or (key in {"point", "start", "end"} and _has_xy_coordinate_mapping(value))
-            or (key == "region" and _has_pixel_rect_mapping(value))
-        ):
-            hits.append(path)
-        elif isinstance(value, dict):
-            hits.extend(_find_absolute_coordinate_fields(value, prefix=path))
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                if isinstance(item, dict):
-                    hits.extend(_find_absolute_coordinate_fields(item, prefix=f"{path}[{index}]"))
-    return hits
-
-
-def _find_absolute_coordinate_commands(commands: list[Any]) -> list[dict[str, Any]]:
-    violations: list[dict[str, Any]] = []
-    for index, command in enumerate(commands):
-        if not isinstance(command, dict) or not command:
-            continue
-        alias, params = next(iter(command.items()))
-        fields = _find_absolute_coordinate_fields(params)
-        if fields:
-            violations.append({"command_index": index, "alias": str(alias), "fields": fields})
-    return violations
+_find_absolute_coordinate_commands = find_absolute_coordinate_commands
 
 
 @dataclass
@@ -858,6 +811,7 @@ def publish_recorded_case(
     publication_bytes: bytes | None = None,
     expected_candidate_sha256: str | None = None,
     header_comment: str | None = None,
+    repaired: bool = False,
 ) -> tuple[Path | None, str]:
     """Publish a recording, or a verified host-safe derivative of a recovered recording."""
     recovered = publication_bytes is not None
@@ -888,7 +842,7 @@ def publish_recorded_case(
         raise ConfigurationError("Recording is not valid UTF-8.") from exc
     if case.config.platform != platform:
         raise ConfigurationError("Case platform mismatch.")
-    mapping = _publication_mapping(candidate_path, case, recovered=recovered)
+    mapping = None if repaired else _publication_mapping(candidate_path, case, recovered=recovered)
     if publication_bytes is not None:
         case = _recovered_publication_case(candidate_path, case, publication_bytes)
     coordinate_violations = _find_absolute_coordinate_commands(list(case.commands))

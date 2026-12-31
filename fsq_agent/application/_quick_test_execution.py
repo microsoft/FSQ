@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import os
 import re
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from fsq_agent.ai_services import build_quick_test_case_naming_analyzer
+from fsq_agent._capability_bootstrap import build_capability_registry
+from fsq_agent.ai_services import build_case_repair_analyzer, build_quick_test_case_naming_analyzer
 from fsq_agent.application._quick_test import prepare_quick_test, resolve_explicit_save_destination
 from fsq_agent.application._quick_test_diagnosis import build_quick_test_run_diagnosis
 from fsq_agent.application._result_summary import _safe_encoded_values, _safe_text, primary_summary
@@ -18,18 +22,26 @@ from fsq_agent.application.contracts.quick_test import (
     QuickTestPrepareResult,
     QuickTestReplayRequest,
     QuickTestRunResult,
+    QuickTestStaticCheckResult,
     QuickTestVerifyOnSaveResult,
 )
 from fsq_agent.application.contracts.shared import ApplicationError, ApplicationErrorCategory, ApplicationErrorCode
 from fsq_agent.application.doctor import diagnose_platform_settings
-from fsq_agent.case_dsl import FsqCaseLoader, format_inherited_lifecycle_comment
+from fsq_agent.case_dsl import (
+    REPAIR_ASSERTION_WEAKENED_ERROR_CODE,
+    FsqCaseLoader,
+    format_inherited_lifecycle_comment,
+    run_case_static_check,
+    summarize_repair_changes,
+    validate_repair_assertion_guardrail,
+)
 from fsq_agent.config import load_project_config, resolve_run_store_root, validate_runtime_settings
 from fsq_agent.execution import DynamicExecutionRequest, DynamicExecutionService, RunLifecycleService, load_run_metadata, publish_recorded_case
 from fsq_agent.models import ConfigurationError, Task, VerificationResult
 from fsq_agent.telemetry import create_telemetry_reporter
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
 
 
 def _emit_explore_run_telemetry(run_dir: Path) -> None:
@@ -204,28 +216,168 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         warnings.append("quick_test.rich_report_unavailable")
     if paths["evidence_manifest_path"] is None:
         warnings.append("quick_test.evidence_manifest_unavailable")
+    save_requested = prepared.save_case is not None and prepared.save_case is not False
+    effective_verify = prepared.verify_on_save or prepared.auto_repair
+    candidate_path = paths["candidate_case_path"]
+    recording_eligible = result.status == "success" and recording is not None and recording.status == "recorded" and not recording.draft and candidate_path is not None and candidate_path.is_file()
+
+    static_check_result: QuickTestStaticCheckResult | None = None
     saved_case_path: Path | None = None
     save_case_outcome: str | None = None
-    if prepared.save_case is not None and prepared.save_case is not False:
+    verify_on_save_result: QuickTestVerifyOnSaveResult | None = None
+
+    if save_requested and recording_eligible and candidate_path is not None:
+        # Stage A: unified static check (hard errors always enforced; hygiene warnings gated by prepared.static_check).
+        static_check_result = run_recorded_case_static_check(
+            candidate_path,
+            include_warnings=prepared.static_check,
+            project_root=prepared.project_root,
+            recording_skipped_calls=recording.skipped_tool_calls if recording is not None else (),
+        )
+        for warning in static_check_result.warnings:
+            safe_warning = safe(warning)
+            if safe_warning not in warnings:
+                warnings.append(safe_warning)
+        if not static_check_result.passed:
+            save_case_outcome = "failed"
+            for err in static_check_result.errors:
+                safe_err = safe(err)
+                if safe_err not in warnings:
+                    warnings.append(safe_err)
+            if effective_verify:
+                verify_on_save_result = QuickTestVerifyOnSaveResult(
+                    status="skipped",
+                    summary="Verify-on-save skipped because Stage A static check failed.",
+                    case_path=candidate_path,
+                )
+        elif effective_verify:
+            # Stage B: Verify-Before-Publish — cold strict replay on Run-local candidate BEFORE touching target repo.
+            first_replay = await _run_candidate_cold_replay(
+                prepared=prepared,
+                candidate_path=candidate_path,
+                event_sink=event_sink,
+                check_cancelled=check_cancelled,
+                safe=safe,
+            )
+            if first_replay.status == "success":
+                saved_case_path, save_case_outcome, save_warnings = _promote_quick_test_case(
+                    prepared=prepared,
+                    settings=settings,
+                    goal=goal,
+                    status=result.status,
+                    candidate_path=candidate_path,
+                    recording=recording,
+                )
+                warnings.extend(safe(item) for item in save_warnings)
+                verify_on_save_result = first_replay.model_copy(update={"case_path": saved_case_path or candidate_path})
+            elif prepared.auto_repair and first_replay.status not in {"cancelled", "skipped"}:
+                await _emit(
+                    event_sink,
+                    {
+                        "phase": "repairing",
+                        "message": "Cold strict replay failed; running single-round guarded auto-repair...",
+                        "case_path": str(candidate_path),
+                    },
+                )
+                repaired_path, repair_summary, repair_error_code, repair_message = attempt_guarded_single_round_repair(
+                    settings=settings,
+                    goal=goal,
+                    candidate_path=candidate_path,
+                    replay_result=first_replay,
+                    project_root=prepared.project_root,
+                    safe=safe,
+                )
+                if repaired_path is None:
+                    save_case_outcome = "skipped"
+                    merged_warnings = list(first_replay.warnings)
+                    if repair_error_code and repair_error_code not in merged_warnings:
+                        merged_warnings.append(repair_error_code)
+                    verify_on_save_result = first_replay.model_copy(
+                        update={
+                            "status": "failed",
+                            "summary": repair_message,
+                            "repaired": False,
+                            "repair_summary": [],
+                            "repair_error_code": repair_error_code,
+                            "warnings": merged_warnings,
+                        }
+                    )
+                else:
+                    second_replay = await _run_candidate_cold_replay(
+                        prepared=prepared,
+                        candidate_path=repaired_path,
+                        event_sink=event_sink,
+                        check_cancelled=check_cancelled,
+                        safe=safe,
+                    )
+                    if second_replay.status == "success":
+                        saved_case_path, save_case_outcome, save_warnings = _promote_quick_test_case(
+                            prepared=prepared,
+                            settings=settings,
+                            goal=goal,
+                            status=result.status,
+                            candidate_path=repaired_path,
+                            recording=recording,
+                            repaired=True,
+                        )
+                        warnings.extend(safe(item) for item in save_warnings)
+                        static_check_result = run_recorded_case_static_check(
+                            repaired_path,
+                            include_warnings=prepared.static_check,
+                            project_root=prepared.project_root,
+                        )
+                        verify_on_save_result = second_replay.model_copy(
+                            update={
+                                "case_path": saved_case_path or repaired_path,
+                                "repaired": True,
+                                "repair_summary": repair_summary,
+                            }
+                        )
+                    else:
+                        save_case_outcome = "skipped"
+                        verify_on_save_result = second_replay.model_copy(
+                            update={
+                                "repaired": False,
+                                "repair_summary": repair_summary,
+                            }
+                        )
+            else:
+                # Verify failed without auto-repair: zero target repo writes, preserve candidate in <run_dir>.
+                save_case_outcome = "skipped"
+                verify_on_save_result = first_replay
+        else:
+            saved_case_path, save_case_outcome, save_warnings = _promote_quick_test_case(
+                prepared=prepared,
+                settings=settings,
+                goal=goal,
+                status=result.status,
+                candidate_path=candidate_path,
+                recording=recording,
+            )
+            warnings.extend(safe(item) for item in save_warnings)
+    elif save_requested:
         saved_case_path, save_case_outcome, save_warnings = _promote_quick_test_case(
             prepared=prepared,
             settings=settings,
             goal=goal,
             status=result.status,
-            candidate_path=paths["candidate_case_path"],
+            candidate_path=candidate_path,
             recording=recording,
         )
         warnings.extend(safe(item) for item in save_warnings)
-    verify_on_save_result: QuickTestVerifyOnSaveResult | None = None
-    if prepared.verify_on_save:
-        verify_on_save_result = await _run_verify_on_save(
-            prepared=prepared,
-            saved_case_path=saved_case_path,
-            save_case_outcome=save_case_outcome,
-            event_sink=event_sink,
-            check_cancelled=check_cancelled,
-            safe=safe,
+        if effective_verify:
+            verify_on_save_result = QuickTestVerifyOnSaveResult(
+                status="skipped",
+                summary="Verify-on-save skipped because no Case was saved.",
+                case_path=saved_case_path,
+            )
+    elif effective_verify:
+        verify_on_save_result = QuickTestVerifyOnSaveResult(
+            status="skipped",
+            summary="Verify-on-save skipped because no Case was saved.",
+            case_path=None,
         )
+
     final_summary = safe(primary_summary(result))
     run_diagnosis = build_quick_test_run_diagnosis(
         status=result.status,
@@ -251,43 +403,250 @@ async def execute_prepared_quick_test(prepared: QuickTestPrepareResult, goal: st
         recording_draft=recording.draft if recording else None,
         saved_case_path=saved_case_path,
         save_case_outcome=save_case_outcome,  # type: ignore[arg-type]
+        static_check=static_check_result,
         verify_on_save=verify_on_save_result,
         diagnosis=run_diagnosis,
         warnings=warnings,
     )
 
 
-async def _run_verify_on_save(
+def run_recorded_case_static_check(
+    candidate_path: Path,
+    *,
+    include_warnings: bool = True,
+    project_root: Path | None = None,
+    recording_skipped_calls: Sequence[Mapping[str, Any]] = (),
+    text_override: str | None = None,
+) -> QuickTestStaticCheckResult:
+    """Run the unified Stage A static check on a recorded candidate Case."""
+    try:
+        text = text_override if text_override is not None else candidate_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return QuickTestStaticCheckResult(
+            enabled=include_warnings,
+            passed=False,
+            errors=["case.invalid: Recorded candidate Case is unreadable or not valid UTF-8."],
+            warnings=[],
+        )
+    static_res = run_case_static_check(
+        text=text,
+        path=candidate_path,
+        registry_snapshot_factory=lambda platform: build_capability_registry(platform=platform).snapshot(),
+        project_root=project_root,
+        include_warnings=include_warnings,
+        recording_skipped_calls=recording_skipped_calls,
+    )
+    return QuickTestStaticCheckResult(
+        enabled=include_warnings,
+        passed=static_res.valid,
+        errors=[f"{item.code}: {item.message}" for item in static_res.errors],
+        warnings=list(static_res.warnings),
+    )
+
+
+_NON_SNAPSHOT_JSON_NAMES = frozenset({"run.json", "manifest.json", "recording.json", "execution-result.json"})
+
+
+def _load_uia_snapshot_excerpt(evidence_manifest_path: Path | None) -> str | None:
+    if evidence_manifest_path is None or not evidence_manifest_path.is_file():
+        return None
+    run_dir = evidence_manifest_path.parent.resolve()
+    try:
+        manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    if isinstance(artifacts, list):
+        for item in reversed(artifacts):
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").lower()
+            rel = item.get("relative_path") or item.get("path")
+            if not isinstance(rel, str) or not rel:
+                continue
+            if Path(rel).name in _NON_SNAPSHOT_JSON_NAMES:
+                continue
+            if any(marker in kind for marker in ("uia", "ui_snapshot", "ui_tree", "hierarchy", "dom", "snapshot", "tree")) or "ui-snapshots" in rel:
+                candidate = (run_dir / rel).resolve()
+                if candidate.is_relative_to(run_dir) and candidate.is_file() and candidate.stat().st_size <= 256 * 1024:
+                    try:
+                        return candidate.read_text(encoding="utf-8", errors="replace")[:8000]
+                    except OSError:
+                        continue
+    snapshots_dir = run_dir / "artifacts" / "ui-snapshots"
+    if snapshots_dir.is_dir():
+        for candidate in sorted(snapshots_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(run_dir) and resolved.is_file() and resolved.stat().st_size <= 256 * 1024:
+                try:
+                    return resolved.read_text(encoding="utf-8", errors="replace")[:8000]
+                except OSError:
+                    continue
+    return None
+
+
+def _collect_failure_screenshot_paths(replay_result: QuickTestVerifyOnSaveResult) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    run_dir = replay_result.evidence_manifest_path.parent.resolve() if replay_result.evidence_manifest_path is not None else None
+
+    def _add(raw_path: str) -> None:
+        if not raw_path or raw_path in seen:
+            return
+        candidate = Path(raw_path)
+        if not candidate.is_absolute() and run_dir is not None:
+            candidate = (run_dir / candidate).resolve()
+        resolved_str = str(candidate)
+        if resolved_str not in seen:
+            seen.add(resolved_str)
+            paths.append(resolved_str)
+
+    diag = replay_result.diagnosis
+    if diag is not None:
+        for item in diag.key_screenshots:
+            if isinstance(item, str) and item.strip():
+                _add(item.strip())
+
+    if replay_result.evidence_manifest_path is not None and replay_result.evidence_manifest_path.is_file() and run_dir is not None:
+        try:
+            manifest = json.loads(replay_result.evidence_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+        if isinstance(artifacts, list):
+            for item in reversed(artifacts):
+                if len(paths) >= 4:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "").lower()
+                rel = item.get("relative_path") or item.get("path")
+                if not isinstance(rel, str) or not rel:
+                    continue
+                if "screenshot" in kind or rel.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    candidate = (run_dir / rel).resolve()
+                    if candidate.is_relative_to(run_dir) and candidate.is_file():
+                        _add(str(candidate))
+    return paths
+
+
+def _write_atomic_bytes(path: Path, data: bytes) -> None:
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def attempt_guarded_single_round_repair(
+    *,
+    settings: Any,
+    goal: str,
+    candidate_path: Path,
+    replay_result: QuickTestVerifyOnSaveResult,
+    project_root: Path | None = None,
+    candidate_text_override: str | None = None,
+    safe: Callable[[object], str] = str,
+) -> tuple[Path | None, list[str], str | None, str]:
+    """Perform at most one guarded repair round and enforce deterministic assertion + static-check guardrails.
+
+    Returns `(repaired_path, repair_summary, error_code, message)`.
+    """
+    try:
+        original_text = candidate_text_override if candidate_text_override is not None else candidate_path.read_text(encoding="utf-8")
+        original_case = FsqCaseLoader().load_text(original_text, candidate_path)
+    except (OSError, UnicodeError, ConfigurationError) as exc:
+        return None, [], "repair.source_invalid", safe(f"Auto-repair could not load candidate Case: {exc}")
+
+    snapshot = build_capability_registry(platform=original_case.config.platform).snapshot()
+    diag = replay_result.diagnosis
+    failed_step = diag.failed_step if diag is not None else None
+    diagnosis_dict = diag.model_dump(mode="json") if diag is not None else None
+    screenshot_paths = _collect_failure_screenshot_paths(replay_result)
+    uia_excerpt = _load_uia_snapshot_excerpt(replay_result.evidence_manifest_path)
+
+    try:
+        proposal = build_case_repair_analyzer(settings).repair(
+            goal=goal,
+            candidate_case_yaml=original_text,
+            failed_step=failed_step,
+            error_summary=replay_result.summary,
+            diagnosis=diagnosis_dict,
+            screenshot_paths=screenshot_paths,
+            uia_snapshot_excerpt=uia_excerpt,
+        )
+    except Exception as exc:  # noqa: BLE001 -- preserve Run and candidate on repair failure.
+        return None, [], "repair.analyzer_failed", safe(f"Auto-repair analyzer failed ({type(exc).__name__}).")
+
+    if not proposal.repaired_case_yaml or not proposal.repaired_case_yaml.strip():
+        return None, [], "repair.no_candidate", safe(proposal.summary or "Auto-repair did not propose a repaired Case.")
+
+    repaired_path = candidate_path.parent / "repaired.fsq.yaml"
+    try:
+        repaired_case = FsqCaseLoader().load_text(proposal.repaired_case_yaml, repaired_path)
+    except ConfigurationError as exc:
+        return None, [], str((exc.context or {}).get("code", "case.invalid")), safe(str(exc))
+
+    # Engine-level deterministic assertion-weakening hard guardrail (never trust LLM self-restraint).
+    try:
+        validate_repair_assertion_guardrail(original_case, repaired_case, snapshot)
+    except ConfigurationError as exc:
+        code = str((exc.context or {}).get("code", REPAIR_ASSERTION_WEAKENED_ERROR_CODE))
+        return None, [], code, safe(str(exc))
+
+    # Re-run Stage A hard static checks on the repaired Case (e.g. reject absolute coordinates / invalid params).
+    static_res = run_case_static_check(
+        text=proposal.repaired_case_yaml,
+        path=repaired_path,
+        registry_snapshot_factory=lambda platform: build_capability_registry(platform=platform).snapshot(),
+        project_root=project_root,
+        include_warnings=False,
+    )
+    if not static_res.valid or static_res.canonical_bytes is None:
+        first_err = static_res.errors[0] if static_res.errors else None
+        err_code = first_err.code if first_err is not None else "case.invalid"
+        err_msg = first_err.message if first_err is not None else "Repaired Case failed Stage A static check."
+        return None, [], err_code, safe(f"Auto-repair rejected by static check ({err_code}): {err_msg}")
+
+    try:
+        _write_atomic_bytes(repaired_path, static_res.canonical_bytes)
+    except OSError as exc:
+        return None, [], "repair.write_failed", safe(f"Failed to persist repaired candidate Case: {exc}")
+
+    repair_summary = summarize_repair_changes(original_case, repaired_case, snapshot)
+    return repaired_path, repair_summary, None, safe(proposal.summary)
+
+
+async def _run_candidate_cold_replay(
     *,
     prepared: QuickTestPrepareResult,
-    saved_case_path: Path | None,
-    save_case_outcome: str | None,
+    candidate_path: Path,
     event_sink,
     check_cancelled: Callable[[], None] | None,
     safe: Callable[[object], str],
 ) -> QuickTestVerifyOnSaveResult:
-    if saved_case_path is None or save_case_outcome not in {"created", "unchanged"}:
-        return QuickTestVerifyOnSaveResult(
-            status="skipped",
-            summary="Verify-on-save skipped because no Case was saved.",
-            case_path=saved_case_path,
-        )
     await _emit(
         event_sink,
         {
             "phase": "verifying",
-            "message": f"Running cold strict replay verification for {saved_case_path.name}...",
-            "case_path": str(saved_case_path),
+            "message": f"Running cold strict replay verification for {candidate_path.name}...",
+            "case_path": str(candidate_path),
         },
     )
     from fsq_agent.application._quick_test_replay import replay_quick_test
 
-    project_root = (prepared.project_root or saved_case_path.parent).resolve()
+    project_root = (prepared.project_root or candidate_path.parent).resolve()
     replay_device: str | None = None
     if prepared.platform in {"android", "ios", "web"} and prepared.target_id and prepared.target_id != f"{prepared.platform}-app":
         replay_device = prepared.target_id
     replay_request = QuickTestReplayRequest(
-        case_path=saved_case_path,
+        case_path=candidate_path,
         current_directory=project_root,
         app=prepared.request_app,
         device=replay_device,
@@ -315,7 +674,7 @@ async def _run_verify_on_save(
         return QuickTestVerifyOnSaveResult(
             status="error",
             summary=safe(exc.message),
-            case_path=saved_case_path,
+            case_path=candidate_path,
             warnings=[exc.code.value],
         )
     return QuickTestVerifyOnSaveResult(
@@ -355,6 +714,7 @@ def _promote_quick_test_case(
     status: str,
     candidate_path: Path | None,
     recording,
+    repaired: bool = False,
 ) -> tuple[Path | None, str, list[str]]:
     if status != "success":
         return None, "skipped", ["quick_test.save_skipped_non_passing"]
@@ -403,6 +763,7 @@ def _promote_quick_test_case(
             platform=settings.harness.platform,
             case_name=case_slug,
             header_comment=prepared.inherited_lifecycle_comment,
+            repaired=repaired,
         )
     except ConfigurationError as exc:
         code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
@@ -430,6 +791,7 @@ def promote_recorded_quick_test_candidate(
     user_config_root: Path | None = None,
     publication_bytes: bytes | None = None,
     expected_candidate_sha256: str | None = None,
+    repaired: bool = False,
 ) -> tuple[Path | None, str, list[str]]:
     """Host-side --save promotion gate for an already recorded candidate (e.g. recovered from Windows Sandbox)."""
     from fsq_agent.config import load_platform_settings
@@ -493,6 +855,7 @@ def promote_recorded_quick_test_candidate(
             publication_bytes=publication_bytes,
             expected_candidate_sha256=expected_candidate_sha256,
             header_comment=header_comment,
+            repaired=repaired,
         )
     except ConfigurationError as exc:
         code = (exc.context or {}).get("code") if isinstance(getattr(exc, "context", None), dict) else None
