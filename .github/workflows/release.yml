@@ -70,12 +70,28 @@ jobs:
           "$RUNNER_TEMP/fsq-release-smoke/bin/fsq" --version
           "$RUNNER_TEMP/fsq-release-smoke/bin/fsq-agent" --help
           "$RUNNER_TEMP/fsq-release-smoke/bin/fsq-agent" --version
+          mkdir -p "$RUNNER_TEMP/fsq-skill-smoke"
+          (cd "$RUNNER_TEMP/fsq-skill-smoke" && "$RUNNER_TEMP/fsq-release-smoke/bin/fsq" --output json --non-interactive init --agent skill)
           "$RUNNER_TEMP/fsq-release-smoke/bin/python" - <<'PY'
+          import os
           from pathlib import Path
           from tempfile import TemporaryDirectory
 
           from fsq_agent.adapters.control_plane import ControlPlaneServer, ControlPlaneServerOptions
           from fsq_agent.config import PLATFORM_CONFIG_PATHS, load_platform_settings
+
+          skill_root = Path(os.environ["RUNNER_TEMP"]) / "fsq-skill-smoke" / ".agents" / "skills" / "fsq"
+          for relative in (
+              "SKILL.md",
+              "references/windows.md",
+              "references/web.md",
+              "references/mobile-and-macos.md",
+              "references/install-and-upgrade.md",
+              "references/provider-setup.md",
+              "references/knowledge-and-drift-triage.md",
+              "assets/getting-started.web.fsq.yaml",
+          ):
+              assert (skill_root / relative).is_file(), relative
 
           with TemporaryDirectory() as temp_dir:
               temp_root = Path(temp_dir)
@@ -176,11 +192,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "fsq-agent --version smoke failed with exit code $LASTEXITCODE."
           }
+          $skillSmokeDir = Join-Path $env:RUNNER_TEMP "fsq-skill-smoke"
+          New-Item -ItemType Directory -Force -Path $skillSmokeDir | Out-Null
+          Push-Location $skillSmokeDir
+          & $fsq --output json --non-interactive init --agent skill
+          if ($LASTEXITCODE -ne 0) {
+            throw "fsq init --agent skill smoke failed with exit code $LASTEXITCODE."
+          }
+          Pop-Location
           $resourceSmoke = @'
+          import os
           from pathlib import Path
           from tempfile import TemporaryDirectory
 
           from fsq_agent.config import PLATFORM_CONFIG_PATHS, load_platform_settings
+
+          skill_root = Path(os.environ["RUNNER_TEMP"]) / "fsq-skill-smoke" / ".agents" / "skills" / "fsq"
+          for relative in (
+              "SKILL.md",
+              "references/windows.md",
+              "references/web.md",
+              "references/mobile-and-macos.md",
+              "references/install-and-upgrade.md",
+              "references/provider-setup.md",
+              "references/knowledge-and-drift-triage.md",
+              "assets/getting-started.web.fsq.yaml",
+          ):
+              assert (skill_root / relative).is_file(), relative
 
           with TemporaryDirectory() as temp_dir:
               temp_root = Path(temp_dir)

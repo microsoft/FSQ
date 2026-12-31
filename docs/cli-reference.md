@@ -75,7 +75,7 @@ Choose `json`, `junit`, `html`, or `bundle`. Without a destination, export write
 
 ## Coding Agent Skill
 
-`fsq init --agent skill` installs `.agents/skills/fsq/SKILL.md` and the explicit provider-free Web troubleshooting Case `assets/getting-started.web.fsq.yaml` in the current project. The Skill uses `doctor`, `case create`, `case format`, `case test`, and `sandbox` when authorized. Provider keys remain local to user-operated Settings or interactive configuration, never Coding Agent chat. The Skill submits one authorized request, consumes actual evidence, and never retries a lost or uncertain outcome. Replay needs separate confirmation after disclosure of the exact source, target, and repeated effects.
+`fsq init --agent skill` installs `.agents/skills/fsq/SKILL.md`, its progressive `references/*.md` guides, and the explicit provider-free Web troubleshooting Case `assets/getting-started.web.fsq.yaml` in the current workspace directory. The Skill uses `doctor`, `case create`, `case format`, `case test`, `knowledge check`, `providers`, and `sandbox` when authorized. Provider keys remain local to user-operated Settings or interactive configuration, never Coding Agent chat. The Skill submits one authorized request, consumes actual evidence, and never retries a lost or uncertain outcome. Replay needs separate confirmation after disclosure of the exact source, target, and repeated effects.
 
 Review the installed instructions and use the compatible host's discovery/reload
 flow. Because installation copies package resources, upgrading the package or
