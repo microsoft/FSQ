@@ -71,7 +71,15 @@ class QuickTestPrepareRequest(_QuickTestBaseRequest):
     project_directory: Path | None = None
     save_case: str | bool | None = None
     allow_shell_hooks: bool | None = None
+    static_check: bool = True
     verify_on_save: bool = False
+    auto_repair: bool = False
+
+    @model_validator(mode="after")
+    def auto_repair_implies_verify_on_save(self):
+        if self.auto_repair and not self.verify_on_save:
+            object.__setattr__(self, "verify_on_save", True)
+        return self
 
     @field_validator("secret_env")
     @classmethod
@@ -169,7 +177,9 @@ class QuickTestPrepareResult(BaseModel):
     platform_isolation: FsqIsolationMode | None = None
     allow_shell_hooks: bool | None = None
     inherited_lifecycle_comment: str | None = None
+    static_check: bool = True
     verify_on_save: bool = False
+    auto_repair: bool = False
     request_app: str | None = Field(default=None, exclude=True)
     request_url: str | None = Field(default=None, exclude=True)
     request_launch_args: list[str] = Field(default_factory=list, exclude=True)
@@ -177,6 +187,14 @@ class QuickTestPrepareResult(BaseModel):
     request_external_popups: ExternalPopupSettings | None = Field(default=None, exclude=True)
     request_secret_env: list[str] = Field(default_factory=list, exclude=True)
     user_config_root: Path | None = Field(default=None, exclude=True)
+
+
+class QuickTestStaticCheckResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    enabled: bool = True
+    passed: bool
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class QuickTestVerifyOnSaveResult(BaseModel):
@@ -189,6 +207,9 @@ class QuickTestVerifyOnSaveResult(BaseModel):
     report_path: Path | None = None
     execution_result_path: Path | None = None
     evidence_manifest_path: Path | None = None
+    repaired: bool = False
+    repair_summary: list[str] = Field(default_factory=list)
+    repair_error_code: str | None = None
     diagnosis: "QuickTestDiagnosis | None" = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -212,6 +233,7 @@ class QuickTestRunResult(BaseModel):
     recording_draft: bool | None = None
     saved_case_path: Path | None = None
     save_case_outcome: Literal["created", "unchanged", "conflict", "skipped", "naming_failed", "failed"] | None = None
+    static_check: QuickTestStaticCheckResult | None = None
     verify_on_save: QuickTestVerifyOnSaveResult | None = None
     diagnosis: "QuickTestDiagnosis | None" = None
     warnings: list[str] = Field(default_factory=list)

@@ -13,11 +13,15 @@ if TYPE_CHECKING:
 _LAUNCH_ALIASES = frozenset({"launchApp", "launch_app"})
 _KILL_ALIASES = frozenset({"killApp", "kill_app"})
 _SCROLL_ALIASES = frozenset({"scrollOn", "scroll_on"})
+_WAIT_ALIASES = frozenset({"waitMs", "wait_ms"})
 _RECOVERY_HINT_RE = re.compile(r"(?i)(accidental|workaround|fallback|retry|oops)")
 _TIMESTAMP_TOKEN_RE = re.compile(r"20\d{6}")
+_DYNAMIC_NUMERIC_AUTOMATION_ID_RE = re.compile(r"_\d+$")
+_AUTOMATION_ID_FIELDS = ("automation_id", "parent_automation_id")
 _EDGE_ANCHOR_LOW = 0.1
 _EDGE_ANCHOR_HIGH = 0.9
 _EXCESSIVE_SCROLL_THRESHOLD = 3
+_LONG_FIXED_WAIT_MS = 3000
 
 
 def _extract_command(command: Any) -> tuple[str | None, dict[str, Any]]:
@@ -54,6 +58,25 @@ def _find_precision_anchors(value: Any) -> list[tuple[float, float]]:
         for item in value:
             if isinstance(item, (dict, list)):
                 hits.extend(_find_precision_anchors(item))
+    return hits
+
+
+def _find_dynamic_numeric_automation_ids(value: Any) -> list[tuple[str, str]]:
+    hits: list[tuple[str, str]] = []
+    if isinstance(value, dict):
+        for field_name in _AUTOMATION_ID_FIELDS:
+            raw = value.get(field_name)
+            if isinstance(raw, str) and _DYNAMIC_NUMERIC_AUTOMATION_ID_RE.search(raw):
+                hits.append((field_name, raw))
+        for key, item in value.items():
+            if key in _AUTOMATION_ID_FIELDS:
+                continue
+            if isinstance(item, (dict, list)):
+                hits.extend(_find_dynamic_numeric_automation_ids(item))
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                hits.extend(_find_dynamic_numeric_automation_ids(item))
     return hits
 
 
@@ -118,6 +141,15 @@ def check_case_hygiene(case: FsqCase) -> list[str]:
 
         for x_num, y_num in _find_precision_anchors(params):
             warnings.append(f"case.hygiene.precision_anchor: step {index} ({alias}) uses edge-adjacent anchor (x={x_num:g}, y={y_num:g}); prefer a scoped structural locator when possible.")
+        for field_name, id_value in _find_dynamic_numeric_automation_ids(params):
+            warnings.append(f"case.hygiene.dynamic_numeric_automation_id: step {index} ({alias}) {field_name} '{id_value}' ends with a dynamic numeric suffix; prefer a semantic locator.")
+
+        if alias in _WAIT_ALIASES:
+            duration_ms = params.get("duration_ms")
+            if _is_finite_number(duration_ms) and float(duration_ms) > _LONG_FIXED_WAIT_MS:
+                warnings.append(
+                    f"case.hygiene.long_fixed_wait: step {index} ({alias}) uses a fixed wait of {int(duration_ms) if isinstance(duration_ms, int) else duration_ms}ms (> {_LONG_FIXED_WAIT_MS}ms); prefer a conditional wait."
+                )
 
         extra_args = params.get("extra_args")
         if isinstance(extra_args, list):

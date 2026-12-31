@@ -2743,8 +2743,9 @@ def test_wsb_case_create_verify_on_save_runs_cold_strict_replay_and_preserves_js
     assert seen_specs[0].verify_on_save is True
     saved_path = Path(record["result"]["saved_case_path"])
     assert saved_path.is_file()
-    assert seen_specs[1].case_path == saved_path
-    assert seen_specs[1].case_paths == (saved_path,)
+    # Verify-Before-Publish: WSB cold strict replay runs on the Run-local candidate BEFORE publishing to target repo.
+    assert seen_specs[1].case_path == candidate_path
+    assert seen_specs[1].case_paths == (candidate_path,)
     assert seen_specs[1].project_root == project_root
     assert seen_specs[1].app == "edge"
     assert seen_specs[1].cli_wsb is True
@@ -2844,6 +2845,9 @@ def test_wsb_case_create_verify_on_save_failure_sets_nonzero_exit_and_pure_json(
     assert record["type"] == "result"
     assert record["status"] == "failed"
     assert record["result"]["status"] == "success"
+    assert record["result"]["saved_case_path"] is None
+    assert record["result"]["save_case_outcome"] == "skipped"
+    assert not (project_root / "fsq-tests").exists()
     assert record["result"]["verify_on_save"]["status"] == "failed"
     assert record["result"]["verify_on_save"]["run_id"] == "run-verify-fail"
 
