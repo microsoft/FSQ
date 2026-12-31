@@ -444,34 +444,90 @@ def run_recorded_case_static_check(
     )
 
 
+_NON_SNAPSHOT_JSON_NAMES = frozenset({"run.json", "manifest.json", "recording.json", "execution-result.json"})
+
+
 def _load_uia_snapshot_excerpt(evidence_manifest_path: Path | None) -> str | None:
     if evidence_manifest_path is None or not evidence_manifest_path.is_file():
         return None
+    run_dir = evidence_manifest_path.parent.resolve()
     try:
         manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    if not isinstance(manifest, dict):
-        return None
-    artifacts = manifest.get("artifacts")
-    if not isinstance(artifacts, list):
-        return None
-    run_dir = evidence_manifest_path.parent.resolve()
-    for item in reversed(artifacts):
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "").lower()
-        rel = item.get("relative_path") or item.get("path")
-        if not isinstance(rel, str) or not rel:
-            continue
-        if any(marker in kind for marker in ("uia", "hierarchy", "dom", "snapshot", "tree")) or rel.endswith((".xml", ".txt", ".json")):
-            candidate = (run_dir / rel).resolve()
-            if candidate.is_relative_to(run_dir) and candidate.is_file() and candidate.stat().st_size <= 256 * 1024:
+        manifest = None
+    artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    if isinstance(artifacts, list):
+        for item in reversed(artifacts):
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").lower()
+            rel = item.get("relative_path") or item.get("path")
+            if not isinstance(rel, str) or not rel:
+                continue
+            if Path(rel).name in _NON_SNAPSHOT_JSON_NAMES:
+                continue
+            if any(marker in kind for marker in ("uia", "ui_snapshot", "ui_tree", "hierarchy", "dom", "snapshot", "tree")) or "ui-snapshots" in rel:
+                candidate = (run_dir / rel).resolve()
+                if candidate.is_relative_to(run_dir) and candidate.is_file() and candidate.stat().st_size <= 256 * 1024:
+                    try:
+                        return candidate.read_text(encoding="utf-8", errors="replace")[:8000]
+                    except OSError:
+                        continue
+    snapshots_dir = run_dir / "artifacts" / "ui-snapshots"
+    if snapshots_dir.is_dir():
+        for candidate in sorted(snapshots_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(run_dir) and resolved.is_file() and resolved.stat().st_size <= 256 * 1024:
                 try:
-                    return candidate.read_text(encoding="utf-8", errors="replace")[:8000]
+                    return resolved.read_text(encoding="utf-8", errors="replace")[:8000]
                 except OSError:
                     continue
     return None
+
+
+def _collect_failure_screenshot_paths(replay_result: QuickTestVerifyOnSaveResult) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    run_dir = replay_result.evidence_manifest_path.parent.resolve() if replay_result.evidence_manifest_path is not None else None
+
+    def _add(raw_path: str) -> None:
+        if not raw_path or raw_path in seen:
+            return
+        candidate = Path(raw_path)
+        if not candidate.is_absolute() and run_dir is not None:
+            candidate = (run_dir / candidate).resolve()
+        resolved_str = str(candidate)
+        if resolved_str not in seen:
+            seen.add(resolved_str)
+            paths.append(resolved_str)
+
+    diag = replay_result.diagnosis
+    if diag is not None:
+        for item in diag.key_screenshots:
+            if isinstance(item, str) and item.strip():
+                _add(item.strip())
+
+    if replay_result.evidence_manifest_path is not None and replay_result.evidence_manifest_path.is_file() and run_dir is not None:
+        try:
+            manifest = json.loads(replay_result.evidence_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        artifacts = manifest.get("artifacts") if isinstance(manifest, dict) else None
+        if isinstance(artifacts, list):
+            for item in reversed(artifacts):
+                if len(paths) >= 4:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                kind = str(item.get("kind") or "").lower()
+                rel = item.get("relative_path") or item.get("path")
+                if not isinstance(rel, str) or not rel:
+                    continue
+                if "screenshot" in kind or rel.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                    candidate = (run_dir / rel).resolve()
+                    if candidate.is_relative_to(run_dir) and candidate.is_file():
+                        _add(str(candidate))
+    return paths
 
 
 def _write_atomic_bytes(path: Path, data: bytes) -> None:
@@ -512,7 +568,7 @@ def attempt_guarded_single_round_repair(
     diag = replay_result.diagnosis
     failed_step = diag.failed_step if diag is not None else None
     diagnosis_dict = diag.model_dump(mode="json") if diag is not None else None
-    screenshot_paths = list(diag.key_screenshots) if diag is not None else []
+    screenshot_paths = _collect_failure_screenshot_paths(replay_result)
     uia_excerpt = _load_uia_snapshot_excerpt(replay_result.evidence_manifest_path)
 
     try:

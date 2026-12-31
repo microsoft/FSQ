@@ -15,7 +15,9 @@ from click.testing import CliRunner
 from fsq_agent._capability_bootstrap import build_capability_registry
 from fsq_agent.adapters.cli import _main as cli_main
 from fsq_agent.adapters.cli._windows_sandbox import SandboxCommandSpec, SandboxExecutionOutcome
-from fsq_agent.ai_services import CaseRepairProposal
+from fsq_agent.agent_engine import ImageContent, Message, ModelRequest, ModelResult, TextContent
+from fsq_agent.ai_services import CaseRepairAnalyzer, CaseRepairProposal
+from fsq_agent.ai_services._case_repair import _RepairOutput
 from fsq_agent.application import (
     CaseFormatRequest,
     QuickTestDiagnosis,
@@ -23,6 +25,8 @@ from fsq_agent.application import (
     QuickTestReplayRequest,
     QuickTestReplayResult,
     QuickTestRunResult,
+    QuickTestStaticCheckResult,
+    QuickTestVerifyOnSaveResult,
     execute_prepared_quick_test,
     format_case,
     run_recorded_case_static_check,
@@ -663,12 +667,158 @@ def test_cli_human_one_line_tip_and_pure_json_contract(tmp_path: Path, monkeypat
     assert human_res.exit_code == 0, human_res.output
     assert "Tip: pass --verify-on-save --auto-repair to cold-replay and guard-repair before saving to your repo." in human_res.output
 
+    # Human mode post-notes go to stderr so stdout never has trailing plain text after the JSON body
+    assert "Tip: pass --verify-on-save" not in human_res.stdout
+    assert human_res.stdout.rstrip().endswith("}")
+
     # JSON mode -> pure JSON, NO tip text
     json_res = runner.invoke(
         cli_main.main,
         ["--output", "json", "case", "create", "--platform", "web", "--goal", "Check tip", "--save", "demo/tip"],
     )
     assert json_res.exit_code == 0, json_res.output
-    parsed = json.loads(json_res.output)
+    parsed = json.loads(json_res.stdout)
     assert parsed["type"] == "result"
     assert "Tip: pass --verify-on-save" not in json_res.output
+
+
+def test_cli_json_and_jsonl_stdout_purity_on_auto_repair_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved_path = tmp_path / "fsq-tests" / "web" / "demo" / "repaired.fsq.yaml"
+    saved_path.parent.mkdir(parents=True, exist_ok=True)
+    saved_path.write_text(WEB_HEADER + "---\n- waitMs:\n    duration_ms: 100\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    async def fake_run_quick_test(request, *, agent_factory, event_sink=None, check_cancelled=None):
+        return QuickTestRunResult(
+            platform="web",
+            target_id="chrome",
+            target=WebTarget(browser_channel="chrome", browser_executable_path=Path("/usr/bin/chrome")),
+            application="https://example.com",
+            run_id="run-repair-json-1",
+            status="success",
+            summary="Saved after single-round guarded auto-repair",
+            saved_case_path=saved_path,
+            save_case_outcome="created",
+            static_check=QuickTestStaticCheckResult(
+                enabled=True,
+                passed=True,
+                errors=[],
+                warnings=["case.hygiene.long_fixed_wait: step 1"],
+            ),
+            verify_on_save=QuickTestVerifyOnSaveResult(
+                status="success",
+                summary="Cold strict replay passed after repair.",
+                run_id="run-verify-2",
+                case_path=saved_path,
+                repaired=True,
+                repair_summary=["Removed redundant clickOn", "0 assertions modified or removed"],
+            ),
+        )
+
+    monkeypatch.setattr(cli_main, "run_quick_test", fake_run_quick_test)
+    runner = CliRunner()
+
+    # --output json + --auto-repair: stdout must be 100% pure JSON
+    json_res = runner.invoke(
+        cli_main.main,
+        ["--output", "json", "case", "create", "--platform", "web", "--goal", "Auto repair purity", "--save", "demo/repaired", "--auto-repair"],
+    )
+    assert json_res.exit_code == 0, json_res.output
+    parsed = json.loads(json_res.stdout)
+    assert parsed["type"] == "result"
+    assert parsed["result"]["verify_on_save"]["repaired"] is True
+    assert "Auto-repair succeeded" not in json_res.output
+    assert "Static check warnings" not in json_res.output
+    assert "Tip: pass --verify-on-save" not in json_res.output
+
+    # --output jsonl + --auto-repair: every stdout line must be valid JSON
+    jsonl_res = runner.invoke(
+        cli_main.main,
+        ["--output", "jsonl", "case", "create", "--platform", "web", "--goal", "Auto repair purity", "--save", "demo/repaired", "--auto-repair"],
+    )
+    assert jsonl_res.exit_code == 0, jsonl_res.output
+    lines = [line for line in jsonl_res.stdout.splitlines() if line.strip()]
+    assert len(lines) >= 1
+    records = [json.loads(line) for line in lines]
+    assert records[-1]["type"] == "result"
+    assert records[-1]["result"]["verify_on_save"]["repaired"] is True
+    assert "Auto-repair succeeded" not in jsonl_res.output
+
+
+def test_case_repair_analyzer_multimodal_screenshot_uia_excerpt_and_graceful_fallback(tmp_path: Path) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    shot_path = tmp_path / "failure.png"
+    shot_path.write_bytes(png_bytes)
+    missing_path = tmp_path / "does-not-exist.png"
+
+    captured_requests: list[ModelRequest[Any]] = []
+
+    class _FakeSession:
+        def complete_sync(self, request: ModelRequest[Any]) -> ModelResult[Any]:
+            captured_requests.append(request)
+            return ModelResult(
+                text="{}",
+                parsed_output=_RepairOutput(
+                    summary="Narrowed locator",
+                    changes=["Added parent_title to clickOn"],
+                    repaired_case_yaml=WINDOWS_HEADER + "---\n- waitMs:\n    duration_ms: 500\n",
+                ),
+            )
+
+        def close_sync(self) -> None:
+            return None
+
+    # 1. With real PNG + missing path + UIA snapshot excerpt -> multimodal Message with TextContent + ImageContent
+    analyzer = CaseRepairAnalyzer(_FakeSession())  # type: ignore[arg-type]
+    proposal = analyzer.repair(
+        goal="Click Save in Settings",
+        candidate_case_yaml=WINDOWS_HEADER + "---\n- clickOn:\n    locator:\n      title: Save\n",
+        failed_step=1,
+        error_summary="Multiple controls matched title='Save'",
+        screenshot_paths=[str(missing_path), str(shot_path)],
+        uia_snapshot_excerpt='{"title": "Settings", "children": [{"title": "Save", "control_type": "Button"}]}',
+    )
+    assert proposal.repaired_case_yaml is not None
+    assert len(captured_requests) == 1
+    req_input = captured_requests[0].input
+    assert isinstance(req_input, tuple)
+    assert len(req_input) == 1
+    assert isinstance(req_input[0], Message)
+    parts = req_input[0].content
+    assert len(parts) == 2
+    assert isinstance(parts[0], TextContent)
+    assert isinstance(parts[1], ImageContent)
+    assert parts[1].mime_type == "image/png"
+    assert parts[1].data == png_bytes
+    # Prompt includes UIA excerpt, valid YAML object syntax examples, and locator-narrowing + assertion-locking rules
+    assert "uia_snapshot_excerpt" in parts[0].text
+    assert "waitMs:" in parts[0].text
+    assert "duration_ms:" in parts[0].text
+    assert "parent_title" in parts[0].text
+    assert "NEVER emit bare scalar forms" in parts[0].text
+
+    # 2. Missing screenshot only -> graceful text-only fallback
+    analyzer.repair(
+        goal="Click Save in Settings",
+        candidate_case_yaml=WINDOWS_HEADER + "---\n- clickOn:\n    locator:\n      title: Save\n",
+        failed_step=1,
+        error_summary="Multiple controls matched title='Save'",
+        screenshot_paths=[str(missing_path)],
+        uia_snapshot_excerpt=None,
+    )
+    assert len(captured_requests) == 2
+    assert isinstance(captured_requests[1].input, str)
+
+
+def test_assertion_guardrail_allows_locator_narrowing_for_disambiguation(tmp_path: Path) -> None:
+    snapshot = build_capability_registry(platform="windows").snapshot()
+    orig = FsqCaseLoader().load_text(
+        WINDOWS_HEADER + "---\n- assertVisible:\n    locator:\n      title: Save\n",
+        tmp_path / "orig-win.fsq.yaml",
+    )
+    narrowed = FsqCaseLoader().load_text(
+        WINDOWS_HEADER + "---\n- assertVisible:\n    locator:\n      title: Save\n      control_type: Button\n      parent_title: Settings\n      index: 0\n",
+        tmp_path / "narrowed-win.fsq.yaml",
+    )
+    # Narrowing locator fields to resolve multi-match ambiguity must pass without error
+    validate_repair_assertion_guardrail(orig, narrowed, snapshot)

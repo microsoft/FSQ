@@ -769,25 +769,27 @@ def _emit_human_case_create_post_notes(
     *,
     verify_on_save_requested: bool,
 ) -> None:
-    if context.obj.get("output") != "human":
+    output_mode = str(context.obj.get("output") or "human").lower()
+    if output_mode != "human":
         return
     operation = _context_operation(context)
     if operation not in {"case.create", "quick-test.run"}:
         return
+    # Emit human-only post-notes on stderr so stdout remains pure JSON even in default human mode.
     static_obj = payload.get("static_check")
     if isinstance(static_obj, dict):
         static_warnings = static_obj.get("warnings")
         if isinstance(static_warnings, list) and static_warnings:
-            _safe_echo(f"Static check warnings ({len(static_warnings)}):")
+            _safe_echo(f"Static check warnings ({len(static_warnings)}):", err=True)
             for warning in static_warnings:
-                _safe_echo(f"  - {warning}")
+                _safe_echo(f"  - {warning}", err=True)
     verify_obj = payload.get("verify_on_save")
     if isinstance(verify_obj, dict) and verify_obj.get("repaired") is True:
-        _safe_echo("Auto-repair succeeded (1 round):")
+        _safe_echo("Auto-repair succeeded (1 round):", err=True)
         for item in verify_obj.get("repair_summary") or ():
-            _safe_echo(f"  - {item}")
+            _safe_echo(f"  - {item}", err=True)
     if operation == "case.create" and payload.get("save_case_outcome") in {"created", "unchanged"} and not verify_on_save_requested:
-        _safe_echo("Tip: pass --verify-on-save --auto-repair to cold-replay and guard-repair before saving to your repo.")
+        _safe_echo("Tip: pass --verify-on-save --auto-repair to cold-replay and guard-repair before saving to your repo.", err=True)
 
 
 def _run_wsb_cold_replay_for_candidate(

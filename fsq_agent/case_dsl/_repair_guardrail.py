@@ -12,6 +12,9 @@ if TYPE_CHECKING:
     from fsq_agent.models import CapabilityRegistrySnapshot, FsqCase
 
 REPAIR_ASSERTION_WEAKENED_ERROR_CODE = "repair.assertion_weakened"
+# Narrowing locator fields (e.g. adding parent_title / control_type / index to resolve multi-match ambiguity)
+# is explicitly permitted, while assertion count, capability type, assertWithAI assertion/prompt text,
+# optional=False, and all expected text/state fields remain strictly locked.
 _MUTABLE_ASSERTION_LOCATOR_FIELDS = frozenset({"locator", "element", "target", "timeout", "reason", "anchor"})
 _WAIT_ALIASES = frozenset({"waitMs", "wait_ms", "waitFor", "wait_for"})
 
